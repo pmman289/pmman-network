@@ -26,8 +26,6 @@ pnpm --dir admin install --frozen-lockfile
 
 服务端后续发布和客户端独立发布遵循 [发布与 CI/CD 规范](docs/RELEASES.md)。服务端发布先在本地生成主控/节点同步产物，再将同一份产物上传到 txgz；客户端发布脚本只接收已经构建好的轻量 `.exe`，由主控管理员 API 创建和签名版本，不会触发服务端重启。
 
-现在及后续开发测试部署到 `ssh txgz`。主控管理入口为 [https://network.pmman.tech/admin](https://network.pmman.tech/admin)，主控仅监听 txgz 回环地址 `127.0.0.1:8787`，由运维手动配置 nginx 反代。节点 A/B 分别使用公网 UDP `1.14.226.49:51830` 和 `1.14.226.49:51831`，拥有独立 WireGuard 接口、公钥和返回路由表。Linux 服务在本地 WSL 测试和构建静态 musl 产物后上传；Windows 客户端在本地 MSVC 构建，远端只运行服务。完整部署说明见 [docs/PUBLIC-DEMO.md](docs/PUBLIC-DEMO.md)。
-
 ### 2. 安装并运行客户端
 
 正式交付使用 Windows 安装器。它会在一次标准 UAC 确认后自动安装/校验 WireGuard for Windows 和 Microsoft Edge WebView2 Runtime，并创建开始菜单快捷方式：
