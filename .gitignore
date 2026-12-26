@@ -52,3 +52,7 @@ vendor/pmmandns/pmmandns-linux-amd64
 *.njsproj
 *.sln
 *.sw?
+
+/ops-backups/
+/ops-recovery/
+/release.lock

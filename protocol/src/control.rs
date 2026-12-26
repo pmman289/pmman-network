@@ -64,15 +64,23 @@ pub fn validate_base(value: &str) -> Result<(), &'static str> {
 /// interprets leading zero and hex numeric forms as non-decimal identifiers.
 pub fn validate_return_table(value: &str) -> Result<(), &'static str> {
     const INVALID: &str = "请指定独立的节点路由表，不能使用系统保留表或非十进制编号";
-    if value.is_empty() || value.len()>64 || value.starts_with(['-','.']) ||
-        value.starts_with("0x") || value.starts_with("0X") ||
-        matches!(value,"main"|"default"|"local"|"all"|"unspec") ||
-        !value.bytes().all(|c|c.is_ascii_alphanumeric() || matches!(c,b'_'|b'-'|b'.')){
-        return Err(INVALID)
+    if value.is_empty()
+        || value.len() > 64
+        || value.starts_with(['-', '.'])
+        || value.starts_with("0x")
+        || value.starts_with("0X")
+        || matches!(value, "main" | "default" | "local" | "all" | "unspec")
+        || !value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+    {
+        return Err(INVALID);
     }
-    if value.bytes().all(|c|c.is_ascii_digit()) {
-        let number=value.parse::<u32>().map_err(|_|INVALID)?;
-        if value.starts_with('0') || matches!(number,0|253..=255){return Err(INVALID)}
+    if value.bytes().all(|c| c.is_ascii_digit()) {
+        let number = value.parse::<u32>().map_err(|_| INVALID)?;
+        if value.starts_with('0') || matches!(number, 0 | 253..=255) {
+            return Err(INVALID);
+        }
     }
     Ok(())
 }
@@ -82,11 +90,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reserved_return_tables_cannot_be_selected_indirectly(){
-        for invalid in ["0","main","local","all","default","unspec","253","254","255","00","0376","0Xfe","0xff","4294967296",".","-x","a b",""]{
-            assert!(validate_return_table(invalid).is_err(),"{invalid}");
+    fn reserved_return_tables_cannot_be_selected_indirectly() {
+        for invalid in [
+            "0",
+            "main",
+            "local",
+            "all",
+            "default",
+            "unspec",
+            "253",
+            "254",
+            "255",
+            "00",
+            "0376",
+            "0Xfe",
+            "0xff",
+            "4294967296",
+            ".",
+            "-x",
+            "a b",
+            "",
+        ] {
+            assert!(validate_return_table(invalid).is_err(), "{invalid}");
         }
-        for valid in ["51820","ospf_return","node-01","1","256"]{
+        for valid in ["51820", "ospf_return", "node-01", "1", "256"] {
             assert!(validate_return_table(valid).is_ok());
         }
     }

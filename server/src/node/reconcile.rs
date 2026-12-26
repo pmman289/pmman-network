@@ -1,0 +1,398 @@
+//! Serialize changes to the active kernel peers and their authorization lease.
+use super::inventory::{exact_peer, wg_addresses, ReturnInventory};
+use super::*;
+
+pub(super) fn reconcile(
+    state: &NodeState,
+    heartbeat: NodeHeartbeatResponse,
+    pending_cleanup: &mut HashMap<String, PeerState>,
+    deadline: Instant,
+) -> NodeHeartbeatRequest {
+    let mut report = NodeHeartbeatRequest::default();
+    let revoked_forward_ids: std::collections::HashSet<_> =
+        heartbeat.revoked_forward_ids.iter().cloned().collect();
+    let desired_port_forwards = heartbeat
+        .port_forwards
+        .iter()
+        .filter(|forward| !revoked_forward_ids.contains(&forward.forward_id))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut live_config = state.config.write().expect("node config poisoned");
+    let mut config = live_config.clone();
+    config.command_deadline = Some(deadline);
+    let mut peers = state.peers.write().expect("node peer registry poisoned");
+    if heartbeat.route_table != config.route_table {
+        let mut failed = false;
+        for peer in peers.values().chain(pending_cleanup.values()) {
+            if remove_routes(&config, peer).is_err() {
+                failed = true;
+            }
+        }
+        if failed {
+            report.route_table = config.route_table.clone();
+            for desired in heartbeat.active {
+                report.errors.push(SyncError {
+                    device_id: desired.device_id,
+                    public_key: desired.public_key,
+                    config_version: desired.config_version,
+                    error: "old return-route cleanup failed".into(),
+                });
+            }
+            return report;
+        }
+        config.route_table = heartbeat.route_table;
+        live_config.route_table = config.route_table.clone();
+    }
+    report.route_table = config.route_table.clone();
+    let desired_keys: HashSet<_> = heartbeat
+        .active
+        .iter()
+        .map(|peer| peer.public_key.clone())
+        .collect();
+    // The interface belongs exclusively to this node. Reconcile kernel peers as
+    // well as memory so old leases cannot survive either process restarting.
+    let mut cleanup_error = None;
+    let mut installed = HashMap::new();
+    pending_cleanup.retain(|_, peer| match remove_peer(&config, peer) {
+        Ok(()) => false,
+        Err(error) => {
+            cleanup_error = Some(error);
+            true
+        }
+    });
+    match kernel_output(
+        Command::new(&config.wg_binary).args(["show", &config.interface, "allowed-ips"]),
+        config.command_deadline,
+    ) {
+        Ok(output) if output.status.success() => {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                let Some((key, addresses)) = line.split_once('\t') else {
+                    continue;
+                };
+                if desired_keys.contains(key) {
+                    installed.insert(key.to_owned(), addresses.to_owned());
+                    continue;
+                }
+                let addresses: Vec<_> = wg_addresses(addresses).collect();
+                let peer = PeerState {
+                    public_key: key.into(),
+                    ipv4: addresses
+                        .iter()
+                        .find(|address| !address.contains(':'))
+                        .unwrap_or(&"")
+                        .to_string(),
+                    ipv6: addresses
+                        .iter()
+                        .find(|address| address.contains(':'))
+                        .unwrap_or(&"")
+                        .to_string(),
+                    config_version: 0,
+                };
+                if let Err(error) = remove_peer(&config, &peer) {
+                    cleanup_error = Some(error);
+                    pending_cleanup.insert(key.into(), peer);
+                }
+            }
+        }
+        Ok(_) => cleanup_error = Some("cannot read WireGuard peer state".into()),
+        Err(error) => cleanup_error = Some(error.to_string()),
+    }
+    let active: HashMap<_, _> = heartbeat
+        .active
+        .iter()
+        .map(|peer| (peer.device_id, peer))
+        .collect();
+    let stale: Vec<_> = peers
+        .iter()
+        .filter(|(id, previous)| {
+            active.get(*id).is_none_or(|next| {
+                next.public_key != previous.public_key
+                    || next.ipv4 != previous.ipv4
+                    || next.ipv6 != previous.ipv6
+            })
+        })
+        .map(|(id, peer)| (*id, peer.clone()))
+        .collect();
+    for (id, peer) in stale {
+        match remove_peer(&config, &peer) {
+            Ok(()) => {
+                peers.remove(&id);
+            }
+            Err(error) => cleanup_error = Some(error),
+        }
+    }
+    // Read at most one routing and one rule dump per family. When the
+    // kernel differs, install the exact new generation and repair drift.
+    let inventory = (!installed.is_empty()).then(|| ReturnInventory::read(&config));
+    for desired in heartbeat.active {
+        let peer = PeerState {
+            public_key: desired.public_key.clone(),
+            ipv4: desired.ipv4,
+            ipv6: desired.ipv6,
+            config_version: desired.config_version,
+        };
+        let result = match &cleanup_error {
+            Some(error) => Err(error.clone()),
+            None if peers.get(&desired.device_id) == Some(&peer)
+                && installed
+                    .get(&peer.public_key)
+                    .is_some_and(|ips| exact_peer(ips, &peer))
+                && inventory
+                    .as_ref()
+                    .is_some_and(|routes| routes.confirms(&peer)) =>
+            {
+                Ok(())
+            }
+            None => {
+                let result = install_peer(&config, &peer);
+                if result.is_err() {
+                    // Rollback can fail too; retain both addresses for retry.
+                    pending_cleanup.insert(peer.public_key.clone(), peer.clone());
+                }
+                result
+            }
+        };
+        match result {
+            Ok(()) => {
+                report.applied.push(AppliedPeer {
+                    device_id: desired.device_id,
+                    public_key: peer.public_key.clone(),
+                    config_version: peer.config_version,
+                });
+                peers.insert(desired.device_id, peer);
+            }
+            Err(error) => report.errors.push(SyncError {
+                device_id: desired.device_id,
+                public_key: peer.public_key,
+                config_version: peer.config_version,
+                error,
+            }),
+        }
+    }
+    let forwards_clean = reconcile_port_forwards(
+        &config,
+        &desired_port_forwards,
+        heartbeat.port_forward_snat_ipv4.as_deref(),
+        &mut report,
+    );
+    if forwards_clean {
+        report.released_forward_ids = revoked_forward_ids.into_iter().collect();
+    }
+    report.cleanup_ok = cleanup_error.is_none() && pending_cleanup.is_empty() && forwards_clean;
+    report
+}
+
+pub(super) fn accept_heartbeat(
+    state: &NodeState,
+    relay: &RwLock<RelayRegistry>,
+    heartbeat: NodeHeartbeatResponse,
+) -> Option<NodeRelease> {
+    let release = heartbeat.release.clone();
+    accept_heartbeat_at(state, relay, heartbeat, Instant::now());
+    release
+}
+
+pub(super) fn accept_heartbeat_at(
+    state: &NodeState,
+    relay: &RwLock<RelayRegistry>,
+    heartbeat: NodeHeartbeatResponse,
+    received: Instant,
+) {
+    if received.elapsed() >= MASTER_AUTH_LEASE {
+        return;
+    }
+    if let Some(table) = &heartbeat.route_table {
+        if validate_route_table(table).is_err() {
+            eprintln!("master returned a reserved or invalid return table");
+            return;
+        }
+    }
+    // Fetch outside the kernel mutation gate. In particular, a blocked download
+    // must never hold the config lock required by the expiry watchdog.
+    let mut config = state.config.read().expect("node config poisoned").clone();
+    config.command_deadline = Some(received + MASTER_AUTH_LEASE);
+    let geosite_error = if heartbeat.network.pmmandns_geosite_enabled && heartbeat.geosite.is_none()
+    {
+        Some("主控没有可用 geosite 资源，保留旧规则".into())
+    } else {
+        state
+            .pmmandns
+            .prepare_geosite(&config, heartbeat.geosite.as_ref())
+            .err()
+    };
+    let mut authorization = state
+        .authorization
+        .lock()
+        .expect("authorization gate poisoned");
+    // A response delayed behind kernel cleanup must not resurrect an old lease.
+    if received.elapsed() >= MASTER_AUTH_LEASE {
+        return;
+    }
+    authorization.quarantined = false;
+    let gateway_error = apply_master_gateway_addresses(&mut config, &heartbeat.network).err();
+    if gateway_error.is_none() {
+        let mut live = state.config.write().expect("node config poisoned");
+        live.ipv4_address.clone_from(&config.ipv4_address);
+        live.ipv6_address.clone_from(&config.ipv6_address);
+    }
+    if let Some(error) = &geosite_error {
+        eprintln!("geosite update failed; keeping previous policy: {error}");
+    }
+    let fatal_geosite_error =
+        geosite_error.filter(|_| state.pmmandns.geosite.lock().unwrap().is_none());
+    let sync_error =
+        fatal_geosite_error.or(gateway_error.map(|error| format!("节点网关地址配置失败：{error}")));
+    let sync_error = sync_error.or_else(|| {
+        state
+            .pmmandns
+            .update(&config, &heartbeat.network, &heartbeat.active)
+            .err()
+            .map(|error| format!("pmmandns 配置失败：{error}"))
+    });
+    // Configuration errors must be visible even with no active clients; the
+    // peer error report below is empty in that case.
+    {
+        let mut previous = state.pmmandns.last_sync_error.lock().unwrap();
+        if *previous != sync_error {
+            if let Some(error) = &sync_error {
+                eprintln!("node network configuration failed: {error}");
+            } else if previous.is_some() {
+                println!("node network configuration recovered");
+            }
+            *previous = sync_error.clone();
+        }
+    }
+    let dns_peers: Vec<_> = heartbeat
+        .active
+        .iter()
+        .filter(|_| sync_error.is_some())
+        .map(|peer| SyncError {
+            device_id: peer.device_id,
+            public_key: peer.public_key.clone(),
+            config_version: peer.config_version,
+            error: sync_error.clone().unwrap_or_default(),
+        })
+        .collect();
+    authorization.last_heartbeat = Some(received);
+    relay
+        .write()
+        .expect("relay registry poisoned")
+        .update(heartbeat.relay_peers.clone());
+    authorization.report = reconcile(
+        state,
+        heartbeat,
+        &mut authorization.pending_cleanup,
+        received + MASTER_AUTH_LEASE,
+    );
+    if sync_error.is_some() {
+        authorization.report.applied.clear();
+        authorization.report.errors.extend(dns_peers);
+    }
+    if !authorization.report.errors.is_empty() {
+        let detail = authorization
+            .report
+            .errors
+            .first()
+            .map(|error| error.error.as_str())
+            .unwrap_or("unknown synchronization error");
+        eprintln!(
+            "master authorization snapshot sync failed: {} pending_cleanup={} detail={detail}",
+            authorization.report.errors.len(),
+            authorization.pending_cleanup.len()
+        );
+    }
+    if received.elapsed() >= MASTER_AUTH_LEASE {
+        let config = state.config.read().expect("node config poisoned");
+        let _ = set_gateway_up(&config, false);
+        relay
+            .write()
+            .expect("relay registry poisoned")
+            .update(Vec::new());
+        authorization.report.applied.clear();
+        authorization.report.cleanup_ok = false;
+        return;
+    }
+    // Reconcile while down first: never briefly expose stale keys on recovery.
+    // Always restore after a fresh snapshot, including a process restart while
+    // the dedicated interface was quarantined by the previous process.
+    if authorization.report.cleanup_ok {
+        let mut config = state.config.read().expect("node config poisoned").clone();
+        config.command_deadline = Some(received + MASTER_AUTH_LEASE);
+        match set_gateway_up(&config, true) {
+            Ok(()) => {}
+            Err(_) => {
+                authorization.report.cleanup_ok = false;
+                authorization.report.applied.clear();
+                eprintln!("authorized node interface recovery failed; retrying on heartbeat");
+            }
+        }
+    }
+    // The final link-up command shares the same deadline too. If it completed
+    // at the boundary, fence it back down before releasing the mutation gate.
+    if received.elapsed() >= MASTER_AUTH_LEASE {
+        let config = state.config.read().expect("node config poisoned");
+        let _ = set_gateway_up(&config, false);
+        relay
+            .write()
+            .expect("relay registry poisoned")
+            .update(Vec::new());
+        authorization.report.applied.clear();
+        authorization.report.cleanup_ok = false;
+    }
+}
+
+pub(super) fn expire_authorization(state: &NodeState, relay: &RwLock<RelayRegistry>, now: Instant) {
+    let mut authorization = state
+        .authorization
+        .lock()
+        .expect("authorization gate poisoned");
+    if !authorization.expired(now) || authorization.quarantined {
+        return;
+    }
+    // DNS is part of the node authorization boundary.  Do not leave the
+    // resolver serving the internal interface after the master lease expires.
+    state.pmmandns.stop();
+    relay
+        .write()
+        .expect("relay registry poisoned")
+        .update(Vec::new());
+    let route_table = state
+        .config
+        .read()
+        .expect("node config poisoned")
+        .route_table
+        .clone();
+    // Stop traffic before potentially slow per-peer cleanup. This affects only
+    // this node's dedicated interface, never host/default routes or other VPNs.
+    let config = state.config.read().expect("node config poisoned");
+    let down = set_gateway_up(&config, false).is_ok();
+    if !down {
+        eprintln!("expired authorization: node interface quarantine failed");
+    }
+    drop(config);
+    // Also scan the dedicated kernel interface: after a restart memory is empty,
+    // but old WireGuard peers can remain. Keep failed removals for the next tick.
+    authorization.report = reconcile(
+        state,
+        NodeHeartbeatResponse {
+            relay_peers: Vec::new(),
+            active: Vec::new(),
+            route_table,
+            network: NodeNetworkConfig::default(),
+            release: None,
+            geosite: None,
+            port_forwards: Vec::new(),
+            revoked_forward_ids: Vec::new(),
+            port_forward_snat_ipv4: None,
+        },
+        &mut authorization.pending_cleanup,
+        // Expired cleanup is incremental: don't monopolize the gate with an
+        // unbounded batch. Failed/pending removals are retried on the next tick.
+        Instant::now() + KERNEL_COMMAND_TIMEOUT,
+    );
+    authorization.report.cleanup_ok &= down;
+    authorization.quarantined = authorization.report.cleanup_ok;
+    if !authorization.report.cleanup_ok {
+        eprintln!("expired authorization cleanup incomplete; retrying");
+    }
+}
