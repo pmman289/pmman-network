@@ -1,197 +1,434 @@
-param([switch] $Elevated, [switch] $RevokeOnly)
+# Network-enabled, elevated Hyper-V broker guest only. Use a dedicated test
+# account on a test master with its own node/entry and gateway metadata.
+# The guest's existing ssh txgz profile must permit only read-only observations.
+param(
+    [switch]$PublicAcceptance,
+    [switch]$RevokeOnly,
+    [string]$DeploymentPath,
+    [string]$CredentialsPath,
+    [string]$ServicePath,
+    [string]$OutFile
+)
+
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $PSScriptRoot
-$logName = if ($RevokeOnly) { 'verify-txgz-revoke.log' } else { 'verify-txgz.log' }
-$log = Join-Path $root "artifacts\$logName"
-$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
-if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    $arguments = @(
-        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'), '-Elevated'
-    )
-    if ($RevokeOnly) { $arguments += '-RevokeOnly' }
-    $child = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -PassThru -ArgumentList $arguments
-    Write-Output "verification_pid=$($child.Id)"
-    Write-Output "verification_log=$log"
-    exit 0
-}
-if (Test-Path $log) { Copy-Item $log ($log + '.' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.log') }
-Start-Transcript -Path $log -Force | Out-Null
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$deployment = Get-Content -Raw (Join-Path $root 'artifacts\txgz-deployment.json') | ConvertFrom-Json
-$credentials = Get-Content -Raw (Join-Path $root 'artifacts\txgz-credentials.json') | ConvertFrom-Json
-$wg = 'C:\Program Files\WireGuard\wg.exe'
-$servicePath = Join-Path $root 'artifacts\standalone\pmman-network-service.exe'
-$tunnel = 'pmman-public-verifier'
-$env:PMMAN_CONTROL_PLANE = $deployment.master
-$env:PMMAN_WG_TUNNEL_NAME = $tunnel
+if (!$PublicAcceptance) { throw 'Explicit -PublicAcceptance in a network-enabled broker guest is required.' }
+Import-Module (Join-Path $PSScriptRoot 'windows-acceptance.psm1') -Force -Scope Local
+Assert-PmmanAcceptanceGuest
 
-function Ipc([hashtable] $Request) {
-    $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', 'pmman-network', [IO.Pipes.PipeDirection]::InOut)
-    try {
-        $pipe.Connect(10000)
-        $writer = [IO.StreamWriter]::new($pipe)
-        $writer.AutoFlush = $true
-        $reader = [IO.StreamReader]::new($pipe)
-        $writer.WriteLine(($Request | ConvertTo-Json -Compress))
-        $task = $reader.ReadLineAsync()
-        if (!$task.Wait(60000)) { throw 'IPC request timed out' }
-        $reply = $task.Result | ConvertFrom-Json
-        if (!$reply.ok) { throw $reply.status.message }
-        return $reply.status
-    } finally { $pipe.Dispose() }
+function Assert-TxgzNode {
+    param($Node)
+    $table = [string]$Node.route_table
+    if (!$Node.id -or $Node.interface -cnotmatch '\Apmman[a-zA-Z0-9_.-]{1,10}\z' -or
+        $Node.public_key -cnotmatch '\A[A-Za-z0-9+/]{43}=\z' -or
+        $table -cnotmatch '\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\z' -or
+        $table -match '^0x|^(?:main|default|local|all|unspec)$' -or
+        ($table -match '^[0-9]+$' -and ($table.StartsWith('0') -or [uint64]$table -gt [uint32]::MaxValue -or
+            $table -in @('253','254','255')))) {
+        throw 'Invalid test interface, public key or return table.'
+    }
+    $entries = if ($Node.entries) { $Node.entries } else { $Node }
+    foreach ($entry in $entries) {
+        if ($entry.enabled -eq $false) { continue }
+        foreach ($endpoint in @($entry.wireguard_endpoint, $entry.probe_endpoint)) {
+            if ($endpoint -cnotmatch '\A(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):([1-9][0-9]{0,4})\z' -or
+                [int]$Matches[2] -gt 65535) { throw 'Invalid public endpoint.' }
+            Assert-PmmanPublicHost $Matches[1].Trim('[',']')
+        }
+    }
 }
 
-function Master([string] $Path, [string] $Method = 'Get', $Body = $null) {
-    $parameters = @{ Uri = "$($deployment.master)$Path"; Method = $Method; Headers = $script:headers; TimeoutSec = 15 }
-    if ($null -ne $Body) { $parameters.ContentType = 'application/json'; $parameters.Body = $Body | ConvertTo-Json -Compress }
-    Invoke-RestMethod @parameters
+function Get-TxgzEntries {
+    param($Deployment, $Status, [switch]$BeforeProbes)
+    # select_node.node_id and selectedNodeId refer to the entry. Lease node_id,
+    # WG server key, interface and return table belong to the physical node.
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($node in $Deployment.nodes) {
+        Assert-TxgzNode $node
+        $candidates = @($Status.nodes | Where-Object {
+            $physical = if ($_.physicalNodeId) { $_.physicalNodeId } else { $_.nodeId }
+            $physical -ceq $node.id
+        })
+        $entries = if ($node.entries) { @($node.entries | Where-Object { $_.enabled -ne $false }) } else { $node }
+        if (!$candidates.Count -or $candidates.Count -ne @($entries).Count) {
+            throw 'The fixture and master access directory differ.'
+        }
+        foreach ($candidate in $candidates) {
+            $id = if ($candidate.entryId) { $candidate.entryId } else { $candidate.nodeId }
+            if (!$id -or !$seen.Add($id)) { throw 'Ambiguous entry identity.' }
+            $matching = @($entries | Where-Object { (!$_.entry_id -and !$node.entries) -or $_.entry_id -ceq $id })
+            if ($matching.Count -ne 1) { throw 'Unexpected entry for this node.' }
+            $expected = $matching[0]
+            $probe = if ($null -eq $expected.probe_mode) { 'udp' } else { $expected.probe_mode }
+            $actual = if ($null -eq $candidate.probeMode) { 'udp' } else { $candidate.probeMode }
+            if ($probe -cnotin @('udp','icmp') -or $probe -cne $actual -or
+                !$expected.wireguard_endpoint -or !$expected.probe_endpoint -or
+                $candidate.wireguardEndpoint -cne $expected.wireguard_endpoint -or
+                $candidate.probeEndpoint -cne $expected.probe_endpoint -or
+                $candidate.healthy -isnot [bool] -or !$candidate.healthy -or
+                (!$BeforeProbes -and ($null -eq $candidate.latencyMs -or $candidate.latencyMs -lt 0))) {
+                throw 'Expected live, measured entries with the configured endpoints and probe modes.'
+            }
+            [pscustomobject]@{ Id = $id; Node = $node; Entry = $candidate; Probe = $probe }
+        }
+    }
+    if (!$seen.Count -or $seen.Count -ne @($Status.nodes).Count) {
+        throw 'Unconfigured entries are not eligible for public acceptance.'
+    }
 }
 
-function Invoke-TxgzCommand([string] $Command) {
+function Get-TxgzFastest {
+    param([object[]]$Entries)
+    $best = $null
+    foreach ($entry in $Entries) {
+        $candidate = $entry.Entry
+        if (!$best -or $candidate.latencyMs -lt $best.Entry.latencyMs -or
+            ($candidate.latencyMs -eq $best.Entry.latencyMs -and
+                ([int]$candidate.sortOrder -lt [int]$best.Entry.sortOrder -or
+                 ([int]$candidate.sortOrder -eq [int]$best.Entry.sortOrder -and
+                    [string]::CompareOrdinal($entry.Id, $best.Id) -lt 0)))) {
+            $best = $entry
+        }
+    }
+    return $best.Id
+}
+
+function Get-TxgzAddress {
+    param([string]$Value, [int]$Bits, [switch]$Gateway)
+    $pieces = $Value.Split('/')
+    $address = [Net.IPAddress]::Parse($pieces[0])
+    # Gateways may have an interface CIDR. Leases and return routes must
+    # always identify a single peer, never just a covering prefix.
+    if ($pieces.Count -gt 2 -or ($pieces.Count -eq 2 -and
+            ($pieces[1] -cnotmatch '\A[1-9][0-9]{0,2}\z' -or [int]$pieces[1] -gt $Bits -or
+            (!$Gateway -and [int]$pieces[1] -ne $Bits))) -or
+        $address.GetAddressBytes().Length * 8 -ne $Bits -or $pieces[0].Contains('%') -or
+        ($Bits -eq 32 -and $pieces[0] -cne $address.ToString()) -or
+        [Net.IPAddress]::IsLoopback($address) -or $address.Equals([Net.IPAddress]::Any) -or
+        $address.Equals([Net.IPAddress]::IPv6Any)) { throw 'Expected a host address of the correct family.' }
+    return $address.ToString()
+}
+
+function Get-TxgzLease {
+    param($Status, $Selection, [string]$Key, [object[]]$Devices)
+    $matchesId = @($Devices | Where-Object { $_.device_id -ceq $Status.deviceId })
+    if ($matchesId.Count -ne 1 -or $Status.deviceId -cnotmatch '\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z' -or
+        $Key -cnotmatch '\A[A-Za-z0-9+/]{43}=\z') { throw 'No unique lease for this service.' }
+    $device = $matchesId[0]
+    $entry = if ($device.entry_id) { $device.entry_id } else { $device.node_id }
+    if (!$Status.userId -or $device.user_id -cne $Status.userId -or $device.username -cne $Status.username -or
+        $device.status -cne 'active' -or $device.public_key -cne $Key -or [long]$device.config_version -lt 1 -or
+        $device.node_id -cne $Selection.Node.id -or $entry -cne $Selection.Id -or
+        $device.ipv4_mode -cne $Status.ipv4Mode -or $device.ipv6_mode -cne $Status.ipv6Mode -or
+        (Get-TxgzAddress $device.ipv4 32) -cne (Get-TxgzAddress $Status.ipv4 32) -or
+        (Get-TxgzAddress $device.ipv6 128) -cne (Get-TxgzAddress $Status.ipv6 128)) {
+        throw 'Lease does not match this account, key, entry, mode or address.'
+    }
+    return $device
+}
+
+function Assert-TxgzGeneration {
+    param($Expected, [object[]]$Observed)
+    $rows = @($Observed | Where-Object { $_.device_id -ceq $Expected.device_id })
+    if ($rows.Count -ne 1 -or $rows[0].user_id -cne $Expected.user_id -or
+        $rows[0].public_key -cne $Expected.public_key -or $rows[0].config_version -ne $Expected.config_version) {
+        throw 'The observed device is no longer the test generation.'
+    }
+    return $rows[0]
+}
+
+function Get-TxgzHandshake {
+    param([string]$Lines, [string]$Key)
+    foreach ($line in ($Lines -split '\r?\n')) {
+        if (!$line.Trim()) { continue }
+        $pair = $line.Trim() -split '\s+'
+        if ($pair.Count -ne 2 -or $pair[0] -cnotmatch '\A[A-Za-z0-9+/]{43}=\z' -or
+            $pair[1] -cnotmatch '\A[0-9]+\z') { throw 'Invalid handshake observation.' }
+        if ($pair[0] -ceq $Key) {
+            return [long]$pair[1]
+        }
+    }
+    # A configured peer with timestamp zero is different from a missing peer.
+    return $null
+}
+
+function Test-TxgzHostRoute {
+    param([object[]]$Routes, [string]$Interface, [string]$Address, [int]$Bits)
+    $target = Get-TxgzAddress $Address $Bits
+    foreach ($route in $Routes) {
+        if ($route.dev -cne $Interface -or !$route.dst -or $route.dst -ceq 'default') { continue }
+        $destination = $route.dst.Split('/')
+        if ($destination.Count -eq 2 -and $destination[1] -cne [string]$Bits) { continue }
+        if ((Get-TxgzAddress $route.dst $Bits) -ceq $target) { return $true }
+    }
+    return $false
+}
+
+function Read-TxgzObservation {
+    param([ValidateSet('clock','peers','ipv4','ipv6')][string]$Kind, $Node, [switch]$AllowMissingTable)
+    if ($Kind -cne 'clock') { Assert-TxgzNode $Node }
+    $command = switch ($Kind) {
+        'clock' { 'date +%s' }
+        'peers' { "wg show $($Node.interface) latest-handshakes" }
+        'ipv4' { "LC_ALL=C ip -j -4 route show table $($Node.route_table)" }
+        'ipv6' { "LC_ALL=C ip -j -6 route show table $($Node.route_table)" }
+    }
     $info = [Diagnostics.ProcessStartInfo]::new()
-    $info.FileName = (Get-Command ssh.exe).Source
-    $info.Arguments = '-n -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o HostName=1.14.226.49 -o HostKeyAlias=cn-gz02.pmman.tech txgz "' + $Command.Replace('"', '\"') + '"'
+    $info.FileName = (Get-Command ssh.exe -CommandType Application).Source
+    $info.Arguments = '-n -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 txgz "' + $command + '"'
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
-    $info.RedirectStandardInput = $true
-    # All commands here are read-only observations; retry only a stalled SSH
-    # child, never an assertion failure or a remote state-changing operation.
     foreach ($attempt in 1..3) {
         $child = [Diagnostics.Process]::Start($info)
         try {
-            $child.StandardInput.Close()
             $output = $child.StandardOutput.ReadToEndAsync()
-            $errorOutput = $child.StandardError.ReadToEndAsync()
+            $diagnostic = $child.StandardError.ReadToEndAsync()
             if (!$child.WaitForExit(20000)) {
                 $child.Kill()
-                $child.WaitForExit()
-                if ($attempt -eq 3) { throw "Remote verification timed out: $Command" }
-                Write-Host "remote_observation_retry=$attempt command=$Command"
+                if (!$child.WaitForExit(5000) -or $attempt -eq 3) { throw 'SSH observation timed out.' }
                 continue
             }
-            if ($child.ExitCode -ne 0) { throw "Remote verification failed: $Command; $($errorOutput.Result.Trim())" }
+            if ($child.ExitCode -ne 0) {
+                if ($AllowMissingTable -and $Kind -in @('ipv4','ipv6') -and $child.ExitCode -eq 2 -and
+                    $diagnostic.Result -match 'FIB table does not exist') { return '[]' }
+                throw 'SSH observation failed.'
+            }
             return $output.Result.Trim()
         } finally { $child.Dispose() }
     }
 }
 
-function Check-Connection($status, [Int64] $started, [Int64] $remoteStarted) {
-    if ($status.state -ne 'connected' -or $status.tunnelMode -ne 'wireguard') { throw 'Expected a real connected tunnel' }
-    $node = $deployment.nodes | Where-Object id -eq $status.selectedNodeId
-    if (!$node) { throw 'Selected node is not the public test node' }
-    $selected = $status.nodes | Where-Object nodeId -eq $node.id
-    if (!$selected -or $selected.probeEndpoint -ne $node.probe_endpoint -or
-        $selected.wireguardEndpoint -ne $node.wireguard_endpoint -or $null -eq $selected.latencyMs) {
-        throw 'Expected a measured UDP RTT and public UDP-only node endpoints from the master'
-    }
-    $clientKey = (& $wg show $tunnel public-key | Out-String).Trim()
-    $devices = @(Master '/v1/admin/devices')
-    $device = $devices | Where-Object { $_.status -eq 'active' -and $_.public_key -eq $clientKey }
-    if (!$device -or $device.node_id -ne $node.id) { throw 'Master lease does not match Windows key/node' }
-    $windowsHandshake = (& $wg show $tunnel latest-handshakes | Out-String).Trim() -split '\s+'
-    if ($windowsHandshake[0] -ne $node.public_key -or [Int64]$windowsHandshake[1] -lt $started) { throw 'Missing fresh Windows handshake' }
-    $routes4 = Invoke-TxgzCommand "ip -4 route show table $($node.route_table)"
-    $routes6 = Invoke-TxgzCommand "ip -6 route show table $($node.route_table)"
-    if ($routes4 -notmatch [regex]::Escape($device.ipv4) -or $routes6 -notmatch [regex]::Escape($device.ipv6)) { throw 'Missing dual-stack return routes' }
-    foreach ($url in @('http://10.88.0.1:8081/', 'http://[fd88:1000::1]:8081/')) {
-        $body = curl.exe --noproxy '*' --fail --silent --max-time 10 $url
-        if ($LASTEXITCODE -ne 0 -or $body -notmatch 'PMMan txgz real gateway') { throw "Gateway probe failed: $url" }
-    }
-    # A WireGuard responder confirms its handshake when authenticated transport
-    # traffic arrives, so probe the tunnel before checking the server timestamp.
-    $remote = Invoke-TxgzCommand "wg show $($node.interface) latest-handshakes"
-    $line = $remote -split "`n" | Where-Object { ($_ -split '\s+')[0] -eq $clientKey }
-    if (!$line -or [Int64](($line -split '\s+')[1]) -lt $remoteStarted) {
-        throw "Missing fresh remote handshake: peer=$clientKey observed=$line remote_connection_start=$remoteStarted"
-    }
-    Write-Host "connected_node=$($node.id) udp_rtt_ms=$($selected.latencyMs) mode=$($status.ipv4Mode)/$($status.ipv6Mode) client_public_key=$clientKey windows_handshake=$($windowsHandshake[1]) server_handshake=$(($line -split '\s+')[1]) dual_stack_http=passed"
-    return $device
+function Test-TxgzRoute {
+    param($Node, $Device, [int]$Bits, [switch]$Cleanup)
+    $family = if ($Bits -eq 32) { 'ipv4' } else { 'ipv6' }
+    $json = Read-TxgzObservation $family $Node -AllowMissingTable:$Cleanup
+    if (!$json.StartsWith('[')) { throw 'Missing JSON route evidence.' }
+    $routes = @($json | ConvertFrom-Json)
+    return Test-TxgzHostRoute $routes $Node.interface $Device.$family $Bits
 }
 
-function Check-Cleanup {
-    Start-Sleep -Seconds 6
-    foreach ($node in $deployment.nodes) {
-        if (Invoke-TxgzCommand "wg show $($node.interface) peers") { throw 'Remote peer survived disconnect' }
-        if (Invoke-TxgzCommand "ip -4 route show table $($node.route_table) 2>/dev/null || true") { throw 'IPv4 return route survived disconnect' }
-        if (Invoke-TxgzCommand "ip -6 route show table $($node.route_table) 2>/dev/null || true") { throw 'IPv6 return route survived disconnect' }
+function Get-TxgzGateway {
+    param($Node, $Deployment, $Status, [int]$Bits)
+    $field = if ($Bits -eq 32) { 'gateway_ipv4' } else { 'gateway_ipv6' }
+    foreach ($source in @($Node, $Node.network, $Deployment)) {
+        if ($source.$field) { return Get-TxgzAddress $source.$field $Bits -Gateway }
     }
-    if (Get-Service -Name ('WireGuardTunnel$' + $tunnel) -ErrorAction SilentlyContinue) { throw 'Windows tunnel service survived disconnect' }
-    Write-Output 'disconnect_cleanup=passed'
+    foreach ($server in $Status.nodeDnsServers) {
+        if ([Net.IPAddress]::Parse($server).GetAddressBytes().Length * 8 -eq $Bits) {
+            return Get-TxgzAddress $server $Bits
+        }
+    }
+    throw 'Missing test gateway address.'
 }
 
-$process = $null
-try {
-    if (Get-Process pmman-network-service -ErrorAction SilentlyContinue) { throw 'Close the existing PMMan client/service before acceptance' }
-    $process = Start-Process $servicePath -WindowStyle Hidden -PassThru
-    Start-Sleep -Seconds 1
-    $adminLogin = Invoke-RestMethod -Uri "$($deployment.master)/v1/auth/login" -Method Post -ContentType 'application/json' -Body (@{
-        username = $credentials.admin_user; password = $credentials.admin_password
-    } | ConvertTo-Json -Compress)
-    $script:headers = @{ Authorization = "Bearer $($adminLogin.token)" }
-    $status = Ipc @{ action = 'login'; username = $credentials.client_user; password = $credentials.client_password }
-    if (@($status.nodes).Count -ne 2) { throw 'Expected two healthy public nodes' }
-    $selections = if ($RevokeOnly) { @() } else { @('', 'txgz-a', 'txgz-b') }
-    foreach ($selection in $selections) {
-        Write-Output "stage=connect selection=$selection"
-        $null = Ipc @{ action = 'select_node'; node_id = $(if ($selection) { $selection } else { $null }) }
-        $remoteStarted = [Int64](Invoke-TxgzCommand 'date +%s')
-        $started = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-        $status = Ipc @{ action = 'connect' }
-        $device = Check-Connection $status $started $remoteStarted
-        if ($selection -and $status.selectedNodeId -ne $selection) { throw 'Manual node selection failed' }
-        if (!$selection) {
-            $fastest = $status.nodes | Where-Object { $null -ne $_.latencyMs } | Sort-Object latencyMs | Select-Object -First 1
-            if ($fastest.nodeId -ne $status.selectedNodeId) { throw 'Automatic selection did not choose lowest latency' }
-            Write-Output 'automatic_lowest_latency=passed'
+function Test-TxgzGatewayTraffic {
+    param($Node, $Status)
+    $port = if ($Node.gateway_http_port) { $Node.gateway_http_port }
+        elseif ($deployment.gateway_http_port) { $deployment.gateway_http_port } else { 8081 }
+    if ([string]$port -cnotmatch '\A[1-9][0-9]{0,4}\z' -or [int]$port -gt 65535) { throw 'Invalid gateway port.' }
+    foreach ($bits in @(32,128)) {
+        $gateway = Get-TxgzGateway $Node $deployment $Status $bits
+        $route = @(Find-NetRoute -RemoteIPAddress $gateway | Where-Object { $_.InterfaceAlias -eq $tunnel })
+        if (!$route.Count) { throw 'The gateway is not routed through this tunnel.' }
+        $origin = if ($bits -eq 32) { $gateway } else { "[$gateway]" }
+        $source = if ($bits -eq 32) { Get-TxgzAddress $Status.ipv4 32 } else { Get-TxgzAddress $Status.ipv6 128 }
+        # This is the isolated gateway's in-tunnel business fixture, never a
+        # node API or a latency measurement. No cookies or bearer are sent.
+        $body = & curl.exe --disable --noproxy '*' --interface $source --fail --silent --max-time 10 "http://$($origin):$port/"
+        if ($LASTEXITCODE -ne 0 -or $body -cne 'PMMan txgz real gateway') { throw 'Gateway traffic failed.' }
+        if ($Status.ipv4Mode -in @('split','global')) {
+            $answers = @(Resolve-DnsName -Name $dnsName -Type A -QuickTimeout -Server $gateway -DnsOnly -NoHostsFile |
+                Where-Object { $_.IPAddress })
+            if (!$answers.Count) { throw 'Gateway DNS failed.' }
         }
-        $null = Ipc @{ action = 'disconnect' }
-        Check-Cleanup
     }
-    $modes = if ($RevokeOnly) { @() } else { @('split', 'global') }
-    foreach ($mode in $modes) {
-        Write-Output "stage=connect mode=$mode"
-        $null = Ipc @{ action = 'set_traffic_mode'; ipv4_mode = $mode; ipv6_mode = $mode }
-        $remoteStarted = [Int64](Invoke-TxgzCommand 'date +%s')
-        $started = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-        $status = Ipc @{ action = 'connect' }
-        $device = Check-Connection $status $started $remoteStarted
-        foreach ($dnsServer in @('10.88.0.1', 'fd88:1000::1')) {
-            $dns = Resolve-DnsName pmman.tech -Type A -QuickTimeout -Server $dnsServer -DnsOnly -ErrorAction Stop
-            if (!$dns) { throw "Gateway DNS resolution failed: $dnsServer" }
-        }
-        Write-Output 'dual_stack_gateway_dns=passed'
-        if ($mode -eq 'global') {
-            $external = curl.exe --ipv4 --noproxy '*' --fail --silent --max-time 15 https://www.baidu.com/
-            if ($LASTEXITCODE -ne 0) { throw 'Global forwarded IPv4 HTTPS failed' }
-            Write-Output 'global_forwarded_https=passed'
-        }
-        $null = Ipc @{ action = 'disconnect' }
-        Check-Cleanup
+    if ($Status.ipv4Mode -ceq 'global') {
+        $source = Get-TxgzAddress $Status.ipv4 32
+        $null = & curl.exe --disable --ipv4 --noproxy '*' --interface $source --fail --silent --max-time 15 $externalUrl
+        if ($LASTEXITCODE -ne 0) { throw 'Global mode HTTPS failed.' }
     }
-    Write-Output 'stage=admin_revoke'
-    $null = Ipc @{ action = 'set_traffic_mode'; ipv4_mode = 'internal'; ipv6_mode = 'internal' }
-    $remoteStarted = [Int64](Invoke-TxgzCommand 'date +%s')
-    $started = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-    $status = Ipc @{ action = 'connect' }
-    $device = Check-Connection $status $started $remoteStarted
-    $null = Master "/v1/admin/devices/$($device.device_id)/revoke" 'Post'
-    $revoked = $false
-    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+}
+
+function Wait-TxgzCleanup {
+    param($Device)
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $status = Invoke-PmmanAcceptanceIpc $service @{ action = 'status' }
+        $lease = Assert-TxgzGeneration $Device @(Invoke-PmmanMaster $master '/v1/admin/devices' $token)
+        $cleared = $status.state -ceq 'disconnected' -and !$status.cleanupPending -and !$status.tunnelMode -and
+            $lease.status -ceq 'revoked' -and !(Get-Service -Name ('WireGuardTunnel$' + $tunnel) -ErrorAction SilentlyContinue)
+        if ($cleared) {
+            foreach ($node in $deployment.nodes) {
+                $time = Get-TxgzHandshake (Read-TxgzObservation 'peers' $node) $Device.public_key
+                if ($null -ne $time -or (Test-TxgzRoute $node $Device 32 -Cleanup) -or
+                    (Test-TxgzRoute $node $Device 128 -Cleanup)) {
+                    $cleared = $false
+                    break
+                }
+            }
+            if ($cleared) { return }
+        }
         Start-Sleep -Seconds 1
-        $status = Ipc @{ action = 'status' }
-        if ($status.state -eq 'disconnected') { $revoked = $true; break }
-    }
-    if (!$revoked) { throw 'Admin revoke did not disconnect the Windows client' }
-    Check-Cleanup
-    Write-Output 'admin_remote_revoke=passed'
-    if (!$RevokeOnly) { Write-Output 'public_wireguard_verification=passed' }
-} catch {
-    Write-Output "public_wireguard_verification=failed error=$($_.Exception.Message)"
-    exit 1
-} finally {
-    try { $null = Ipc @{ action = 'disconnect' } } catch {}
-    if ($process -and !$process.HasExited) { Stop-Process -Id $process.Id -Force }
-    Stop-Transcript | Out-Null
+    } while ($deadline.Elapsed.TotalSeconds -lt 60)
+    throw 'The test lease, tunnel, peer or return routes were not removed.'
 }
+
+function Invoke-TxgzCase {
+    param([string]$Id, [string]$Mode, [switch]$Revoke)
+    $script:phase = 'select_entry'
+    $null = Invoke-PmmanAcceptanceIpc $service @{ action = 'select_node'; node_id = $(if ($Id) { $Id } else { $null }) }
+    $before = Invoke-PmmanAcceptanceIpc $service @{ action = 'set_traffic_mode'; ipv4_mode = $Mode; ipv6_mode = $Mode }
+    $null = Get-TxgzEntries $deployment $before
+    $script:phase = 'account_idle'
+    $previous = @(Invoke-PmmanMaster $master '/v1/admin/devices' $token |
+        Where-Object { $_.user_id -ceq $account.userId })
+    if ($previous.Count -gt 1 -or ($previous.Count -and $previous[0].status -ceq 'active')) {
+        throw 'Refusing to replace a preexisting account connection.'
+    }
+
+    $script:phase = 'connect'
+    $remoteStart = [long](Read-TxgzObservation 'clock')
+    if ($remoteStart -le 0) { throw 'Invalid server clock.' }
+    $started = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $status = Invoke-PmmanAcceptanceIpc $service @{ action = 'connect' }
+    if ($status.state -cne 'connected' -or $status.tunnelMode -cne 'wireguard' -or
+        $status.userId -cne $account.userId -or $status.ipv4Mode -cne $Mode -or $status.ipv6Mode -cne $Mode) {
+        throw 'Missing authenticated WireGuard connection or expected traffic mode.'
+    }
+    $entries = @(Get-TxgzEntries $deployment $status)
+    $selected = $entries | Where-Object { $_.Id -ceq $status.selectedNodeId }
+    if (!$selected -or ($Id -and ($selected.Id -cne $Id -or $status.nodeSelection -cne 'manual')) -or
+        (!$Id -and ($status.nodeSelection -cne 'auto' -or $selected.Id -cne (Get-TxgzFastest $entries)))) {
+        throw 'The selected entry does not match the request.'
+    }
+    $script:phase = 'lease'
+    $key = (& $wg show $tunnel public-key | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot read the tunnel key.' }
+    $device = Get-TxgzLease $status $selected $key @(Invoke-PmmanMaster $master '/v1/admin/devices' $token)
+    if ($previous.Count -and ($previous[0].public_key -ceq $key -or
+        ($previous[0].device_id -ceq $device.device_id -and $previous[0].config_version -ge $device.config_version))) {
+        throw 'No fresh connection generation.'
+    }
+    $script:phase = 'windows_handshake'
+    $local = (& $wg show $tunnel latest-handshakes | Out-String)
+    if ($LASTEXITCODE -ne 0 -or (Get-TxgzHandshake $local $selected.Node.public_key) -lt $started) {
+        throw 'A new handshake from the expected server is required.'
+    }
+    $script:phase = 'gateway_traffic'
+    Test-TxgzGatewayTraffic $selected.Node $status
+    # Authenticated traffic confirms the handshake on the responder.
+    $script:phase = 'node_handshake'
+    $remote = Read-TxgzObservation 'peers' $selected.Node
+    if ((Get-TxgzHandshake $remote $key) -lt $remoteStart) { throw 'Missing fresh node handshake.' }
+    $script:phase = 'return_routes'
+    if (!(Test-TxgzRoute $selected.Node $device 32) -or !(Test-TxgzRoute $selected.Node $device 128)) {
+        throw 'Missing dual-stack return routes for this peer.'
+    }
+
+    if ($Revoke) {
+        $script:phase = 'admin_revoke'
+        # The master reuses device IDs across sessions. Recheck the exact
+        # account, key, addresses and generation immediately before revocation.
+        $current = Get-TxgzLease $status $selected $key @(Invoke-PmmanMaster $master '/v1/admin/devices' $token)
+        $null = Assert-TxgzGeneration $device @($current)
+        Invoke-PmmanMaster $master "/v1/admin/devices/$($device.device_id)/revoke" $token
+    } else {
+        $script:phase = 'disconnect'
+        $null = Invoke-PmmanAcceptanceIpc $service @{ action = 'disconnect' }
+    }
+    $script:phase = 'lease_cleanup'
+    Wait-TxgzCleanup $device
+    $selection = if ($Id) { 'manual' } else { 'auto' }
+    $result.cases += [ordered]@{
+        selection = $selection; mode = $Mode; probe = $selected.Probe; rtt_ms = [long]$selected.Entry.latencyMs
+        dual_stack = $true; fresh_handshakes = $true; cleanup = $true; admin_revoke = [bool]$Revoke
+    }
+    Write-Output "selection=$selection mode=$Mode probe=$($selected.Probe) dual_stack_http=passed disconnect_cleanup=passed"
+}
+
+$result = [ordered]@{ passed = $false; cases = @(); error = $null }
+$token = $service = $null
+$phase = 'test_profile'
+try {
+    $root = Split-Path -Parent $PSScriptRoot
+    if (!$DeploymentPath) { $DeploymentPath = Join-Path $root 'artifacts\txgz-deployment.json' }
+    if (!$CredentialsPath) { $CredentialsPath = Join-Path $root 'artifacts\txgz-credentials.json' }
+    if (!$ServicePath) { $ServicePath = Join-Path $root 'artifacts\standalone\pmman-network-service.exe' }
+    $deployment = Get-Content -Raw -LiteralPath $DeploymentPath -Encoding UTF8 | ConvertFrom-Json
+    if ($deployment.profile -eq 'production' -or !$deployment.nodes) {
+        throw 'Production bootstrap metadata is not an isolated acceptance profile.'
+    }
+    foreach ($node in $deployment.nodes) { Assert-TxgzNode $node }
+    $master = Get-PmmanPublicBase $deployment.master
+    $dnsName = if ($deployment.dns_probe_name) { $deployment.dns_probe_name } else { ([uri]$master).DnsSafeHost }
+    $externalUrl = if ($deployment.global_https_url) { Get-PmmanPublicBase $deployment.global_https_url }
+        else { 'https://www.baidu.com/' }
+    $wg = Join-Path $env:ProgramFiles 'WireGuard\wg.exe'
+    if (!(Test-Path -LiteralPath $wg -PathType Leaf)) { throw 'The guest requires WireGuard.' }
+    $phase = 'test_credentials'
+    $credentials = Get-Content -Raw -LiteralPath $CredentialsPath -Encoding UTF8 | ConvertFrom-Json
+    if (!$credentials.client_user -or !$credentials.client_password -or !$credentials.admin_user -or
+        !$credentials.admin_password -or $credentials.client_user -eq $credentials.admin_user -or
+        ($credentials.master -and (Get-PmmanPublicBase $credentials.master) -cne $master)) {
+        throw 'A dedicated test account and separate administrator are required.'
+    }
+    $phase = 'ssh_clock'
+    if ([long](Read-TxgzObservation 'clock') -le 0) { throw 'Missing test host clock.' }
+    $phase = 'admin_login'
+    $admin = Invoke-PmmanMaster -Base $master -Path '/v1/auth/login' -Login @{
+        username = $credentials.admin_user; password = $credentials.admin_password
+    }
+    $token = $admin.token
+    if (!$token -or $admin.role -cne 'admin' -or $admin.must_change_password) { throw 'Test administrator is unavailable.' }
+    $phase = 'client_login'
+    $tunnel = 'pmman-qa-' + [Guid]::NewGuid().ToString('N').Substring(0,12)
+    $service = Start-PmmanAcceptanceService $ServicePath $master $tunnel
+    $account = Invoke-PmmanAcceptanceIpc $service @{
+        action = 'login'; username = $credentials.client_user; password = $credentials.client_password
+    }
+    if (!$account.authenticated -or $account.role -cne 'user' -or !$account.userId -or
+        $account.username -cne $credentials.client_user) { throw 'Test account login failed.' }
+    $phase = 'access_directory'
+    $null = Get-TxgzEntries $deployment $account -BeforeProbes
+    $directory = Invoke-PmmanAcceptanceIpc $service @{ action = 'list_nodes' }
+    $entries = @(Get-TxgzEntries $deployment $directory)
+    if (!$RevokeOnly) {
+        Invoke-TxgzCase -Mode 'internal'
+        Write-Output 'automatic_lowest_latency=passed'
+        foreach ($entry in $entries) { Invoke-TxgzCase -Id $entry.Id -Mode 'internal' }
+        foreach ($mode in @('split','global')) { Invoke-TxgzCase -Id $entries[-1].Id -Mode $mode }
+        Write-Output 'dual_stack_gateway_dns=passed'
+        Write-Output 'global_forwarded_https=passed'
+    }
+    Invoke-TxgzCase -Mode 'internal' -Revoke
+    Write-Output 'admin_remote_revoke=passed'
+    $result.passed = $true
+} catch {
+    # Do not put raw IPC, HTTP, SSH or JSON parse errors in the guest evidence.
+    $result.error = $phase
+} finally {
+    if ($service) {
+        try {
+            $null = Invoke-PmmanAcceptanceIpc $service @{ action = 'prepare_exit' }
+            $loggedOut = Invoke-PmmanAcceptanceIpc $service @{ action = 'logout' }
+            if ($loggedOut.authenticated -or $loggedOut.cleanupPending) { throw 'Logout failed.' }
+            Stop-PmmanAcceptanceProcess $service
+        } catch {
+            # Parent-loss cleanup remains active if the helper could not
+            # confirm teardown. The broker owns all remaining guest processes.
+            $result.passed = $false
+            if (!$result.error) { $result.error = 'service_cleanup' }
+        }
+    }
+    if ($token) {
+        try { Invoke-PmmanMaster $master '/v1/auth/logout' $token }
+        catch { $result.passed = $false; if (!$result.error) { $result.error = 'admin_logout' } }
+    }
+    Write-PmmanAcceptanceResult $OutFile $result
+}
+if (!$result.passed) {
+    Write-Output "public_wireguard_verification=failed stage=$($result.error)"
+    exit 1
+}
+if (!$RevokeOnly) { Write-Output 'public_wireguard_verification=passed' }

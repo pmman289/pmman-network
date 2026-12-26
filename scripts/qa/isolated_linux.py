@@ -82,7 +82,7 @@ def launch(*args, env=None):
                 os.killpg(process.pid, signal.SIGKILL)
 
 
-def request(path, data=None, token=None, *, expected=200, method=None, headers=None):
+def request(path, data=None, token=None, *, expected=200, method=None, headers=None, response_headers=None):
     client = http.client.HTTPConnection("127.0.0.1", 18787, timeout=15)
     hdr = {"Content-Type": "application/json", **(headers or {})}
     if token:
@@ -92,6 +92,8 @@ def request(path, data=None, token=None, *, expected=200, method=None, headers=N
                        data if data is None or isinstance(data, bytes) else json.dumps(data).encode(), hdr)
         response = client.getresponse()
         body = response.read()
+        if response_headers is not None:
+            response_headers.update((name.lower(), value) for name, value in response.getheaders())
         if response.status not in ((expected,) if isinstance(expected, int) else expected):
             raise AssertionError(f"{path} expected HTTP {expected}, got {response.status}")
         if not body:
@@ -137,7 +139,9 @@ def benchmark(token, rounds, count, workers):
     for endpoint in ["/healthz", "/v1/admin/address-pools", "/v1/admin/users"]:
         request(endpoint, token=token)
         for iteration in range(rounds):
-            barrier = threading.Barrier(workers + 1, timeout=15)
+            # Timing starts after every worker has opened and warmed its connection.
+            started = []
+            barrier = threading.Barrier(workers + 1, action=lambda: started.append(time.monotonic()), timeout=15)
 
             def batch():
                 durations = []
@@ -164,14 +168,59 @@ def benchmark(token, rounds, count, workers):
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                 tasks = [pool.submit(batch) for _ in range(workers)]
-                start = time.monotonic()
                 barrier.wait()
-                elapsed = sorted(x for task in tasks for x in task.result())
-                seconds = time.monotonic() - start
+                durations = [task.result() for task in tasks]
+                seconds = time.monotonic() - started[0]
+                elapsed = sorted(x for batch_result in durations for x in batch_result)
             pct = lambda p: round(elapsed[math.ceil(p * len(elapsed)) - 1], 3)
             print(json.dumps({"path": endpoint, "run": iteration + 1, "requests": len(elapsed),
                               "concurrency": workers, "p50_ms": pct(.5), "p95_ms": pct(.95),
                               "p99_ms": pct(.99), "rps": round(len(elapsed) / seconds, 1)}), flush=True)
+
+
+def benchmark_policies(token, rounds, members):
+    """Measure the admin collectPolicies path against either API generation.
+
+    Only the users list and the necessary per-user reads are counted. The
+    three independent entry, allocation and device calls are identical for
+    both implementations and are intentionally excluded. Use four keep-alive
+    connections, including on the original server.
+    """
+    path = "/v1/admin/users"
+    for index in range(members):
+        request(path, {"username": f"bench-{index:04d}", "password": secrets.token_hex(24)}, token)
+    with contextlib.ExitStack() as stack, concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        clients = [stack.enter_context(contextlib.closing(http.client.HTTPConnection("127.0.0.1", 18787,
+                                                                                     timeout=10)))
+                   for _ in range(4)]
+
+        def read(client, route):
+            client.request("GET", route, headers={"Authorization": "Bearer " + token})
+            response = client.getresponse()
+            data = response.read()
+            if response.status != 200:
+                raise AssertionError(f"policy benchmark: HTTP {response.status}")
+            return json.loads(data)
+
+        def batch(client, users):
+            return {u["user_id"]: read(client, path + "/" + u["username"] + "/port-forward-policy")
+                    for u in users}
+
+        for iteration in range(rounds + 1):
+            start = time.monotonic()
+            users = [u for u in read(clients[0], path) if u["role"] == "user"]
+            policies = {u["user_id"]: u["port_forward_policy"] for u in users if u.get("port_forward_policy")}
+            missing = [u for u in users if u["user_id"] not in policies]
+            futures = [pool.submit(batch, client, missing[i::4]) for i, client in enumerate(clients)
+                       if i < len(missing)]
+            for future in futures:
+                policies.update(future.result())
+            elapsed = (time.monotonic() - start) * 1000
+            if len(policies) != members or any(item.get("enabled") is not False for item in policies.values()):
+                raise AssertionError("policy response incomplete or grants changed")
+            if iteration:
+                print(json.dumps({"path": "collectPolicies", "run": iteration, "members": members,
+                                  "requests": len(missing) + 1, "elapsed_ms": round(elapsed, 3)}), flush=True)
 
 
 def dns_backend(sock):
@@ -229,6 +278,14 @@ def wireguard(root, master, node_bin, admin, check_expiry):
             user, expected=204)
     request("/v1/client/connections", {"public_key": "invalid"}, user, expected=400)
     check(request("/v1/client/nodes", token=user) == [], "no bundled nodes, role and registration validation")
+    for enabled, expected in [(True, "internal,ipv4_global,ipv6_split"), (False, "internal")]:
+        request("/v1/admin/users/qa-user/capabilities",
+                {"allow_ipv4_global": enabled, "allow_ipv4_split": False, "allow_ipv6_global": False,
+                 "allow_ipv6_split": enabled}, admin, expected=204)
+        headers = {}
+        check(request("/v1/client/nodes", token=user, response_headers=headers) == []
+              and headers.get("x-pmman-traffic-modes") == expected and headers.get("cache-control") == "no-store",
+              ("grant" if enabled else "revoke") + " refreshes modes on the same session with legacy array body")
     enrollment = request("/v1/admin/nodes", {"node_id": prefix, "name": "QA", "route_table": "58380",
                                               "wireguard_interface": "pmman-wg"}, admin)
     check(request("/v1/client/nodes", token=user) == [], "pending node hidden")
@@ -343,6 +400,8 @@ def execute(args):
             check(len(request("/v1/admin/users", token=admin)) == 1, "first-login gate and isolated PostgreSQL")
             if args.bench:
                 benchmark(admin, args.rounds, args.count, args.workers)
+                if args.policy_users:
+                    benchmark_policies(admin, args.rounds, args.policy_users)
             else:
                 wireguard(root, master, args.node, admin, args.expire)
 
@@ -357,11 +416,14 @@ def main():
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--count", type=int, default=24)
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--policy-users", type=int, default=0, help="also time policy collection for N new members")
     parser.add_argument("--isolated-net", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--host-net", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.master.is_file() or not args.bench and not (args.node and args.node.is_file()):
         parser.error("supply release binaries, or --bench with --master")
+    if not 0 <= args.policy_users <= 128 or (args.policy_users and not args.bench):
+        parser.error("--policy-users requires --bench and a value from 0 to 128")
     if args.isolated_net:
         def interrupted(_signum, _frame):
             raise RuntimeError("isolated test interrupted or timed out")
