@@ -45,6 +45,21 @@ fn validate_client_release_file_name(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/'))
 }
 
+fn validate_upload_name(name: Option<&str>) -> Result<(), &'static str> {
+    let name = name.ok_or("安装包文件名缺失")?;
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with("-setup.exe") || lower.ends_with("_setup.exe") || lower == "setup.exe" {
+        return Err("请选择轻量更新包，不能发布首次安装包");
+    }
+    if !lower.ends_with(".exe")
+        || !validate_client_release_file_name(name)
+        || name.contains(['/', '\\'])
+    {
+        return Err("安装包必须是安全的 .exe 文件名");
+    }
+    Ok(())
+}
+
 fn validate_client_release_channel(value: &str) -> Result<(), String> {
     if matches!(value, "stable" | "beta") {
         Ok(())
@@ -391,8 +406,11 @@ pub(super) async fn parse_client_release_upload(
 }
 
 fn validate_release_input(input: &UploadedClientRelease) -> Result<semver::Version, String> {
-    if input.package.as_ref().is_some_and(|bytes| bytes.is_empty()) {
-        return Err("上传的安装包不能为空".into());
+    if let Some(package) = &input.package {
+        if package.is_empty() {
+            return Err("上传的安装包不能为空".into());
+        }
+        validate_upload_name(input.package_name.as_deref())?;
     }
     if !matches!(input.channel.as_str(), "stable" | "beta") {
         return Err("发布渠道必须是 stable 或 beta".into());
@@ -546,20 +564,6 @@ pub(super) async fn create_admin_client_release(
         .package
         .as_deref()
         .ok_or_else(|| release_error(StatusCode::BAD_REQUEST, "创建版本必须上传 .exe 安装包"))?;
-    let filename = input
-        .package_name
-        .as_deref()
-        .ok_or_else(|| release_error(StatusCode::BAD_REQUEST, "安装包文件名缺失"))?;
-    if !filename.to_ascii_lowercase().ends_with(".exe")
-        || !validate_client_release_file_name(filename)
-        || filename.contains('/')
-        || filename.contains('\\')
-    {
-        return Err(release_error(
-            StatusCode::BAD_REQUEST,
-            "安装包必须是安全的 .exe 文件名",
-        ));
-    };
     installer::validate(package, &input.version)
         .map_err(|error| release_error(StatusCode::BAD_REQUEST, error))?;
     let channel_dir = state
@@ -580,6 +584,7 @@ pub(super) async fn create_admin_client_release(
     {
         return Err(release_error(StatusCode::CONFLICT, "该版本已经存在"));
     }
+    let sha256 = format!("{:x}", Sha256::digest(package));
     let manifest = ClientReleaseManifest {
         product: "pmman-network-client".into(),
         channel: input.channel.clone(),
@@ -588,13 +593,9 @@ pub(super) async fn create_admin_client_release(
         version: version.to_string(),
         min_supported_version: input.min_supported_version,
         mandatory_after: input.mandatory_after,
-        installer_file: format!(
-            "{}/pmman-network-{:x}.exe",
-            version,
-            Sha256::digest(package)
-        ),
+        installer_file: format!("{version}/pmman-network-{sha256}.exe"),
         size: package.len() as u64,
-        sha256: format!("{:x}", Sha256::digest(package)),
+        sha256,
         signature: String::new(),
         published_at: Utc::now().to_rfc3339(),
         release_notes: input.release_notes,
@@ -653,28 +654,7 @@ pub(super) async fn edit_admin_client_release(
     input.version = version.clone();
     let _ = validate_release_input(&input)
         .map_err(|error| release_error(StatusCode::BAD_REQUEST, error))?;
-    let (installer_file, package) = if let Some(bytes) = input.package.as_deref() {
-        let filename = input
-            .package_name
-            .as_deref()
-            .ok_or_else(|| release_error(StatusCode::BAD_REQUEST, "安装包文件名缺失"))?;
-        if !filename.to_ascii_lowercase().ends_with(".exe")
-            || !validate_client_release_file_name(filename)
-            || filename.contains('/')
-            || filename.contains('\\')
-        {
-            return Err(release_error(
-                StatusCode::BAD_REQUEST,
-                "安装包必须是安全的 .exe 文件名",
-            ));
-        }
-        (
-            format!("{}/pmman-network-{:x}.exe", version, Sha256::digest(bytes)),
-            Some(bytes),
-        )
-    } else {
-        (old.installer_file.clone(), None)
-    };
+    let package = input.package.as_deref();
     let previous;
     let payload = if let Some(bytes) = package {
         bytes
@@ -686,6 +666,12 @@ pub(super) async fn edit_admin_client_release(
     };
     installer::validate(payload, &version)
         .map_err(|error| release_error(StatusCode::BAD_REQUEST, error))?;
+    let (installer_file, sha256) = if let Some(bytes) = package {
+        let sha256 = format!("{:x}", Sha256::digest(bytes));
+        (format!("{version}/pmman-network-{sha256}.exe"), sha256)
+    } else {
+        (old.installer_file, old.sha256)
+    };
     let manifest = ClientReleaseManifest {
         product: old.product,
         channel: channel.clone(),
@@ -696,9 +682,7 @@ pub(super) async fn edit_admin_client_release(
         mandatory_after: input.mandatory_after,
         installer_file,
         size: package.map(|bytes| bytes.len() as u64).unwrap_or(old.size),
-        sha256: package
-            .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
-            .unwrap_or(old.sha256),
+        sha256,
         signature: String::new(),
         published_at: old.published_at,
         release_notes: input.release_notes,
@@ -869,6 +853,35 @@ pub(super) async fn client_release_download(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_setup_names_before_renaming_an_uploaded_executable() {
+        for name in [
+            "Pmman Network_0.2.0-alpha_no-webview2_x64-setup.exe",
+            "Pmman_Network_0.1.25-alpha_x64-SETUP.EXE",
+            "installer_setup.exe",
+            "setup.exe",
+        ] {
+            assert!(validate_upload_name(Some(name))
+                .unwrap_err()
+                .contains("轻量更新包"));
+        }
+        for name in [
+            None,
+            Some(""),
+            Some("../a.exe"),
+            Some("a\\b.exe"),
+            Some("a.zip"),
+        ] {
+            assert!(validate_upload_name(name).is_err());
+        }
+        for name in [
+            "Pmman-Network-0.1.25-alpha-x64-update.exe",
+            "pmman-network-update.exe",
+        ] {
+            assert!(validate_upload_name(Some(name)).is_ok());
+        }
+    }
 
     #[test]
     fn published_manifest_generation_stops_stale_deletes_and_edits() {

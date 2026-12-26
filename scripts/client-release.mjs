@@ -11,6 +11,11 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  isUpdateFileName,
+  isUpdatePackage,
+  readPackageMetadata,
+} from '../admin/src/utils/releasePackage.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const production = 'https://network.pmman.tech';
@@ -392,10 +397,18 @@ export async function runRelease(
     );
   versionParts(version);
   if (operation === 'publish') checkMetadata(options);
+  check(
+    typeof options.artifact === 'string' && isUpdateFileName(options.artifact),
+    'Select a lightweight update .exe instead of a setup installer.',
+  );
   const artifact = readFile(options.artifact);
   check(
     artifact.length && artifact.length <= 64 * MiB && digest(artifact) === options.sha256,
     'The local package changed after inspection.',
+  );
+  check(
+    isUpdatePackage(readPackageMetadata(artifact), version, compareVersions),
+    'Expected a Pmman Network lightweight update package for the requested version.',
   );
   if (operation === 'publish' && options.dryRun)
     return [

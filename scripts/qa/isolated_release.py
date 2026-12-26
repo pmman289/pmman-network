@@ -3,7 +3,8 @@
 
 Run as root via ssh wsl from the repository after pnpm --dir admin build.
 Supply --baseline and --candidate paths to actual Pmman-Network-<version>-
-x64-update.exe files, plus --node /path/to/node if needed (Node >= 22.13).
+x64-update.exe files, optionally --initial-installer for a same-version
+SystemWebView package. Use --node /path/to/node if needed (Node >= 22.13).
 Requires the cached musl toolchain, Cargo dependencies and postgres:16-alpine.
 Neither Windows package is executed. All test data is disposable.
 """
@@ -34,7 +35,19 @@ ADMIN = "/v1/admin/client-releases/beta"
 REPO = Path(__file__).resolve().parents[2]
 
 
-def stage(root, inputs):
+def copy_package(path, dest):
+    if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 64 << 20:
+        raise ValueError("expected a regular Windows package up to 64 MiB")
+    with path.open("rb") as source, dest.open("xb") as output:
+        before = os.fstat(source.fileno())
+        shutil.copyfileobj(source, output)
+        after = path.stat()
+        if (not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns
+                or before.st_size != output.tell() or not 0 < output.tell() <= 64 << 20):
+            raise ValueError("package changed while staging")
+
+
+def stage(root, inputs, initial=None):
     # Explicit allowlist. In particular, do not copy config/, artifacts/, an
     # existing server binary, cached target files or checkout credentials.
     for relative in ("server/src", "protocol/src", "server/admin-dist"):
@@ -45,7 +58,7 @@ def stage(root, inputs):
     for relative in (
         "server/Cargo.toml", "server/Cargo.lock", "server/build.rs",
         "protocol/Cargo.toml", "protocol/Cargo.lock", "config/bird/pmman_network.conf",
-        "scripts/client-release.mjs", "scripts/qa/isolated_linux.py",
+        "scripts/client-release.mjs", "admin/src/utils/releasePackage.mjs", "scripts/qa/isolated_linux.py",
         "scripts/qa/isolated_release.py", "scripts/qa/isolated_release.mjs",
     ):
         source = REPO / relative
@@ -58,19 +71,17 @@ def stage(root, inputs):
     versions = []
     for path in inputs:
         match = PACKAGE.fullmatch(path.name)
-        if not match or path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 64 << 20:
+        if not match:
             raise ValueError("expected a regular Pmman-Network-<version>-x64-update.exe up to 64 MiB")
         version = match[1]
         if version in versions:
             raise ValueError("expected two distinct versions, oldest first")
         versions.append(version)
-        with path.open("rb") as source, (root / "artifacts" / path.name).open("xb") as dest:
-            before = os.fstat(source.fileno())
-            shutil.copyfileobj(source, dest)
-            after = path.stat()
-            if (not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns
-                    or before.st_size != dest.tell() or not 0 < dest.tell() <= 64 << 20):
-                raise ValueError("update changed while staging")
+        copy_package(path, root / "artifacts" / path.name)
+    if initial is not None:
+        if initial.name != f"Pmman Network_{versions[1]}_no-webview2_x64-setup.exe":
+            raise ValueError("expected a matching system-WebView first installer")
+        copy_package(initial, root / "artifacts" / "initial.exe")
     return versions
 
 
@@ -207,6 +218,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", required=True)
     parser.add_argument("--candidate", required=True)
+    parser.add_argument("--initial-installer", type=Path)
     parser.add_argument("--node", default="node")
     parser.add_argument("--host-net", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--isolated-net", type=int, help=argparse.SUPPRESS)
@@ -232,7 +244,7 @@ def main():
     signal.signal(signal.SIGHUP, interrupted)
     with tempfile.TemporaryDirectory(prefix="pmman-release-qa-", dir="/root") as scratch:
         root = Path(scratch)
-        versions = stage(root, [Path(args.baseline), Path(args.candidate)])
+        versions = stage(root, [Path(args.baseline), Path(args.candidate)], args.initial_installer)
         isolated(root, node, versions)
 
 

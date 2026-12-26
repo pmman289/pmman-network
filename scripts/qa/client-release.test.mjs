@@ -14,7 +14,68 @@ const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 const publicBase64 = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url').toString(
   'base64',
 );
-const bytes = randomBytes(257);
+// In-memory PE resource fixture. There is no executable code or NSIS archive.
+// The server tests the actual container and CRC separately.
+function packageBytes(version, role = 'update', product = 'Pmman Network') {
+  const pad = (bytes) => Buffer.concat([bytes, Buffer.alloc((4 - (bytes.length % 4)) % 4)]);
+  const wide = (str) => Buffer.from(str + '\0', 'utf16le');
+  function block(key, value, ...children) {
+    const string = typeof value === 'string';
+    const head = pad(Buffer.concat([Buffer.alloc(6), wide(key)]));
+    const data = string ? wide(value) : value;
+    const result = Buffer.concat([head, pad(data), ...children]);
+    result.writeUInt16LE(result.length);
+    result.writeUInt16LE(data.length / (string ? 2 : 1), 2);
+    result.writeUInt16LE(Number(string), 4);
+    return result;
+  }
+  const fixed = Buffer.alloc(52);
+  fixed.writeUInt32LE(0xfeef04bd);
+  const table = block(
+    '040904b0',
+    Buffer.alloc(0),
+    block('ProductName', product),
+    block('ProductVersion', version),
+    block('FileVersion', version),
+    ...(role === null ? [] : [block('PmmanPackageRole', role)]),
+  );
+  const resource = block(
+    'VS_VERSION_INFO',
+    fixed,
+    block('StringFileInfo', Buffer.alloc(0), table),
+    block('VarFileInfo', Buffer.alloc(0), block('Translation', Buffer.from([9, 4, 176, 4]))),
+  );
+  const image = Buffer.alloc(0x600);
+  image.write('MZ');
+  image.writeUInt32LE(0x80, 0x3c);
+  image.write('PE', 0x80);
+  image.writeUInt16LE(0x14c, 0x84);
+  image.writeUInt16LE(1, 0x86);
+  image.writeUInt16LE(224, 0x94);
+  image.writeUInt16LE(0x10b, 0x98);
+  image.writeUInt32LE(16, 0x98 + 92);
+  image.writeUInt32LE(0x1000, 0x98 + 112);
+  image.writeUInt32LE(0x400, 0x98 + 116);
+  image.write('.rsrc', 0x178);
+  image.writeUInt32LE(0x1000, 0x178 + 12);
+  image.writeUInt32LE(0x400, 0x178 + 16);
+  image.writeUInt32LE(0x200, 0x178 + 20);
+  for (const [pos, id, target] of [
+    [0x200, 16, 0x80000020],
+    [0x220, 1, 0x80000040],
+    [0x240, 1033, 0x60],
+  ]) {
+    image.writeUInt16LE(1, pos + 14);
+    image.writeUInt32LE(id, pos + 16);
+    image.writeUInt32LE(target, pos + 20);
+  }
+  image.writeUInt32LE(0x1080, 0x260);
+  image.writeUInt32LE(resource.length, 0x264);
+  resource.copy(image, 0x280);
+  return image;
+}
+const testVersion = '0.2.0-alpha.2';
+const bytes = packageBytes(testVersion);
 const sha256 = createHash('sha256').update(bytes).digest('hex');
 const token = randomUUID();
 const env = {
@@ -24,7 +85,7 @@ const env = {
 };
 const local = {
   operation: 'admin-test',
-  version: '0.2.0-alpha.2',
+  version: testVersion,
   channel: 'beta',
   artifact: 'unit.exe',
   master: 'http://127.0.0.1:18341',
@@ -172,6 +233,57 @@ test('dry-run checks the package, SemVer precedence, note byte counts and real c
     minSupportedVersion: '0.2.0-alpha.2',
     mandatoryAfter: '2026-02-23T11:22:00+08:00',
   });
+});
+test('setup names and renamed setup packages fail before any credential or network access', async () => {
+  const noNetwork = () => assert.fail('must stop before authentication or publication');
+  const noFiles = () => assert.fail('must reject a setup filename before reading files');
+  for (const artifact of [
+    'C:\\drops\\Pmman Network_0.2.0-alpha_no-webview2_x64-setup.exe',
+    '/drops/Pmman-Network_0.2.0-alpha_x64-SETUP.EXE',
+    'setup.exe',
+    'update.zip',
+  ]) {
+    await assert.rejects(
+      runRelease({ ...publication, artifact }, { env: {}, fetcher: noNetwork, readFile: noFiles }),
+      /lightweight update/,
+    );
+  }
+  function inspect(data, version = testVersion) {
+    const sha256 = createHash('sha256').update(data).digest('hex');
+    return runRelease(
+      { ...publication, dryRun: true, version, sha256 },
+      {
+        env: {},
+        fetcher: noNetwork,
+        readFile: (path) => {
+          assert.equal(path, local.artifact);
+          return data;
+        },
+      },
+    );
+  }
+  for (const data of [
+    packageBytes(testVersion, 'full'),
+    packageBytes(testVersion, 'system-webview'),
+    packageBytes(testVersion, 'other'),
+    packageBytes(testVersion, null),
+    packageBytes(testVersion, 'update', 'Other'),
+    packageBytes('0.1.25-alpha'),
+    bytes.subarray(0, 650),
+    Buffer.concat([packageBytes(testVersion, null), bytes]),
+  ])
+    await assert.rejects(inspect(data), /lightweight update/);
+  const legacy = '0.1.25-alpha';
+  await assert.rejects(inspect(packageBytes(legacy, 'full'), legacy), /lightweight update/);
+  await assert.rejects(
+    inspect(packageBytes('0.2.0-alpha', null), '0.2.0-alpha'),
+    /lightweight update/,
+  );
+  assert.ok(
+    (await inspect(packageBytes(legacy, null), legacy)).includes(
+      'client_release_publish=dry-run-passed',
+    ),
+  );
 });
 test('isolated CRUD ignores deployment credentials and refuses unseeded, occupied or unauthorized channels', async () => {
   const calls = [];

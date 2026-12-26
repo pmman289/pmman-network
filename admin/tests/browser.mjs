@@ -527,3 +527,97 @@ test(
     }
   },
 );
+
+// Optional local Windows delivery check. Read canonical installer bytes in a
+// browser file input, but never execute them or sign/publish a release.
+if (process.env.PMMAN_VERIFY_WINDOWS_PACKAGES === '1') {
+  test(
+    'the release form distinguishes same-version Windows setup and update packages',
+    { timeout: 60000 },
+    async () => {
+      assert.ok(
+        target.hostname === '127.0.0.1' &&
+          !target.username &&
+          !target.password &&
+          process.env.PMMAN_ADMIN_TEST_ISOLATED === '1' &&
+          password,
+      );
+      const { readFile } = await import('node:fs/promises');
+      const { version } = JSON.parse(
+        await readFile(new URL('../../package.json', import.meta.url), 'utf8'),
+      );
+      const setupName = 'Pmman Network_' + version + '_no-webview2_x64-setup.exe';
+      const updateName = 'Pmman-Network-' + version + '-x64-update.exe';
+      const setup = await readFile(
+        new URL('../../artifacts/windows-installer/' + setupName, import.meta.url),
+      );
+      const update = await readFile(
+        new URL('../../artifacts/client-updates/' + updateName, import.meta.url),
+      );
+      const browser = await chromium.launch({
+        channel: process.env.PMMAN_BROWSER_CHANNEL ?? 'chrome',
+        headless: true,
+      });
+      const context = await privateContext(browser);
+      const page = await context.newPage();
+      let posted = false;
+      let stage = 'sign in';
+      await page.route('**/v1/admin/client-releases/**', (route) => {
+        if (route.request().method() === 'GET') return route.fallback();
+        posted = true;
+        return route.abort();
+      });
+      try {
+        await login(page, owner, password);
+        await page.waitForURL('**/#/overview');
+        await navigate(page, 'client-releases', '客户端版本');
+        const editor = dialog(page, '创建客户端版本');
+        const submit = button(editor, '保存并签名');
+        async function choose(name, buffer, text) {
+          await button(page, '创建版本').click();
+          await editor.getByPlaceholder('0.3.0').fill(text);
+          await editor
+            .locator('input[type="file"]')
+            .setInputFiles({ name, mimeType: 'application/octet-stream', buffer });
+          await editor.locator('.el-upload-list__item').first().waitFor();
+          await hidden(editor.getByText('正在检查安装包类型和版本…'));
+        }
+        stage = 'reject standard initial installer';
+        await choose(setupName, setup, version);
+        await editor.getByText(/不超过 64 MiB 的轻量更新包/).waitFor();
+        assert.ok(await submit.isDisabled());
+        await dismiss(page, editor);
+        stage = 'reject renamed setup by its embedded role';
+        await choose(updateName, setup, version);
+        await editor.getByText(/带有更新标记的轻量更新包/).waitFor();
+        assert.ok(await submit.isDisabled());
+        await dismiss(page, editor);
+        stage = 'check package version before signing';
+        await choose(updateName, update, '123.456.789');
+        await editor.getByText('更新包版本与发布版本不一致').waitFor();
+        assert.ok(await submit.isDisabled());
+        await editor.getByPlaceholder('0.3.0').fill(version);
+        await submit.click();
+        await page
+          .locator('.el-message-box')
+          .getByText(/确认签名并发布/)
+          .waitFor();
+        await button(page.locator('.el-message-box'), '取消').click();
+        await dismiss(page, editor);
+        assert.ok(!posted);
+        stage = 'logout';
+        await page.getByRole('button', { name: /账户菜单/ }).click();
+        await action(page, 'auth/logout', () =>
+          page.getByText('退出登录', { exact: true }).click(),
+        );
+      } catch (error) {
+        const line = error.stack?.match(/browser\.mjs:(\d+)/)?.[1] ?? 'unknown';
+        // Raw browser errors can contain a form value or a credential.
+        assert.fail(stage + ' (' + error.name + ', line ' + line + ')');
+      } finally {
+        await context.close();
+        await browser.close();
+      }
+    },
+  );
+}

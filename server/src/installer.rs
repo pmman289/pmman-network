@@ -5,7 +5,17 @@ use pelite::{image::IMAGE_DIRECTORY_ENTRY_SECURITY, PeFile};
 
 const INVALID: &str = "安装包不是完整的 Windows NSIS 可执行文件";
 const MISMATCH: &str = "安装包的产品名称或版本与发布清单不符";
+const WRONG_ROLE: &str = "请选择带有更新标记的轻量更新包，不能发布首次安装包";
 const NSIS_MAGIC: &[u8; 16] = b"\xef\xbe\xad\xdeNullsoftInst";
+
+// Older installers predate PmmanPackageRole. An explicit non-update role is
+// never valid, including when packaging a historical version for testing.
+fn update_role(version: &semver::Version, role: Option<&str>) -> bool {
+    match role {
+        Some(role) => role == "update",
+        None => version < &semver::Version::parse("0.2.0-alpha").expect("valid role cutoff"),
+    }
+}
 
 fn field(bytes: &[u8], offset: usize) -> Result<u32, &'static str> {
     let word = bytes.get(offset..offset + 4).ok_or(INVALID)?;
@@ -64,14 +74,23 @@ pub(super) fn validate(bytes: &[u8], version: &str) -> Result<(), &'static str> 
             return Err(MISMATCH);
         }
     }
-    if info.translation().is_empty()
-        || !info.translation().iter().all(|&language| {
-            info.value(language, "ProductName").as_deref() == Some("Pmman Network")
-                && info.value(language, "ProductVersion").as_deref() == Some(version)
-                && info.value(language, "FileVersion").as_deref() == Some(version)
-        })
-    {
+    let languages = info.translation();
+    if languages.is_empty() {
         return Err(MISMATCH);
+    }
+    for &language in languages {
+        if info.value(language, "ProductName").as_deref() != Some("Pmman Network")
+            || info.value(language, "ProductVersion").as_deref() != Some(version)
+            || info.value(language, "FileVersion").as_deref() != Some(version)
+        {
+            return Err(MISMATCH);
+        }
+        if !update_role(
+            &expected,
+            info.value(language, "PmmanPackageRole").as_deref(),
+        ) {
+            return Err(WRONG_ROLE);
+        }
     }
     let offset = image
         .section_headers()
@@ -102,6 +121,25 @@ pub(super) fn validate(bytes: &[u8], version: &str) -> Result<(), &'static str> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_legacy_releases_may_omit_the_update_role() {
+        for (version, legacy) in [
+            ("0.1.25-alpha", true),
+            ("0.2.0-0", true),
+            ("0.2.0-alpha", false),
+            ("0.2.0-alpha.1", false),
+            ("0.2.0", false),
+            ("1.0.0", false),
+        ] {
+            let version = semver::Version::parse(version).unwrap();
+            assert_eq!(update_role(&version, None), legacy);
+            assert!(update_role(&version, Some("update")));
+            for role in ["full", "system-webview", "", "Update", "unknown"] {
+                assert!(!update_role(&version, Some(role)));
+            }
+        }
+    }
 
     #[test]
     fn reject_non_pe_truncation_invalid_crc_and_trailing_payloads() {

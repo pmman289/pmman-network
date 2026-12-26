@@ -2,9 +2,15 @@
 import { ElTableColumn } from 'element-plus';
 import { computed, reactive, ref, watch } from 'vue';
 import type { FormInstance, FormRules, UploadFile, UploadUserFile } from 'element-plus';
-import { valid, gt } from 'semver';
+import { compare, valid, gt } from 'semver';
 import { byteLength } from '../utils/validation';
 import { formatBytes } from '../utils/files';
+import {
+  isUpdateFileName,
+  isUpdatePackage,
+  packageHeaderBytes,
+  readPackageMetadata,
+} from '../utils/releasePackage.mjs';
 import ListPagination from '../components/ListPagination.vue';
 import { ElMessage } from 'element-plus';
 import { Plus, UploadFilled } from '@element-plus/icons-vue';
@@ -37,6 +43,9 @@ watch(channel, () => {
 const editing = ref<ClientRelease | null>(null);
 const formRef = ref<FormInstance>();
 const selectedFile = ref<File | null>(null);
+const inspecting = ref(false);
+const packageError = ref('');
+const packageVersion = ref('');
 const fileList = ref<UploadUserFile[]>([]);
 const form = reactive({
   version: '',
@@ -45,6 +54,13 @@ const form = reactive({
   releaseNotes: '',
 });
 const isEditing = computed(() => editing.value !== null);
+const fileError = computed(
+  () =>
+    packageError.value ||
+    (packageVersion.value && form.version.trim() && packageVersion.value !== form.version.trim()
+      ? '更新包版本与发布版本不一致'
+      : ''),
+);
 const dialogTitle = computed(() => (isEditing.value ? '编辑客户端版本' : '创建客户端版本'));
 const versionRules = [
   { required: true, message: '请输入版本号', trigger: 'blur' },
@@ -71,7 +87,7 @@ function openCreate() {
     mandatoryAfter: '',
     releaseNotes: '',
   });
-  selectedFile.value = null;
+  onFileRemove();
   fileList.value = [];
   dialogVisible.value = true;
 }
@@ -84,21 +100,41 @@ function openEdit(release: ClientRelease) {
     mandatoryAfter: release.mandatoryAfter ?? '',
     releaseNotes: release.releaseNotes.join('\n'),
   });
-  selectedFile.value = null;
+  onFileRemove();
   fileList.value = [];
   dialogVisible.value = true;
 }
-function onFileChange(file: UploadFile) {
-  if (!file.name.toLowerCase().endsWith('.exe') || !file.size || file.size > 64 * 1024 * 1024) {
-    fileList.value = [];
-    selectedFile.value = null;
-    ElMessage.error('请选择不超过 64 MiB 的非空 .exe 安装包');
+async function onFileChange(file: UploadFile) {
+  onFileRemove();
+  const raw = file.raw;
+  if (!raw || !raw.size || raw.size > 64 * 1024 * 1024 || !isUpdateFileName(raw.name)) {
+    packageError.value = '请选择不超过 64 MiB 的轻量更新包，不能上传首次安装包';
     return;
   }
-  selectedFile.value = file.raw ?? null;
+  selectedFile.value = raw;
+  inspecting.value = true;
+  try {
+    const header = await raw.slice(0, packageHeaderBytes).arrayBuffer();
+    if (selectedFile.value !== raw) return;
+    const metadata = readPackageMetadata(new Uint8Array(header));
+    if (!metadata || !valid(metadata.version)) {
+      packageError.value = '无法识别 Pmman Network 安装包的产品或版本信息';
+    } else if (!isUpdatePackage(metadata, metadata.version, compare)) {
+      packageError.value = '请选择带有更新标记的轻量更新包，不能上传首次安装包';
+    } else {
+      packageVersion.value = metadata.version;
+    }
+  } catch {
+    if (selectedFile.value === raw) packageError.value = '无法读取安装包，请移除后重新选择';
+  } finally {
+    if (selectedFile.value === raw) inspecting.value = false;
+  }
 }
 function onFileRemove() {
   selectedFile.value = null;
+  inspecting.value = false;
+  packageError.value = '';
+  packageVersion.value = '';
 }
 function buildForm() {
   const data = new FormData();
@@ -121,6 +157,7 @@ function buildForm() {
 }
 async function save() {
   if (!(await formRef.value?.validate().catch(() => false))) return;
+  if (inspecting.value || fileError.value) return;
   if (!isEditing.value && !selectedFile.value) {
     ElMessage.warning('创建版本必须上传轻量更新安装包');
     return;
@@ -299,7 +336,10 @@ const ReleaseColumn = ElTableColumn<ClientRelease>;
           :disabled="saving"
         />
       </el-form-item>
-      <el-form-item :label="isEditing ? '替换轻量安装包（可选）' : '轻量安装包（必选）'">
+      <el-form-item
+        :label="isEditing ? '替换轻量安装包（可选）' : '轻量安装包（必选）'"
+        :error="fileError"
+      >
         <el-upload
           v-model:file-list="fileList"
           drag
@@ -315,7 +355,8 @@ const ReleaseColumn = ElTableColumn<ClientRelease>;
           <div class="el-upload__text">拖入 .exe 或 <em>点击选择</em></div>
           <template #tip
             ><div class="el-upload__tip">
-              仅支持不含首次安装依赖的 x64 Windows 更新安装包，最大 64 MiB。
+              <span v-if="inspecting" role="status">正在检查安装包类型和版本…</span>
+              <span v-else>请选择 x64-update.exe 轻量更新包，最大 64 MiB。</span>
             </div></template
           >
         </el-upload>
@@ -323,7 +364,14 @@ const ReleaseColumn = ElTableColumn<ClientRelease>;
     </el-form>
     <template #footer>
       <el-button :disabled="saving" @click="dialogVisible = false">取消</el-button>
-      <el-button type="primary" :loading="saving" @click="save">保存并签名</el-button>
+      <el-button
+        type="primary"
+        :loading="saving"
+        :disabled="inspecting || !!fileError"
+        @click="save"
+      >
+        保存并签名
+      </el-button>
     </template>
   </el-dialog>
 </template>

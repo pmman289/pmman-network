@@ -114,6 +114,32 @@ function Assert-PmmanBuildIdentity {
     }
 }
 
+function Assert-PmmanBundleRole {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Flavor,
+        [Parameter(Mandatory)][string]$Version
+    )
+    # Tauri produces an *_x64-setup.exe for every flavor, even an update.
+    # Inspect the version resource before copying it to a release directory.
+    $role = @{ Full='full'; SystemWebView='system-webview'; Update='update' }[$Flavor]
+    $check = @'
+import { openSync, readSync, closeSync } from 'node:fs';
+import { readPackageMetadata, packageHeaderBytes } from './admin/src/utils/releasePackage.mjs';
+const [path, version, role] = process.argv.slice(2);
+const fd = openSync(path, 'r');
+try {
+  const bytes = Buffer.alloc(packageHeaderBytes);
+  const header = readPackageMetadata(bytes.subarray(0, readSync(fd, bytes)));
+  if (!header || header.version !== version || header.role !== role) process.exitCode = 1;
+} finally {
+  closeSync(fd);
+}
+'@
+    $check | node --input-type=module - $Path $Version $role
+    if ($LASTEXITCODE -ne 0) { throw "NSIS package role does not match $Flavor." }
+}
+
 function New-PmmanNsisBundle {
     param(
         [Parameter(Mandatory)][ValidateSet('Full','SystemWebView','Update')][string]$Flavor,
@@ -160,6 +186,7 @@ function New-PmmanNsisBundle {
         if ($binary.VersionInfo.ProductVersion -cne $Version -or $binary.VersionInfo.ProductName -ne 'Pmman Network') {
             throw 'Installer product or version metadata mismatch.'
         }
+        Assert-PmmanBundleRole -Path $bundle -Flavor $Flavor -Version $Version
         if ($Flavor -eq 'Update' -and $binary.Length -gt 64MB) { throw 'The update exceeds the master upload limit.' }
         if ($Flavor -eq 'Full' -and $binary.Length -lt 100MB) { throw 'Full offline installer is missing its runtime payload.' }
         if ($Flavor -eq 'SystemWebView' -and $binary.Length -gt 64MB) { throw 'Unexpected WebView2 payload.' }
