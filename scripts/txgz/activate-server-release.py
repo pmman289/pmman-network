@@ -362,6 +362,7 @@ def database_identity(settings):
 
 
 def require_upgrade_volume(settings):
+    from provision import postgres_image
     # Compose up would create a missing volume and initdb an empty one. Inspect
     # first, then read only the PG16 markers without running the entrypoint.
     volume = settings.get('PMMAN_POSTGRES_VOLUME_NAME', 'pmman-network-postgres-data')
@@ -372,7 +373,7 @@ def require_upgrade_volume(settings):
         fail('Missing previous PostgreSQL volume; restore the deployment before upgrading')
     probe = run('docker', 'run', '--rm', '--pull', 'never', '--network', 'none', '--read-only',
                 '--mount', f'type=volume,source={volume},target=/var/lib/postgresql/data,readonly,volume-nocopy',
-                '--entrypoint', 'sh', 'postgres:16-alpine', '-ec',
+                '--entrypoint', 'sh', postgres_image(settings, COMPOSE_FILE), '-ec',
                 'cd /var/lib/postgresql/data; test "$(cat PG_VERSION)" = 16 && test -s global/pg_control',
                 check=False)
     if probe.returncode:

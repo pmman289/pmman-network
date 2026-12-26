@@ -270,6 +270,31 @@ def seal(root):
 
 
 class DeploymentTests(unittest.TestCase):
+    def test_upgrade_retains_implicit_network_and_database_pin_on_repeat(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / '.env').write_text('PMMAN_POSTGRES_PASSWORD=' + uuid.uuid4().hex + '\n')
+            (root / 'docker-compose.yml').write_text('services:\n  postgres:\n    image: postgres:16.4-alpine\n')
+            for _ in range(2):
+                _, path = provision.configure(root, pathlib.Path(__file__).resolve().parents[2], {})
+                settings = provision.parse_env(path)
+                self.assertEqual(settings['PMMAN_COMPOSE_NETWORK_NAME'], 'pmman-network_default')
+                self.assertEqual(settings['PMMAN_COMPOSE_NETWORK_EXTERNAL'], 'true')
+                self.assertEqual(settings['PMMAN_POSTGRES_IMAGE'], 'postgres:16.4-alpine')
+
+    def test_upgrade_preserves_database_image_and_rejects_unapproved_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            compose = pathlib.Path(directory) / 'docker-compose.yml'
+            self.assertEqual(provision.postgres_image({}, compose), 'postgres:16-alpine')
+            compose.write_text('services:\n  postgres:\n    image: postgres:16.4-alpine\n    restart: unless-stopped\n')
+            self.assertEqual(provision.postgres_image({}, compose), 'postgres:16.4-alpine')
+            compose.write_text('services:\n  postgres:\n    image: ${PMMAN_POSTGRES_IMAGE:-postgres:16-alpine}\n')
+            self.assertEqual(provision.postgres_image({'PMMAN_POSTGRES_IMAGE':'postgres:16.4-alpine'}, compose),
+                             'postgres:16.4-alpine')
+            for bad in ('', 'postgres:17-alpine', 'other/postgres:16-alpine', 'postgres:latest'):
+                with self.assertRaises(ValueError):
+                    provision.postgres_image({'PMMAN_POSTGRES_IMAGE':bad}, compose)
+
     def test_release_version_matches_node_and_build_constraints(self):
         maximum = '18446744073709551615'
         valid = ('0.0.0', '0.0.0-rc.0.00a.1-z.-', '.'.join([maximum] * 3), '1.2.3-' + '9' * 94)

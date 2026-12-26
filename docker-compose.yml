@@ -2,7 +2,7 @@ name: pmman-network
 
 services:
   postgres:
-    image: postgres:16-alpine
+    image: ${PMMAN_POSTGRES_IMAGE:-postgres:16-alpine}
     stop_grace_period: 60s
     logging: &local-logs
       driver: local
@@ -69,6 +69,7 @@ services:
 networks:
   pmman-control:
     name: ${PMMAN_COMPOSE_NETWORK_NAME:-pmman-network-control}
+    external: ${PMMAN_COMPOSE_NETWORK_EXTERNAL:-false}
 
 volumes:
   pmman-postgres-data:

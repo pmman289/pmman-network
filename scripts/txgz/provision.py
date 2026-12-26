@@ -92,6 +92,21 @@ def template_for(root, helper):
     raise ValueError('Versioned docker-compose.yml is required')
 
 
+def postgres_image(settings, compose):
+    """Keep the exact PG16 Alpine image used by older versioned templates."""
+    image = settings.get('PMMAN_POSTGRES_IMAGE')
+    if image is None and compose.is_file():
+        match = re.search(r'(?m)^  postgres:\s*\n    image: ([^\s]+)\s*$',
+                          compose.read_text(encoding='utf-8'))
+        if match and not match[1].startswith('${PMMAN_POSTGRES_IMAGE:-'):
+            image = match[1].strip("'\"")
+    if image is None:
+        return 'postgres:16-alpine'
+    if not re.fullmatch(r'postgres:16(?:\.[0-9]+)?-alpine(?:[0-9]+\.[0-9]+)?', image):
+        raise ValueError('Expected an official PostgreSQL 16 Alpine image')
+    return image
+
+
 def configure(root, helper, environment):
     root = root.resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -153,7 +168,17 @@ def configure(root, helper, environment):
     trusted = environment.get('PMMAN_TRUSTED_PROXY_IPS', values.get('PMMAN_TRUSTED_PROXY_IPS', ''))
     trusted = ','.join(str(ipaddress.ip_address(v.strip())) for v in trusted.split(',') if v.strip())
     volume = setting('PMMAN_POSTGRES_VOLUME_NAME', 'pmman-network-postgres-data')
-    network = setting('PMMAN_COMPOSE_NETWORK_NAME', 'pmman-network-control')
+    # Legacy installations use Compose's implicit default network. Its
+    # gateway can be a trusted reverse proxy address. Retain that network,
+    # including its original Compose labels, across the template upgrade.
+    legacy_network = (compose.is_file() and env_path.is_file()
+                      and 'PMMAN_COMPOSE_NETWORK_NAME' not in values
+                      and not re.search(r'(?m)^networks:', compose.read_text(encoding='utf-8')))
+    network = setting('PMMAN_COMPOSE_NETWORK_NAME',
+                      COMPOSE_PROJECT + '_default' if legacy_network else 'pmman-network-control')
+    external = setting('PMMAN_COMPOSE_NETWORK_EXTERNAL', 'true' if legacy_network else 'false')
+    if external not in ('true', 'false'):
+        raise ValueError('Invalid project network ownership flag')
     if not all(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', v) for v in (volume, network)):
         raise ValueError('Invalid project volume or network name')
     workers = setting('PMMAN_DATABASE_WORKERS', '4')
@@ -178,6 +203,7 @@ def configure(root, helper, environment):
     if not re.fullmatch(r'[a-zA-Z0-9.-]+(?::[0-9]+)?', domain):
         raise ValueError('Invalid master domain')
     values.update({
+        'PMMAN_POSTGRES_IMAGE': postgres_image(values, compose),
         'PMMAN_POSTGRES_DB': database,
         'PMMAN_POSTGRES_USER': user,
         'PMMAN_POSTGRES_PASSWORD': password,
@@ -191,6 +217,7 @@ def configure(root, helper, environment):
         'PMMAN_TRUSTED_PROXY_IPS': trusted,
         'PMMAN_POSTGRES_VOLUME_NAME': volume,
         'PMMAN_COMPOSE_NETWORK_NAME': network,
+        'PMMAN_COMPOSE_NETWORK_EXTERNAL': external,
         'PMMAN_DATABASE_WORKERS': workers,
     })
     for name in ('node-resources', 'client-releases', 'geosite', 'diagnostics'):

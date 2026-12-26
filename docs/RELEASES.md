@@ -54,17 +54,17 @@ if (!$Version) { throw '缺少已批准的服务端版本' }
 
 首次发布仅在本地尚无 `artifacts/txgz-credentials.json` 时下载初始管理员文件，兼容入口还会更新 `artifacts/txgz-deployment.json`。已有本地凭据会被保留。生产环境默认不创建普通用户和节点。按[首次改密](DEPLOYMENT.md)通过生产 HTTPS 管理页完成改密，另行保管新凭据。
 
-**后续升级**直接使用发布器，不带 `-Bootstrap`。`-ArtifactDir` 可指定另一个已核对的完整版本目录。
+**后续升级**使用 `-Upgrade -SkipBuild` 传递已经核对的本地版本包。也可直接调用发布器，不带 `-Bootstrap`，用 `-ArtifactDir` 指定已核对的完整版本目录。两者任选其一。
 
 ```powershell
-./scripts/publish-server-release-txgz.ps1 -Version $Version
+./scripts/deploy-txgz.ps1 -Version $Version -SkipBuild -Upgrade
 ```
 
 [激活器](../scripts/txgz/activate-server-release.py)在私有 `.staging/` 下工作，与备份工具共用 `release.lock`。
 
-1. 复核清单、文件摘要、平台和镜像标签，加载镜像。普通升级拒绝没有匹配部署配置、找不到原 PostgreSQL 16 数据卷或无法识别原业务库的目标。若 PostgreSQL 已停机，需本机已有 `postgres:16-alpine` 镜像，发布器用隔离容器只读核对原卷。只有原版本、清单和本地健康检查都匹配时，重复操作才可能返回 `unchanged`。
+1. 复核清单、文件摘要、平台和镜像标签，加载镜像。普通升级拒绝没有匹配部署配置、找不到原 PostgreSQL 16 数据卷或无法识别原业务库的目标。若 PostgreSQL 已停机，需本机已有原部署所用 PostgreSQL 16 Alpine 镜像，发布器用隔离容器只读核对原卷。只有原版本、清单和本地健康检查都匹配时，重复操作才可能返回 `unchanged`。
 2. 停止正在运行的项目主控，包括旧 `pmman-dev-master.service`。保存托管文件、旧数据输入和 PostgreSQL SQL 快照到 `release-backups/`。同时存在两个活动主控会中止。
-3. 安装程序与版本化节点资源，写入 `node-resources/manifest.json`。按版本包中的模板准备 Compose，核对原有数据库身份、卷和端口。启动数据库，在需要时调用旧数据迁移器。
+3. 安装程序与版本化节点资源，写入 `node-resources/manifest.json`。按版本包中的模板准备 Compose，核对原有数据库身份、卷和端口。保留旧模板固定的 PostgreSQL 16 Alpine 镜像。原来使用隐式默认网络的旧部署会将 `pmman-network_default` 作为外部网络复用，升级前确认该网络仍存在且网关与反代信任设置一致。启动数据库，在需要时调用旧数据迁移器。
 4. 在同一数据库上启动不映射主机端口的候选容器，验证 `/healthz` 和 `/v1/version`，确认候选停止后启动正式主控并复查。完成后保存 `server-release.json`，停用原先启用的旧 systemd 主控。
 5. PowerShell 随后自动执行公网复验。`-SkipHealth` 仅跳过这一步，不能据此认定上线成功。以下命令可独立复验，检查 HTTPS 就绪与版本、双容器健康、镜像配置、Compose 模板及两份节点程序摘要。
 

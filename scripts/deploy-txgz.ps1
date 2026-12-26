@@ -3,7 +3,8 @@ param(
     [ValidatePattern('^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$')]
     [string]$Version,
     [switch]$SkipTests,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$Upgrade
 )
 
 $ErrorActionPreference = 'Stop'
@@ -15,6 +16,13 @@ $root = Split-Path -Parent $PSScriptRoot
 if (!$SkipBuild) {
     & (Join-Path $PSScriptRoot 'build-server-release.ps1') -Version $Version -SkipTests:$SkipTests
     if ($LASTEXITCODE -ne 0) { throw 'Local server release build failed.' }
+}
+if ($Upgrade) {
+    # An existing installation must pass the live volume and schema guards.
+    # Never stage bootstrap credentials or a private key on this path.
+    & (Join-Path $PSScriptRoot 'publish-server-release-txgz.ps1') -Version $Version
+    if ($LASTEXITCODE -ne 0) { throw 'Server upgrade failed.' }
+    return
 }
 & (Join-Path $PSScriptRoot 'publish-server-release-txgz.ps1') -Version $Version -Bootstrap
 if ($LASTEXITCODE -ne 0) { throw 'Server release publication failed.' }
