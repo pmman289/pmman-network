@@ -19,10 +19,24 @@ if (!$SkipBuild) {
 & (Join-Path $PSScriptRoot 'publish-server-release-txgz.ps1') -Version $Version -Bootstrap
 if ($LASTEXITCODE -ne 0) { throw 'Server release publication failed.' }
 
-foreach ($name in @('deployment.json', 'credentials.json')) {
-    $destination = Join-Path $root "artifacts\txgz-$($name.Replace('.json','')).json"
-    scp -q "txgz:/opt/pmman-network-dev/$name" $destination
-    if ($LASTEXITCODE -ne 0) { throw "Failed to download txgz $name." }
+# The bootstrap publisher fetches missing credentials once and preserves an
+# existing local acceptance profile. Refresh nonsecret deployment metadata only.
+$privateDir = [System.IO.Path]::GetFullPath((Join-Path $root 'artifacts'))
+New-Item -ItemType Directory -Force -Path $privateDir | Out-Null
+$destination = Join-Path $privateDir 'txgz-deployment.json'
+$temporary = Join-Path $privateDir ("txgz-deployment-{0}.tmp" -f [Guid]::NewGuid().ToString('N'))
+try {
+    scp -4 -q -o BatchMode=yes 'txgz:/opt/pmman-network-dev/deployment.json' $temporary
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to download deployment metadata.' }
+    $metadata = Get-Content -LiteralPath $temporary -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (!$metadata.master -or !$metadata.backend) { throw 'Incomplete deployment metadata.' }
+    if (Test-Path -LiteralPath $destination -PathType Leaf) {
+        [System.IO.File]::Replace($temporary, $destination, $null)
+    } else {
+        [System.IO.File]::Move($temporary, $destination)
+    }
+} finally {
+    if (Test-Path -LiteralPath $temporary -PathType Leaf) { Remove-Item -LiteralPath $temporary }
 }
 Write-Output "txgz_release_version=$Version"
 Write-Output 'txgz_deploy=passed'

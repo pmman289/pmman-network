@@ -2,16 +2,26 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$')]
     [string]$Version,
-    [string]$Master = 'https://network.pmman.tech'
+    [string]$Master = 'https://network.pmman.tech',
+    [string]$ArtifactDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $remoteRoot = '/opt/pmman-network-dev'
-$manifestPath = Join-Path $root "artifacts\server-releases\$Version\release.json"
+if (!$ArtifactDir) { $ArtifactDir = Join-Path $root "artifacts\server-releases\$Version" }
+$manifestPath = Join-Path $ArtifactDir 'release.json'
 if (!(Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw "Missing local release manifest: $manifestPath" }
 $manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
 if ($manifest.releaseVersion -ne $Version) { throw 'Local release manifest version mismatch.' }
+
+$template = @($manifest.helpers | Where-Object { $_.fileName -ceq 'docker-compose.yml' })
+if ($template.Count -eq 1) {
+    $templatePath = Join-Path (Split-Path -Parent $manifestPath) 'docker-compose.yml'
+    if (!(Test-Path -LiteralPath $templatePath -PathType Leaf) -or (Get-FileHash -LiteralPath $templatePath -Algorithm SHA256).Hash -ne $template[0].sha256) {
+        throw 'Local Compose template does not match its release manifest.'
+    }
+} elseif ($template.Count -gt 1) { throw 'Multiple Compose templates in release.' }
 
 function Wait-PublicHealth([int]$TimeoutSeconds = 60) {
     $deadline = [DateTimeOffset]::UtcNow.AddSeconds($TimeoutSeconds)
@@ -80,10 +90,15 @@ function Wait-ContainerHealth([string]$ContainerId, [string]$Label) {
     } while ([DateTimeOffset]::UtcNow -lt $deadline)
     throw "$Label container health did not become ready before timeout."
 }
+if ($template.Count -eq 1 -and (Remote-Hash "$remoteRoot/docker-compose.yml") -ne $template[0].sha256) {
+    throw 'Deployed Compose template does not match the release.'
+}
 Wait-ContainerHealth $masterId 'Master'
 Wait-ContainerHealth $postgresId 'PostgreSQL'
 $remoteNodeSha = Remote-Hash "$remoteRoot/bin/pmman-node"
-$remoteResourceSha = Remote-Hash "$remoteRoot/node-resources/$($manifest.nodeResource.fileName)"
+if ($manifest.nodeResource.fileName -cne "pmman-node-$Version" -or $masterId -notmatch '^[a-f0-9]{12,64}$') { throw 'Unexpected release resource identity.' }
+$resourceLine = Remote-Command @('docker','exec',$masterId,'sha256sum',"/var/lib/pmman/node-resources/pmman-node-$Version")
+$remoteResourceSha = (($resourceLine | Select-Object -First 1) -split '\s+')[0].ToLowerInvariant()
 $expectedNode = ([string]$manifest.node.sha256).ToLowerInvariant()
 $expectedResource = ([string]$manifest.nodeResource.sha256).ToLowerInvariant()
 if ($remoteNodeSha -ne $expectedNode) { throw 'Remote node binary hash does not match the local release.' }

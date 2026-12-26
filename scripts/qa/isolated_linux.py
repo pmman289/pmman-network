@@ -14,6 +14,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 from pathlib import Path
 import secrets
 import signal
@@ -318,7 +319,7 @@ def wireguard(root, master, node_bin, admin, check_expiry):
 
 def execute(args):
     network = os.stat("/proc/self/ns/net").st_ino
-    if network == os.stat("/proc/1/ns/net").st_ino or network != args.isolated_net:
+    if os.getpid() != 1 or network == args.host_net or network != args.isolated_net:
         raise RuntimeError("refusing the host network")
     if [name for _, name in socket.if_nameindex()] != ["lo"]:
         raise RuntimeError("expected an empty PostgreSQL network namespace")
@@ -357,35 +358,59 @@ def main():
     parser.add_argument("--count", type=int, default=24)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--isolated-net", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--host-net", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.master.is_file() or not args.bench and not (args.node and args.node.is_file()):
         parser.error("supply release binaries, or --bench with --master")
     if args.isolated_net:
-        execute(args)
+        def interrupted(_signum, _frame):
+            raise RuntimeError("isolated test interrupted or timed out")
+
+        signal.signal(signal.SIGALRM, interrupted)
+        signal.signal(signal.SIGTERM, interrupted)
+        signal.alarm(235)
+        try:
+            execute(args)
+        finally:
+            signal.alarm(0)
         return
     if os.geteuid() or not (1 <= args.workers <= 32 and 1 <= args.rounds <= 20 and 1 <= args.count <= 1000):
         parser.error("requires local Linux root and bounded benchmark inputs")
     image = args.image
-    if not image.startswith("postgres:16") or any(c.isspace() for c in image):
+    if not re.fullmatch(r"postgres:16(?:\.\d+)?-alpine(?:\d+\.\d+)?(?:@sha256:[0-9a-f]{64})?", image):
         parser.error("expected a PostgreSQL 16 image")
     name = "pmman-qa-" + secrets.token_hex(8)
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("PMMAN_", "POSTGRES_", "PG"))
-           and k.lower() not in {"http_proxy", "https_proxy", "all_proxy"}}
+    env = {key: os.environ[key] for key in ("PATH", "HOME", "LC_ALL", "LANG") if key in os.environ}
     env["POSTGRES_PASSWORD"] = secrets.token_hex(32)
+    # Force the local daemon even if the caller uses a remote Docker context.
+    docker = ["docker", "--host", "unix:///var/run/docker.sock"]
     container = subprocess.check_output(
-        ["docker", "run", "--rm", "--pull=never", "-d", "--name", name, "--network", "none",
+        [*docker, "create", "--pull=never", "--name", name, "--network", "none",
          "--tmpfs", "/var/lib/postgresql/data:size=256m", "-e", "POSTGRES_PASSWORD", "-e", "POSTGRES_DB=pmman_qa",
-         image, "-c", "shared_buffers=24MB"], env=env, text=True).strip()
+         image, "-c", "shared_buffers=24MB"], env=env, text=True, timeout=30).strip()
+    if not re.fullmatch("[0-9a-f]{64}", container):
+        raise RuntimeError("missing temporary PostgreSQL container ID")
     try:
-        wait_for(lambda: subprocess.run(["docker", "exec", container, "pg_isready", "-U", "postgres",
-                                         "-h", "127.0.0.1", "-d", "pmman_qa"], capture_output=True).returncode == 0,
-                 "temporary PostgreSQL startup", 45)
-        pid = int(run("docker", "inspect", "-f", "{{.State.Pid}}", container))
+        run(*docker, "start", container, timeout=30)
+        wait_for(lambda: subprocess.run([*docker, "exec", container, "pg_isready", "-U", "postgres",
+                                         "-h", "127.0.0.1", "-d", "pmman_qa"], capture_output=True,
+                                         timeout=5).returncode == 0, "temporary PostgreSQL startup", 45)
+        pid = int(run(*docker, "inspect", "-f", "{{.State.Pid}}", container))
         namespace = os.stat(f"/proc/{pid}/ns/net").st_ino
-        subprocess.run(["nsenter", "-t", str(pid), "-n", "--", sys.executable, *sys.argv,
-                        "--isolated-net", str(namespace)], env=env, check=True, timeout=300)
+        host = os.stat("/proc/self/ns/net").st_ino
+        if namespace == host:
+            raise RuntimeError("PostgreSQL shares the host network")
+        # The private PID namespace catches descendants even if the inner test
+        # exits abruptly. The outside owner also removes any abandoned material.
+        with tempfile.TemporaryDirectory(prefix="pmman-qa-owner-") as owner:
+            env["TMPDIR"] = owner
+            subprocess.run(["nsenter", "-t", str(pid), "-n", "--", "unshare", "--pid", "--fork",
+                            "--kill-child=SIGKILL", "--mount-proc", "--", sys.executable, *sys.argv,
+                            "--host-net", str(host), "--isolated-net", str(namespace)],
+                           env=env, check=True, timeout=310)
     finally:
-        run("docker", "rm", "-f", container, timeout=30)
+        run(*docker, "rm", "-f", "-v", container, timeout=30)
+
 
 
 if __name__ == "__main__":
