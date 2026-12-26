@@ -755,7 +755,14 @@ fn forwarding_fixture(
         .unwrap();
     state
         .port_forward_store
-        .allocate("u1", "u1", device, &entry, &entry.protocols, target, 22)
+        .allocate(
+            "u1",
+            "u1",
+            device,
+            &entry,
+            &entry.protocols,
+            SocketAddr::new(target.parse().unwrap(), 22),
+        )
         .unwrap()
 }
 
@@ -822,6 +829,7 @@ fn cleanup_device() -> Device {
         public_key: "cleanup-key".into(),
         node_id: "node-a".into(),
         entry_id: None,
+        split_route_source: None,
         ipv4: "10.88.0.10".into(),
         ipv6: "fd88:1000::a".into(),
         ipv4_mode: "internal".into(),

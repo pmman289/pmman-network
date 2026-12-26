@@ -1,4 +1,3 @@
-BEGIN;
 CREATE TABLE IF NOT EXISTS address_pools (
     pool_id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, description TEXT NOT NULL
 );
@@ -38,5 +37,3 @@ CREATE TABLE IF NOT EXISTS address_forward_cleanup (
     acknowledged BOOLEAN NOT NULL DEFAULT FALSE,
     PRIMARY KEY(device_id,forward_id)
 );
-INSERT INTO schema_migrations(version) VALUES(5) ON CONFLICT(version) DO NOTHING;
-COMMIT;

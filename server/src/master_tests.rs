@@ -1,0 +1,536 @@
+use super::*;
+use crate::{test_database::TestDatabase, tests::test_state};
+use axum::{body::to_bytes, http::Request};
+use pmman_protocol::{
+    AppliedPortForward,
+    PortForwardProtocol::{Tcp, Udp},
+};
+use port_forward::{EntryRecord, PolicyRecord, PortRange};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+fn fixture() -> AppState {
+    let state = test_state();
+    for username in ["admin", "u1"] {
+        state.sessions.write().unwrap().insert(
+            username.into(),
+            Session {
+                username: username.into(),
+                user_id: username.into(),
+                expires_at: Utc::now() + Duration::minutes(10),
+            },
+        );
+    }
+    state
+}
+fn request(method: &str, path: &str, user: &str, data: Value) -> Request<Body> {
+    let mut request = Request::builder()
+        .uri(path)
+        .method(method)
+        .header(header::CONTENT_TYPE, "application/json");
+    if !user.is_empty() {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {user}"));
+    }
+    request.body(Body::from(data.to_string())).unwrap()
+}
+async fn json_body(response: Response) -> Value {
+    serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap()).unwrap()
+}
+fn entry(id: &str, port: u16) -> EntryRecord {
+    EntryRecord {
+        entry_id: id.into(),
+        name: id.into(),
+        node_id: "node-a".into(),
+        public_address: "203.0.113.8".into(),
+        hostname: None,
+        family: "ipv4".into(),
+        protocols: vec![Tcp, Udp],
+        ranges: vec![PortRange {
+            start: port,
+            end: port + 8,
+        }],
+        reserved_ports: vec![port],
+        enabled: true,
+    }
+}
+fn policy(ids: &[&str]) -> PolicyRecord {
+    PolicyRecord {
+        enabled: true,
+        max_active_forwards: 4,
+        allowed_entry_ids: ids.iter().map(|s| s.to_string()).collect(),
+        allowed_protocols: vec![Tcp],
+        allowed_target_ports: Some(vec![80]),
+        allowed_families: vec!["ipv4".into()],
+    }
+}
+
+#[tokio::test]
+async fn metrics_are_admin_only_and_requests_are_bounded_before_hashing() {
+    let router = app(fixture());
+    for (who, expected) in [("", 401), ("u1", 403)] {
+        let response = router
+            .clone()
+            .oneshot(request("GET", "/v1/admin/metrics", who, Value::Null))
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), expected);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(json_body(response).await["error"].is_string());
+    }
+    let mut req = request("GET", "/v1/admin/users", "admin", Value::Null);
+    req.headers_mut().append(
+        header::AUTHORIZATION,
+        header::HeaderValue::from_static("Bearer admin"),
+    );
+    assert_eq!(
+        router.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    for i in 0..31 {
+        let payload = if i == 0 {
+            json!({"username":"x".repeat(9000)})
+        } else {
+            json!({})
+        };
+        let response = router
+            .clone()
+            .oneshot(request("POST", "/v1/auth/login", "", payload))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status().as_u16(),
+            match i {
+                0 => 413,
+                30 => 429,
+                _ => 422,
+            }
+        );
+        if i == 30 {
+            assert_eq!(response.headers()[header::RETRY_AFTER], "60");
+        }
+    }
+    let metrics = router
+        .oneshot(request("GET", "/v1/admin/metrics", "admin", Value::Null))
+        .await
+        .unwrap();
+    assert_eq!(metrics.status(), StatusCode::OK);
+    let data = json_body(metrics).await;
+    assert_eq!(data["requests_total"], 34);
+    assert_eq!(data["responses_4xx"], 34);
+    assert_eq!(data["rate_limited_total"], 1);
+    assert_eq!(data["requests_in_flight"], 1);
+    assert_eq!(data["database_schema_version"], db::SCHEMA_VERSION);
+    assert!(data
+        .as_object()
+        .unwrap()
+        .values()
+        .all(|v| v.is_number() || v.is_boolean()));
+}
+
+#[test]
+fn addressable_names_and_project_route_tables_are_required() {
+    for value in [".", ".."] {
+        assert!(!valid_username(value));
+        assert!(port_forward::validate_entry(&entry(value, 18000)).is_err());
+    }
+    for reserved in [
+        "main",
+        "default",
+        "local",
+        "all",
+        "unspec",
+        "253",
+        "254",
+        "255",
+        "0",
+        "0376",
+        "0xFE",
+        "4294967296",
+        "-a",
+        ".a",
+    ] {
+        assert!(validate_route_table(reserved).is_err());
+    }
+    for safe in ["51880", "ospf_return"] {
+        assert!(validate_route_table(safe).is_ok());
+    }
+    for invalid in [
+        "bad;host:4000",
+        "-host:4000",
+        "[bad]:4000",
+        "..:4000",
+        "0.0.0.0:1",
+        "host:0",
+    ] {
+        assert!(!valid_wireguard_endpoint(invalid));
+    }
+}
+
+#[tokio::test]
+async fn pending_network_can_be_edited_but_disabled_node_only_gets_cleanup() {
+    let state = fixture();
+    let router = app(state.clone());
+    let update = request(
+        "POST",
+        "/v1/admin/nodes/node-a",
+        "admin",
+        json!({"enabled":true,"name":"Pending","network":{"dns_servers":[],"gateway_ipv4":"10.88.0.1/24"}}),
+    );
+    assert_eq!(
+        router.clone().oneshot(update).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert!(state.nodes.read().unwrap()["node-a"]
+        .network_override
+        .is_some());
+    let form = request(
+        "POST",
+        "/v1/admin/nodes",
+        "admin",
+        json!({"node_id":"api-node","name":"Remote","network":{
+        "dns_servers":[],"gateway_ipv4":"10.88.0.1/24"}}),
+    );
+    assert_eq!(
+        router.clone().oneshot(form).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert!(state.nodes.read().unwrap()["api-node"]
+        .network_override
+        .is_some());
+    let (token, key) = {
+        let mut nodes = state.nodes.write().unwrap();
+        let n = nodes.get_mut("node-a").unwrap();
+        n.enabled = false;
+        n.registered = true;
+        (n.node_token.clone(), STANDARD.encode([42; 32]))
+    };
+    let registration = json!({"node_id":"node-a","name":"A","wireguard_endpoint":"a.example:21001",
+        "probe_endpoint":"a.example:21002","server_public_key":key});
+    for (method, path, body) in [
+        ("POST", "/v1/nodes/register", registration),
+        ("GET", "/v1/nodes/node-a/resource", json!({})),
+    ] {
+        let mut req = request(method, path, "", body);
+        req.headers_mut()
+            .insert("x-pmman-node-token", token.parse().unwrap());
+        assert_eq!(
+            router.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let mut req = request(
+        "POST",
+        "/v1/nodes/node-a/heartbeat",
+        "",
+        json!({"cleanup_ok":true}),
+    );
+    req.headers_mut()
+        .insert("x-pmman-node-token", token.parse().unwrap());
+    let response = router.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let reply = json_body(response).await;
+    for key in ["active", "relay_peers", "port_forwards"] {
+        assert_eq!(reply[key], json!([]));
+    }
+    assert!(reply["release"].is_null());
+}
+
+#[tokio::test]
+async fn cannot_disable_self_and_user_list_includes_grants() {
+    let state = fixture();
+    let router = app(state.clone());
+    let response = router
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v1/admin/users/admin/status",
+            "admin",
+            json!({"enabled":false}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(state.users.read().unwrap()["admin"].enabled);
+    let response = router
+        .oneshot(request("GET", "/v1/admin/users", "admin", Value::Null))
+        .await
+        .unwrap();
+    let data = json_body(response).await;
+    assert!(data
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|u| u["port_forward_policy"]["enabled"] == false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn forwarding_uses_intersection_and_explicit_unknown_ids_never_fall_back() {
+    let state = fixture();
+    let id = Uuid::new_v4();
+    state.devices.write().unwrap().insert(
+        id,
+        serde_json::from_value(json!({
+            "device_id":id,"user_id":"u1","username":"u1","public_key":"test","node_id":"node-a",
+            "ipv4":"10.88.0.10","ipv6":"fd88:1000::a","ipv4_mode":"internal","ipv6_mode":"internal",
+            "status":"active","config_version":1,"last_seen_at":Utc::now()
+        }))
+        .unwrap(),
+    );
+    {
+        let mut nodes = state.nodes.write().unwrap();
+        let node = nodes.get_mut("node-a").unwrap();
+        node.registered = true;
+        node.last_seen_at = Utc::now();
+    }
+    let mut first = entry("a", 20000);
+    first.protocols = vec![Udp];
+    let mut full = entry("b", 21000);
+    full.ranges[0].end = 21000;
+    for e in [first, full, entry("c", 22000)] {
+        state.port_forward_store.save_entry(&e).unwrap();
+    }
+    state
+        .port_forward_store
+        .save_policy("u1", &policy(&["a", "b", "c"]))
+        .unwrap();
+    let router = app(state.clone());
+    let list = router
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/v1/client/port-forwards/entries",
+            "u1",
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+    let values = json_body(list).await;
+    assert_eq!(values.as_array().unwrap().len(), 2);
+    assert_eq!(values[1]["protocols"], json!(["tcp"]));
+    let create = |entry_id: Option<&str>| {
+        request(
+            "POST",
+            "/v1/client/port-forwards",
+            "u1",
+            json!({
+                "device_id":id,"entry_id":entry_id,"protocols":["tcp"],"target_port":80
+            }),
+        )
+    };
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(create(Some("missing")))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(state.port_forward_store.active_count("u1").unwrap(), 0);
+    let task = tokio::spawn(router.oneshot(create(None)));
+    tokio::task::yield_now().await;
+    let row = state
+        .port_forward_store
+        .allocations(None)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(row.entry_id, "c");
+    state
+        .port_forward_store
+        .reconcile(
+            "node-a",
+            &[],
+            &[AppliedPortForward {
+                forward_id: row.forward_id,
+                config_version: row.config_version,
+            }],
+            &[],
+        )
+        .unwrap();
+    assert_eq!(task.await.unwrap().unwrap().status(), StatusCode::OK);
+}
+
+#[test]
+#[ignore = "dedicated PostgreSQL"]
+fn postgres_upgrades_v6_and_rejects_future_or_invalid_schema_atomically() {
+    let db = TestDatabase::new();
+    let mut c = db.client();
+    c.batch_execute("CREATE TABLE schema_migrations(version BIGINT PRIMARY KEY,applied_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP);
+        INSERT INTO schema_migrations(version) SELECT generate_series(1,6)").unwrap();
+    for sql in [
+        include_str!("migrations/001_documents.sql"),
+        include_str!("migrations/002_forwarding.sql"),
+        include_str!("migrations/003_invitations.sql"),
+        include_str!("migrations/004_registration_history.sql"),
+        include_str!("migrations/005_address_pools.sql"),
+        include_str!("migrations/006_node_access.sql"),
+    ] {
+        c.batch_execute(sql).unwrap();
+    }
+    c.batch_execute(
+        "INSERT INTO pmman_documents(document_key,payload,revision) VALUES('users','{}',3);
+        INSERT INTO forward_entries(entry_id,node_id,name,public_address,family,protocols,enabled)
+         VALUES('entry','node','test','203.0.113.1','invalid','[]',true)",
+    )
+    .unwrap();
+    assert!(db::PgStore::connect(&db.url).is_err());
+    assert_eq!(
+        c.query_one("SELECT max(version) FROM schema_migrations", &[])
+            .unwrap()
+            .get::<_, i64>(0),
+        6
+    );
+    c.batch_execute("UPDATE forward_entries SET family='ipv4'")
+        .unwrap();
+    let store = db::PgStore::connect(&db.url).unwrap();
+    store.migrate().unwrap();
+    assert_eq!(store.get_document("users").unwrap().as_deref(), Some("{}"));
+    assert_eq!(
+        c.query_one(
+            "SELECT revision FROM pmman_documents WHERE document_key='users'",
+            &[]
+        )
+        .unwrap()
+        .get::<_, i64>(0),
+        3
+    );
+    assert!(c
+        .batch_execute("INSERT INTO forward_entry_ranges VALUES('entry',0,65536)")
+        .is_err());
+    c.batch_execute("INSERT INTO schema_migrations(version) VALUES(999)")
+        .unwrap();
+    assert!(store.migrate().is_err());
+    assert_eq!(
+        c.query_one("SELECT max(version) FROM schema_migrations", &[])
+            .unwrap()
+            .get::<_, i64>(0),
+        999
+    );
+}
+
+#[test]
+#[ignore = "dedicated PostgreSQL"]
+fn postgres_quota_races_and_policy_changes_cannot_revive_orphaned_forwards() {
+    let db = TestDatabase::new();
+    let database = db::PgStore::connect(&db.url).unwrap();
+    let store = port_forward::PortForwardStore::from_database(&database);
+    let entry = entry("e", 21000);
+    store.save_entry(&entry).unwrap();
+    assert_eq!(store.entries().unwrap(), vec![entry.clone()]);
+    let mut p = policy(&["e"]);
+    p.max_active_forwards = 1;
+    store.save_policy("u1", &p).unwrap();
+    assert_eq!(store.policies().unwrap()["u1"], p);
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut records = Vec::new();
+    std::thread::scope(|scope| {
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let gate = barrier.clone();
+            let store = store.clone();
+            let entry = entry.clone();
+            threads.push(scope.spawn(move || {
+                gate.wait();
+                store.allocate(
+                    "u1",
+                    "u1",
+                    Uuid::new_v4(),
+                    &entry,
+                    &[Tcp],
+                    "10.88.0.2:80".parse().unwrap(),
+                )
+            }));
+        }
+        for t in threads {
+            if let Ok(row) = t.join().unwrap() {
+                records.push(row);
+            }
+        }
+    });
+    assert_eq!(records.len(), 1);
+    let row = records.pop().unwrap();
+    assert_eq!(store.counts().unwrap()["e"], 1);
+    let report = [AppliedPortForward {
+        forward_id: row.forward_id.clone(),
+        config_version: row.config_version,
+    }];
+    store.reconcile("node-b", &[], &report, &[]).unwrap();
+    assert_eq!(
+        store.allocation(&row.forward_id).unwrap().unwrap().state,
+        "pending"
+    );
+    store.reconcile("node-a", &[], &report, &[]).unwrap();
+    assert_eq!(store.desired("node-a").unwrap().0.len(), 1);
+    let mut c = db.client();
+    c.batch_execute("CREATE FUNCTION block_release() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'injected'; END$$;
+        CREATE TRIGGER block_release BEFORE UPDATE ON port_forward_allocations FOR EACH ROW EXECUTE FUNCTION block_release();").unwrap();
+    p.enabled = false;
+    assert!(store.save_policy("u1", &p).is_err());
+    assert!(store.policy("u1").unwrap().enabled);
+    c.batch_execute("DROP TRIGGER block_release ON port_forward_allocations")
+        .unwrap();
+    store.disconnect_device(row.device_id).unwrap();
+    store.save_policy("u1", &p).unwrap();
+    store.reconcile("node-a", &[], &report, &[]).unwrap();
+    assert_eq!(
+        store.allocation(&row.forward_id).unwrap().unwrap().state,
+        "releasing"
+    );
+    assert!(store.delete_entry("e").is_err());
+    store
+        .reconcile("node-b", std::slice::from_ref(&row.forward_id), &[], &[])
+        .unwrap();
+    assert_eq!(store.active_count("u1").unwrap(), 1);
+    store
+        .reconcile("node-a", std::slice::from_ref(&row.forward_id), &[], &[])
+        .unwrap();
+    store.delete_entry("e").unwrap();
+    assert!(store.entries().unwrap().is_empty());
+    assert_eq!(store.history(Some("u1")).unwrap().len(), 1);
+    assert!(store.save_entry(&entry).is_err());
+}
+
+#[test]
+#[ignore = "dedicated PostgreSQL"]
+fn postgres_node_credentials_upgrade_and_durable_enrollment_rollback() {
+    let db = TestDatabase::new();
+    let database = Arc::new(db::PgStore::connect(&db.url).unwrap());
+    let mut state = fixture();
+    state.database = Some(database.clone());
+    state.port_forward_store = port_forward::PortForwardStore::from_database(&database);
+    let old = Uuid::new_v4().to_string();
+    state
+        .nodes
+        .write()
+        .unwrap()
+        .get_mut("node-a")
+        .unwrap()
+        .node_token = old.clone();
+    let payload = serde_json::to_string(&*state.nodes.read().unwrap()).unwrap();
+    database.put_document("nodes", &payload).unwrap();
+    load_node_registry(&state).unwrap();
+    load_node_registry(&state).unwrap();
+    assert!(!database
+        .get_document("nodes")
+        .unwrap()
+        .unwrap()
+        .contains(&old));
+    let node = state.nodes.read().unwrap()["node-a"].clone();
+    assert!(valid_node_token(&node, &old));
+    assert!(!valid_node_token(&node, &node.node_token));
+    db.client().batch_execute("CREATE FUNCTION block_entry() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'injected'; END$$;
+        CREATE TRIGGER block_entry BEFORE INSERT ON node_access_entries FOR EACH ROW EXECUTE FUNCTION block_entry();").unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let registration = json!({"node_id":"node-a","name":"A","wireguard_endpoint":"a.example:21001",
+        "probe_endpoint":"a.example:21002","server_public_key":STANDARD.encode([42;32])});
+    let mut req = request("POST", "/v1/nodes/register", "", registration);
+    req.headers_mut()
+        .insert("x-pmman-node-token", old.parse().unwrap());
+    let before = database.get_document("nodes").unwrap();
+    let response = runtime.block_on(app(state.clone()).oneshot(req)).unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(database.get_document("nodes").unwrap(), before);
+    assert!(!state.nodes.read().unwrap()["node-a"].registered);
+    assert!(database.list_node_access_entries().unwrap().is_empty());
+}

@@ -12,13 +12,16 @@ mod port_forward;
 
 use chrono::{DateTime, Utc};
 use port_forward::{
-    import_legacy_transaction, AllocationRecord, EntryRecord, PolicyRecord, PortForwardStore,
-    PortRange,
+    allocation_from_row, load_entry, load_policy, validate_entry, validate_policy,
+    validate_protocols, validate_state, AllocationRecord, EntryRecord, PolicyRecord, PortRange,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::{env, fs, path::PathBuf};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
 
 fn read_document(path: &PathBuf) -> Result<Option<String>, String> {
@@ -27,11 +30,34 @@ fn read_document(path: &PathBuf) -> Result<Option<String>, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("读取 {} 失败：{error}", path.display())),
     };
-    let incoming: Value = serde_json::from_slice(&bytes)
+    let mut incoming: Value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("{} 格式错误：{error}", path.display()))?;
+    if !incoming.is_object() {
+        return Err("旧数据文档必须是对象".into());
+    }
+    if path.file_name().is_some_and(|v| v == "node-registry.json") {
+        protect_node_credentials(&mut incoming)?;
+    }
     serde_json::to_string(&incoming)
         .map(Some)
         .map_err(|error| format!("{} 编码失败：{error}", path.display()))
+}
+
+fn protect_node_credentials(nodes: &mut Value) -> Result<(), String> {
+    for (id, node) in nodes.as_object_mut().ok_or("旧节点记录必须是对象")? {
+        if node.get("node_id").and_then(Value::as_str) != Some(id.as_str()) {
+            return Err("旧节点 ID 与记录索引不一致".into());
+        }
+        let token = node
+            .get("node_token")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("旧节点记录缺少绑定凭据")?;
+        if !db::hashed_node_token(token) {
+            node["node_token"] = Value::String(db::node_token_hash(token));
+        }
+    }
+    Ok(())
 }
 
 fn put_document_tx(
@@ -49,8 +75,11 @@ fn put_document_tx(
         .map_err(|error| format!("读取 PostgreSQL 文档 {key} 失败：{error}"))?
     {
         let existing: String = row.get(0);
-        let current: Value = serde_json::from_str(&existing)
+        let mut current: Value = serde_json::from_str(&existing)
             .map_err(|error| format!("PostgreSQL 文档 {key} 格式错误：{error}"))?;
+        if key == "nodes" {
+            protect_node_credentials(&mut current)?;
+        }
         if current != incoming {
             return Err(format!("PostgreSQL 文档 {key} 已存在且内容不同，拒绝覆盖"));
         }
@@ -68,7 +97,7 @@ fn put_document_tx(
 fn parse_time(value: String) -> Result<DateTime<Utc>, String> {
     DateTime::parse_from_rfc3339(&value)
         .map(|value| value.with_timezone(&Utc))
-        .map_err(|error| format!("时间格式错误 {value}：{error}"))
+        .map_err(|error| format!("时间格式错误：{error}"))
 }
 
 fn sqlite_message(error: String) -> rusqlite::Error {
@@ -83,20 +112,28 @@ fn parse_json_column<T: DeserializeOwned>(value: String, column: &str) -> rusqli
         .map_err(|error| sqlite_message(format!("旧端口转发字段 {column} 格式错误：{error}")))
 }
 
+type LegacyEvent = (Option<String>, String, Option<String>, DateTime<Utc>);
 #[derive(Default)]
 struct LegacyPortForwardData {
     entries: Vec<EntryRecord>,
     policies: Vec<(String, PolicyRecord)>,
     allocations: Vec<AllocationRecord>,
-    events: Vec<(Option<String>, String, Option<String>, DateTime<Utc>)>,
+    events: Vec<LegacyEvent>,
 }
 
 fn read_port_forwards(path: &PathBuf) -> Result<LegacyPortForwardData, String> {
-    if !path.is_file() {
-        return Ok(LegacyPortForwardData::default());
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LegacyPortForwardData::default())
+        }
+        _ => return Err("旧端口数据库路径不可读取".into()),
     }
-    let sqlite =
-        Connection::open(path).map_err(|error| format!("打开旧端口数据库失败：{error}"))?;
+    let sqlite = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("打开旧端口数据库失败：{error}"))?;
+    sqlite
+        .execute_batch("BEGIN")
+        .map_err(|_| "读取旧数据库快照失败")?;
     let has_table = |name: &str| -> Result<bool, String> {
         sqlite
             .query_row(
@@ -108,6 +145,12 @@ fn read_port_forwards(path: &PathBuf) -> Result<LegacyPortForwardData, String> {
             .map_err(|error| error.to_string())
     };
     if !has_table("forward_entries")? {
+        if has_table("user_forward_policies")?
+            || has_table("port_forward_allocations")?
+            || has_table("port_forward_events")?
+        {
+            return Err("旧端口数据库缺少入口表，拒绝部分导入".into());
+        }
         return Ok(LegacyPortForwardData::default());
     }
 
@@ -131,7 +174,7 @@ fn read_port_forwards(path: &PathBuf) -> Result<LegacyPortForwardData, String> {
                     row.get::<_, String>(0)?,
                     PolicyRecord {
                         enabled: row.get(1)?,
-                        max_active_forwards: row.get::<_, i64>(2)? as u32,
+                        max_active_forwards: row.get::<_, u32>(2)?,
                         allowed_entry_ids: parse_json_column(
                             row.get::<_, String>(3)?,
                             "allowed_entry_ids",
@@ -219,33 +262,218 @@ fn read_port_forwards(path: &PathBuf) -> Result<LegacyPortForwardData, String> {
     })
 }
 
-fn main() -> Result<(), String> {
-    let mut args = env::args().skip(1);
-    let database_url = args
-        .next()
-        .ok_or("用法：pmman-migrate <postgres-url> <legacy-root>")?;
-    let root = PathBuf::from(
-        args.next()
-            .ok_or("用法：pmman-migrate <postgres-url> <legacy-root>")?,
-    );
-    if args.next().is_some() {
-        return Err("参数过多".into());
+fn import_legacy_transaction(
+    tx: &mut postgres::Transaction<'_>,
+    entries: &[EntryRecord],
+    policies: &[(String, PolicyRecord)],
+    allocations: &[AllocationRecord],
+    events: &[LegacyEvent],
+) -> Result<(), String> {
+    for entry in entries {
+        validate_entry(entry)?;
+        if let Some(existing) = load_entry(tx, &entry.entry_id)? {
+            let mut incoming = entry.clone();
+            incoming.ranges.sort_by_key(|r| r.start);
+            incoming.reserved_ports.sort_unstable();
+            if existing != incoming {
+                return Err("已有端口入口与迁移源不一致，拒绝覆盖".into());
+            }
+            continue;
+        }
+        let protocols = serde_json::to_string(&entry.protocols).map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO forward_entries(entry_id,node_id,name,public_address,hostname,family,protocols,enabled,updated_at)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,CURRENT_TIMESTAMP)",
+            &[
+                &entry.entry_id,
+                &entry.node_id,
+                &entry.name,
+                &entry.public_address,
+                &entry.hostname,
+                &entry.family,
+                &protocols,
+                &entry.enabled,
+            ],
+        )
+        .map_err(|e| format!("导入端口入口失败：{e}"))?;
+        for range in &entry.ranges {
+            tx.execute(
+                "INSERT INTO forward_entry_ranges(entry_id,start_port,end_port) VALUES($1,$2,$3)",
+                &[&entry.entry_id, &(range.start as i32), &(range.end as i32)],
+            )
+            .map_err(|e| format!("导入端口范围失败：{e}"))?;
+        }
+        for port in &entry.reserved_ports {
+            tx.execute(
+                "INSERT INTO forward_entry_reserved_ports(entry_id,port) VALUES($1,$2)",
+                &[&entry.entry_id, &(*port as i32)],
+            )
+            .map_err(|e| format!("导入保留端口失败：{e}"))?;
+        }
     }
+
+    for (user_id, policy) in policies {
+        validate_policy(policy)?;
+        if tx
+            .query_opt(
+                "SELECT 1 FROM user_forward_policies WHERE user_id=$1",
+                &[user_id],
+            )
+            .map_err(|_| "读取已有端口策略失败")?
+            .is_some()
+        {
+            if &load_policy(tx, user_id)? != policy {
+                return Err("已有端口策略与迁移源不一致，拒绝覆盖".into());
+            }
+            continue;
+        }
+        let entries_json = serde_json::to_string(&policy.allowed_entry_ids)
+            .map_err(|e| format!("编码允许入口失败：{e}"))?;
+        let protocols = serde_json::to_string(&policy.allowed_protocols)
+            .map_err(|e| format!("编码允许协议失败：{e}"))?;
+        let ports = policy
+            .allowed_target_ports
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| format!("编码允许目标端口失败：{e}"))?;
+        let families = serde_json::to_string(&policy.allowed_families)
+            .map_err(|e| format!("编码允许地址族失败：{e}"))?;
+        tx.execute(
+            "INSERT INTO user_forward_policies(user_id,enabled,max_active_forwards,allowed_entry_ids,allowed_protocols,allowed_target_ports,allowed_families,updated_at)
+             VALUES($1,$2,$3,$4,$5,$6,$7,CURRENT_TIMESTAMP)",
+            &[
+                user_id,
+                &policy.enabled,
+                &(policy.max_active_forwards as i32),
+                &entries_json,
+                &protocols,
+                &ports,
+                &families,
+            ],
+        )
+        .map_err(|e| format!("导入端口转发策略失败：{e}"))?;
+    }
+
+    for record in allocations {
+        validate_state(&record.state)?;
+        if record.config_version == 0 || i64::try_from(record.config_version).is_err() {
+            return Err("旧端口转发版本越界".into());
+        }
+        if let Some(row) = tx
+            .query_opt(
+                "SELECT * FROM port_forward_allocations WHERE forward_id=$1",
+                &[&record.forward_id],
+            )
+            .map_err(|_| "读取已有端口租约失败")?
+        {
+            let existing = allocation_from_row(&row)?;
+            let mut incoming = record.clone();
+            for time in [&mut incoming.created_at, &mut incoming.updated_at]
+                .into_iter()
+                .chain(incoming.expires_at.iter_mut())
+            {
+                *time = DateTime::from_timestamp_micros(time.timestamp_micros())
+                    .ok_or("租约时间无效")?;
+            }
+            if incoming != existing {
+                return Err("已有端口租约与迁移源不一致，拒绝覆盖".into());
+            }
+            continue;
+        }
+        validate_protocols(&record.protocols)?;
+        if record.public_port == 0 || record.target_port == 0 {
+            return Err("导入端口转发记录包含无效端口".into());
+        }
+        let protocols = serde_json::to_string(&record.protocols).map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO port_forward_allocations(forward_id,user_id,username,device_id,entry_id,node_id,protocols,public_port,target_address,target_port,state,config_version,created_at,updated_at,expires_at,error_message)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
+            &[
+                &record.forward_id,
+                &record.user_id,
+                &record.username,
+                &record.device_id,
+                &record.entry_id,
+                &record.node_id,
+                &protocols,
+                &(record.public_port as i32),
+                &record.target_address,
+                &(record.target_port as i32),
+                &record.state,
+                &(record.config_version as i64),
+                &record.created_at,
+                &record.updated_at,
+                &record.expires_at,
+                &record.error_message,
+            ],
+        )
+        .map_err(|e| format!("导入端口租约失败：{e}"))?;
+    }
+
+    // Multiple legacy event rows can legitimately share an identical payload
+    // and timestamp. Preserve their multiplicity without duplicating a replay.
+    let mut occurrences = std::collections::HashMap::new();
+    for (forward_id, event_type, detail, created_at) in events {
+        let count = occurrences
+            .entry((
+                forward_id,
+                event_type,
+                detail,
+                created_at.timestamp_micros(),
+            ))
+            .or_insert(0i64);
+        *count += 1;
+        tx.execute(
+            "INSERT INTO port_forward_events(forward_id,event_type,detail,created_at)
+             SELECT $1,$2,$3,$4
+             WHERE (
+                 SELECT COUNT(*) FROM port_forward_events
+                 WHERE forward_id IS NOT DISTINCT FROM $1
+                   AND event_type=$2 AND detail IS NOT DISTINCT FROM $3 AND created_at=$4
+             ) < $5",
+            &[forward_id, event_type, detail, created_at, &*count],
+        )
+        .map_err(|e| format!("导入端口事件失败：{e}"))?;
+    }
+    Ok(())
+}
+
+fn main() -> Result<(), String> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    let (database_url,root)=match args.as_slice(){
+        [root] => (env::var("PMMAN_DATABASE_URL").map_err(|_|"未配置 PMMAN_DATABASE_URL")?,PathBuf::from(root)),
+        [url,root] => (url.clone(),PathBuf::from(root)),
+        _ => return Err("用法：pmman-migrate [postgres-url] <legacy-root>，建议通过 PMMAN_DATABASE_URL 指定数据库".into()),
+    };
+    migrate(&database_url, &root)?;
+    println!("legacy_migration=passed");
+    Ok(())
+}
+
+fn migrate(database_url: &str, root: &Path) -> Result<(), String> {
     if !root.is_dir() {
         return Err(format!("旧数据目录不存在：{}", root.display()));
     }
-    let database = db::PgStore::connect(&database_url)?;
     let documents = [
         ("users", read_document(&root.join("user-registry.json"))?),
         ("nodes", read_document(&root.join("node-registry.json"))?),
+        (
+            "devices",
+            read_document(&root.join("device-registry.json"))?,
+        ),
         (
             "network_settings",
             read_document(&root.join("network-settings.json"))?,
         ),
     ];
-    let _forwards = PortForwardStore::open(&database_url)?;
     let legacy = read_port_forwards(&root.join("port-forward.db"))?;
-    database.with_transaction(|tx| {
+    let database = db::PgStore::connect(database_url)?;
+    database.on_transaction(move|tx| {
+        tx.batch_execute("SELECT pg_advisory_xact_lock(hashtextextended('pmman-legacy-import',0));
+            LOCK TABLE pmman_documents,forward_entries,forward_entry_ranges,forward_entry_reserved_ports,
+              user_forward_policies,port_forward_allocations,port_forward_events IN SHARE ROW EXCLUSIVE MODE")
+            .map_err(|_|"锁定迁移目标失败")?;
         for (key, payload) in &documents {
             if let Some(payload) = payload {
                 put_document_tx(tx, key, payload)?;
@@ -265,7 +493,115 @@ fn main() -> Result<(), String> {
         )
         .map_err(|error| format!("写入迁移审计事件失败：{error}"))?;
         Ok(())
-    })?;
-    println!("legacy_migration=passed");
-    Ok(())
+    })
+}
+
+#[cfg(test)]
+#[path = "../test_database.rs"]
+mod test_database;
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+    use serde_json::json;
+    use test_database::TestDatabase;
+
+    #[test]
+    #[ignore = "dedicated PostgreSQL"]
+    fn legacy_sqlite_is_read_only_and_repeated_imports_are_consistent() {
+        let db = TestDatabase::new();
+        let dir = env::temp_dir().join(format!("pmman-legacy-import-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let token = Uuid::new_v4().to_string();
+        let nodes = json!({"node":{"node_id":"node","node_token":token}});
+        fs::write(dir.join("node-registry.json"), nodes.to_string()).unwrap();
+        let source = dir.join("port-forward.db");
+        {
+            let sqlite = Connection::open(&source).unwrap();
+            sqlite.execute_batch(r#"
+                CREATE TABLE forward_entries(entry_id TEXT,node_id TEXT,name TEXT,public_address TEXT,hostname TEXT,
+                    family TEXT,protocols TEXT,enabled INTEGER);
+                INSERT INTO forward_entries VALUES('entry','node','sample','203.0.113.10',NULL,'ipv4','["tcp"]',1);
+                CREATE TABLE forward_entry_ranges(entry_id TEXT,start_port INTEGER,end_port INTEGER);
+                INSERT INTO forward_entry_ranges VALUES('entry',22000,22002);
+                CREATE TABLE forward_entry_reserved_ports(entry_id TEXT,port INTEGER);
+                INSERT INTO forward_entry_reserved_ports VALUES('entry',22000);
+                CREATE TABLE user_forward_policies(user_id TEXT,enabled INTEGER,max_active_forwards INTEGER,
+                    allowed_entry_ids TEXT,allowed_protocols TEXT,allowed_target_ports TEXT,allowed_families TEXT);
+                INSERT INTO user_forward_policies VALUES('user',1,2,'["entry"]','["tcp"]','[443]','["ipv4"]');
+                CREATE TABLE port_forward_allocations(forward_id TEXT,user_id TEXT,username TEXT,device_id TEXT,
+                    entry_id TEXT,node_id TEXT,protocols TEXT,public_port INTEGER,target_address TEXT,target_port INTEGER,
+                    state TEXT,config_version INTEGER,created_at TEXT,updated_at TEXT,expires_at TEXT,error_message TEXT);
+                INSERT INTO port_forward_allocations VALUES('allocation','user','user','11111111-1111-4111-8111-111111111111',
+                    'entry','node','["tcp"]',22001,'10.88.0.8',443,'released',2,
+                    '2026-10-10T10:00:00.123456789Z','2026-10-10T11:00:00Z',NULL,NULL);
+                CREATE TABLE port_forward_events(event_id INTEGER PRIMARY KEY,forward_id TEXT,event_type TEXT,detail TEXT,created_at TEXT);
+                INSERT INTO port_forward_events VALUES(1,'allocation','reconcile',NULL,'2026-10-10T11:00:00Z');
+                INSERT INTO port_forward_events VALUES(2,'allocation','reconcile',NULL,'2026-10-10T11:00:00Z');
+            "#).unwrap();
+        }
+        let original = fs::read(&source).unwrap();
+        migrate(&db.url, &dir).unwrap();
+        migrate(&db.url, &dir).unwrap();
+        let mut client = db.client();
+        let record: String = client
+            .query_one(
+                "SELECT payload FROM pmman_documents WHERE document_key='nodes'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert!(!record.contains(&token));
+        assert!(record.contains("sha256:"));
+        assert_eq!(
+            client
+                .query_one("SELECT count(*) FROM port_forward_events", &[])
+                .unwrap()
+                .get::<_, i64>(0),
+            2
+        );
+        assert_eq!(
+            client
+                .query_one("SELECT count(*) FROM port_forward_allocations", &[])
+                .unwrap()
+                .get::<_, i64>(0),
+            1
+        );
+        // A late conflict must roll back all earlier writes in this attempt.
+        fs::write(dir.join("user-registry.json"), "{}").unwrap();
+        client
+            .batch_execute("UPDATE port_forward_allocations SET target_port=444")
+            .unwrap();
+        assert!(migrate(&db.url, &dir).is_err());
+        assert!(client
+            .query_opt(
+                "SELECT 1 FROM pmman_documents WHERE document_key='users'",
+                &[]
+            )
+            .unwrap()
+            .is_none());
+        client
+            .batch_execute(
+                "UPDATE port_forward_allocations SET target_port=443;
+            UPDATE user_forward_policies SET max_active_forwards=1",
+            )
+            .unwrap();
+        assert!(migrate(&db.url, &dir).is_err());
+        client
+            .batch_execute(
+                "UPDATE user_forward_policies SET max_active_forwards=2;
+            UPDATE forward_entries SET name='changed'",
+            )
+            .unwrap();
+        assert!(migrate(&db.url, &dir).is_err());
+        assert_eq!(
+            client
+                .query_one("SELECT name FROM forward_entries", &[])
+                .unwrap()
+                .get::<_, String>(0),
+            "changed"
+        );
+        assert!(fs::read(&source).unwrap() == original);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

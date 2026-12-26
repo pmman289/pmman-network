@@ -1,4 +1,3 @@
-BEGIN;
 CREATE TABLE IF NOT EXISTS invitation_policies (
     user_id TEXT PRIMARY KEY,
     payload TEXT NOT NULL,
@@ -37,5 +36,3 @@ CREATE TABLE IF NOT EXISTS invitation_registrations (
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS invitation_registrations_owner_created ON invitation_registrations(inviter_user_id,created_at DESC);
-INSERT INTO schema_migrations(version) VALUES (3) ON CONFLICT(version) DO NOTHING;
-COMMIT;

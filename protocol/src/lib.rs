@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+pub mod control;
 pub mod dns;
 pub mod geosite;
 pub mod invitations;
@@ -482,6 +483,10 @@ fn default_probe_mode() -> String {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientSnapshot {
+    /// Set by the desktop bridge only when IPC failed and this is the last
+    /// known snapshot. Connection state alone cannot indicate its freshness.
+    #[serde(default)]
+    pub service_unavailable: bool,
     /// Only populated in the response to an invitation request, never cached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invitation_result: Option<InvitationResult>,

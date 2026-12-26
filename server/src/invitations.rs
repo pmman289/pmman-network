@@ -102,7 +102,7 @@ fn validate_grant(tx: &mut Transaction<'_>, grant: &InvitationGrant) -> Result<(
     for id in &forward.allowed_entry_ids {
         let entry = tx
             .query_opt(
-                "SELECT enabled,family,protocols FROM forward_entries WHERE entry_id=$1 FOR SHARE",
+                "SELECT enabled,family,protocols FROM forward_entries WHERE entry_id=$1 AND archived_at IS NULL FOR SHARE",
                 &[id],
             )
             .map_err(storage)?
@@ -456,9 +456,8 @@ pub async fn admin_revoke(
     revoke_inner(state, headers, id, true).await
 }
 
-fn page_query(
-    query: &InvitationQuery,
-) -> Result<(i64, i64, Option<DateTime<Utc>>, Option<DateTime<Utc>>)> {
+type PageWindow = (i64, i64, Option<DateTime<Utc>>, Option<DateTime<Utc>>);
+fn page_query(query: &InvitationQuery) -> Result<PageWindow> {
     let page = query.page.unwrap_or(1);
     let size = query.page_size.unwrap_or(20);
     if page == 0
@@ -631,7 +630,7 @@ pub async fn register(
     let database = db(&state)?;
     // Hash off the HTTP worker; the registration limiter runs before this step.
     let password = input.password;
-    let password_hash = tokio::task::spawn_blocking(move || hash_password(&password))
+    let password_hash = password_job(move || hash_password(&password))
         .await
         .map_err(storage)?;
     let next = register_account(&state, &database, input.username, input.code, password_hash)?;
@@ -761,6 +760,9 @@ fn source_ip_with(request: &Request, trusted: impl FnOnce(IpAddr) -> bool) -> Ip
         .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     if trusted(peer) {
         // Reverse proxy must overwrite (not append) X-Real-IP.
+        if request.headers().get_all("x-real-ip").iter().count() != 1 {
+            return peer;
+        }
         if let Some(ip) = request
             .headers()
             .get("x-real-ip")
@@ -825,27 +827,8 @@ pub async fn public_page() -> Response {
     response
 }
 
-pub async fn sensitive_responses(request: Request, next: Next) -> Response {
-    let path = request.uri().path();
-    let private = path.starts_with("/v1/")
-        && (path == "/v1/auth/register"
-            || path.contains("/invitations")
-            || path.contains("/invitation-registrations")
-            || path.ends_with("/invitation-policy"));
-    let start = Instant::now();
-    let mut response = next.run(request).await;
-    if private {
-        eprintln!(
-            "invitation request status={} elapsed_ms={}",
-            response.status().as_u16(),
-            start.elapsed().as_millis()
-        );
-        response.headers_mut().insert(
-            header::CACHE_CONTROL,
-            header::HeaderValue::from_static("no-store"),
-        );
-    }
-    response
+pub(super) fn source_ip(request: &Request) -> IpAddr {
+    source_ip_with(request, trusted_peer)
 }
 
 #[cfg(test)]

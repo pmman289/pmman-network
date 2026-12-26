@@ -786,6 +786,7 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "hmac",
+ "http 1.5.0",
  "prost",
  "rand",
  "regex",

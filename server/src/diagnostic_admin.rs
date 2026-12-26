@@ -169,6 +169,114 @@ pub(super) async fn download(
         .into_response())
 }
 
+#[derive(Serialize)]
+pub(super) struct DiagnosticUploadResponse {
+    report_id: String,
+    received_bytes: usize,
+}
+
+pub(super) async fn upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<DiagnosticUploadResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let principal = authenticate(&state, &headers).map_err(|status| {
+        (
+            status,
+            Json(ErrorResponse {
+                error: "客户端会话无效".into(),
+            }),
+        )
+    })?;
+    if body.is_empty() || body.len() > MAX_CLIENT_DIAGNOSTIC_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(ErrorResponse {
+                error: format!(
+                    "诊断日志大小必须为 1 字节至 {} KiB",
+                    MAX_CLIENT_DIAGNOSTIC_BYTES / 1024
+                ),
+            }),
+        ));
+    }
+    let now = Utc::now();
+    let uploads = DIAGNOSTIC_UPLOADS.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let mut recent = uploads.lock().expect("diagnostic upload registry poisoned");
+        recent.retain(|_, timestamp| {
+            now.signed_duration_since(*timestamp).num_seconds() < DIAGNOSTIC_UPLOAD_INTERVAL_SECONDS
+        });
+        if recent.contains_key(&principal.user_id) {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(ErrorResponse {
+                    error: "同一账户每 60 秒只能上报一次诊断日志，请稍后重试".into(),
+                }),
+            ));
+        }
+        recent.insert(principal.user_id.clone(), now);
+    }
+
+    let report_id = format!("diag_{}", Uuid::new_v4());
+    if save_report(&state, &principal.user_id, &report_id, &body).is_err() {
+        uploads
+            .lock()
+            .expect("diagnostic upload registry poisoned")
+            .remove(&principal.user_id);
+        return Err(release_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "主控无法保存诊断日志",
+        ));
+    }
+    Ok(Json(DiagnosticUploadResponse {
+        report_id,
+        received_bytes: body.len(),
+    }))
+}
+
+fn save_report(state: &AppState, user: &str, id: &str, bytes: &[u8]) -> std::io::Result<()> {
+    if !valid_user(user) || !valid_report(id) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let directory = base(state).join(user);
+    fs::create_dir_all(&directory)?;
+    if !fs::symlink_metadata(&directory)?.file_type().is_dir() {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let mut reports = Vec::new();
+    for entry in fs::read_dir(&directory)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(|v| v.strip_suffix(".log"))
+            .is_some_and(valid_report)
+        {
+            reports.push((entry.metadata()?.modified()?, entry.path()));
+        }
+    }
+    let path = directory.join(format!("{id}.log"));
+    atomic_write(&path, bytes, true).map_err(std::io::Error::other)?;
+    reports.sort_unstable();
+    let excess = reports
+        .len()
+        .saturating_sub(MAX_DIAGNOSTIC_REPORTS_PER_USER - 1);
+    for (_, old) in reports.into_iter().take(excess) {
+        if let Err(error) = fs::remove_file(old) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"event":"diagnostic_retention_failed"})
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
