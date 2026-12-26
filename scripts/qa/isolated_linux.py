@@ -569,7 +569,7 @@ def verify_gateway_handoff(node, admin, path, original):
     return target, changed["network"]
 
 
-def verify_rejoin(restart, master, node, env, admin, user_password, guest, auth, config):
+def verify_rejoin(restart, master, node, env, admin, user, user_password, guest, auth, config):
     node_path = "/v1/admin/nodes/" + auth["node_id"]
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as dns:
         dns.bind(("127.0.0.1", 0))
@@ -791,7 +791,7 @@ def wireguard(root, master, args, admin, restart=None):
             check(True, "stale heartbeat rejected and current generation renewed")
             verify_stable_session(root, admin, guest, public, [gateway4, gateway6])
             if restart:
-                verify_rejoin(restart, master, node, env, admin, user_password, guest, auth, config)
+                verify_rejoin(restart, master, node, env, admin, user, user_password, guest, auth, config)
             elif args.expire:
                 stop(master)
                 t0 = time.monotonic()
