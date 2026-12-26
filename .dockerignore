@@ -1,0 +1,9 @@
+# The master image is assembled from one prebuilt static Linux executable.
+**
+!server/
+!server/target/
+!server/target/x86_64-unknown-linux-musl/
+!server/target/x86_64-unknown-linux-musl/release/
+!server/target/x86_64-unknown-linux-musl/release/pmman-control-plane
+!docker/
+!docker/master.Dockerfile

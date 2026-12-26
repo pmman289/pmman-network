@@ -1,5 +1,9 @@
 * text=auto
 
 # These inputs are SHA-256 validated; Windows checkout must not rewrite them.
-/service/resources/cnipgen/* text eol=lf
+/client-core/resources/cnipgen/* text eol=lf
 /tools/cnipgen/*.py text eol=lf
+*.go text eol=lf
+*.sh text eol=lf
+*.sql text eol=lf
+*.py text eol=lf
