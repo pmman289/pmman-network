@@ -517,8 +517,12 @@ impl Routing {
         script
     }
 
-    pub fn masquerade_rule(&self, path: &Path) -> String {
-        format!("add rule {} pmman_network_port_forward postrouting ct direction original ct status dnat ct mark & {:#x} == {:#x} masquerade\n",
+    pub fn snat_rule(&self, path: &Path, source: Option<&str>) -> String {
+        let action = source.map_or_else(
+            || "masquerade".to_owned(),
+            |address| format!("snat to {address}"),
+        );
+        format!("add rule {} pmman_network_port_forward postrouting ct direction original ct status dnat ct mark & {:#x} == {:#x} {action}\n",
             path.nft_family(), self.options.mask, self.mark(path))
     }
 
@@ -649,7 +653,7 @@ mod tests {
         assert!(script.contains("meta mark & 0xffff"));
         assert!(value.reply_rules("ip6").is_empty());
         assert!(value
-            .masquerade_rule(&value.paths[0])
+            .snat_rule(&value.paths[0], None)
             .contains("ct direction original"));
     }
 

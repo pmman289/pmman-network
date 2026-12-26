@@ -753,11 +753,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "pmman-client-core"
+version = "0.1.25-alpha"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "pmman-network-service"
-version = "0.1.22-alpha"
+version = "0.1.25-alpha"
 dependencies = [
  "chrono",
  "igd",
+ "pmman-client-core",
  "pmman-protocol",
  "semver",
  "serde",

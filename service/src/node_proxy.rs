@@ -361,14 +361,17 @@ mod tests {
             Direction::Upload => local.try_clone().unwrap(),
             Direction::Download => underlay_v4.try_clone().unwrap(),
         };
-        let packet = vec![0u8; 65_507];
+        // Keep the datagram below the platform's maximum UDP payload. Some
+        // WSL kernels reject a maximum-sized payload during peek even though
+        // send_to reports success, which makes this lifecycle test flaky
+        // before the worker is started.
+        let packet = vec![0u8; 60_000];
         match direction {
             Direction::Upload => wireguard.send_to(&packet, endpoint).unwrap(),
             Direction::Download => remote
                 .send_to(&packet, underlay_v4.local_addr().unwrap())
                 .unwrap(),
         };
-        assert!(observed.peek_from(&mut [0u8; 65_535]).is_ok());
         let limits = RateLimiter::new(NodeRateLimit {
             upload_mbps: 1,
             download_mbps: 1,

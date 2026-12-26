@@ -47,6 +47,7 @@ export interface Node {
   region: string | null;
   serverPublicKey: string;
   wireguardInterface: string | null;
+  portForwardSnatIpv4?: string | null;
   routeTable: string | null;
   enabled: boolean;
   connectable: boolean;
@@ -58,6 +59,18 @@ export interface Node {
   resourceVersion: string | null;
   desiredResourceVersion: string | null;
   network: NodeNetworkConfig;
+}
+export interface NodeAccessEntry {
+  entryId: string;
+  nodeId: string;
+  name: string;
+  region: string | null;
+  wireguardEndpoint: string;
+  probeEndpoint: string;
+  probeMode: 'udp' | 'icmp';
+  enabled: boolean;
+  sortOrder: number;
+  isDefault: boolean;
 }
 export interface NodeNetworkConfig {
   pmmandns_geosite_enabled?: boolean;
@@ -99,6 +112,7 @@ export interface NodeSettings {
   connectable: boolean;
   rate_limit: NodeRateLimit;
   network?: NodeNetworkConfig;
+  port_forward_snat_ipv4?: string | null;
 }
 export interface NodeBirdConfig {
   nodeId: string;

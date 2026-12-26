@@ -1,6 +1,25 @@
 use postgres::{Client, NoTls};
 use std::sync::Arc;
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct NodeAccessEntryRecord {
+    pub entry_id: String,
+    pub node_id: String,
+    pub name: String,
+    pub region: Option<String>,
+    pub wireguard_endpoint: String,
+    pub probe_endpoint: String,
+    #[serde(default = "default_probe_mode")]
+    pub probe_mode: String,
+    pub enabled: bool,
+    pub sort_order: i32,
+    pub is_default: bool,
+}
+
+fn default_probe_mode() -> String {
+    "udp".to_owned()
+}
+
 /// The production control plane persistence boundary.
 ///
 /// The master is currently a single process, so this small store opens short
@@ -98,6 +117,31 @@ impl PgStore {
                     detail TEXT,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
+                CREATE TABLE IF NOT EXISTS node_access_entries (
+                    entry_id TEXT PRIMARY KEY,
+                    node_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    region TEXT,
+                    wireguard_endpoint TEXT NOT NULL,
+                    probe_endpoint TEXT NOT NULL,
+                    probe_mode TEXT NOT NULL DEFAULT 'udp',
+                    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    is_default BOOLEAN NOT NULL DEFAULT FALSE,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    CONSTRAINT node_access_entries_distinct_ports CHECK (
+                        wireguard_endpoint <> probe_endpoint
+                    )
+                );
+                CREATE INDEX IF NOT EXISTS node_access_entries_node_id
+                    ON node_access_entries(node_id);
+                CREATE UNIQUE INDEX IF NOT EXISTS node_access_entries_one_default
+                    ON node_access_entries(node_id) WHERE is_default;
+                ALTER TABLE node_access_entries
+                    ADD COLUMN IF NOT EXISTS probe_mode TEXT NOT NULL DEFAULT 'udp';
+                INSERT INTO schema_migrations(version)
+                    VALUES (6) ON CONFLICT (version) DO NOTHING;
                 INSERT INTO schema_migrations(version)
                     VALUES (1) ON CONFLICT (version) DO NOTHING;",
             )
@@ -105,7 +149,8 @@ impl PgStore {
         client
             .batch_execute(include_str!("invitations.sql"))
             .map_err(|error| format!("初始化邀请注册数据失败：{error}"))?;
-        client.batch_execute(include_str!("address_pools.sql"))
+        client
+            .batch_execute(include_str!("address_pools.sql"))
             .map_err(|error| format!("初始化地址池数据失败：{error}"))?;
         // Historical registration identity is the immutable user_id. A deleted
         // username may be registered again without rewriting its old history.
@@ -117,6 +162,52 @@ impl PgStore {
              COMMIT;"
         ).map_err(|_| "更新历史注册用户名约束失败".to_string())?;
         Ok(())
+    }
+
+    pub fn list_node_access_entries(&self) -> Result<Vec<NodeAccessEntryRecord>, String> {
+        self.on_thread(|client| {
+            client.query(
+                "SELECT entry_id,node_id,name,region,wireguard_endpoint,probe_endpoint,probe_mode,enabled,sort_order,is_default
+                 FROM node_access_entries ORDER BY node_id,sort_order,entry_id",
+                &[],
+            ).map(|rows| rows.into_iter().map(|row| NodeAccessEntryRecord {
+                entry_id: row.get(0), node_id: row.get(1), name: row.get(2), region: row.get(3),
+                wireguard_endpoint: row.get(4), probe_endpoint: row.get(5), probe_mode: row.get(6), enabled: row.get(7),
+                sort_order: row.get(8), is_default: row.get(9),
+            }).collect()).map_err(|error| format!("读取接入入口失败：{error}"))
+        })
+    }
+
+    pub fn upsert_node_access_entry(&self, entry: &NodeAccessEntryRecord) -> Result<(), String> {
+        let entry = entry.clone();
+        self.on_transaction(move |tx| {
+            if entry.is_default {
+                tx.execute("UPDATE node_access_entries SET is_default=FALSE,updated_at=CURRENT_TIMESTAMP WHERE node_id=$1", &[&entry.node_id])
+                    .map_err(|error| format!("更新默认入口失败：{error}"))?;
+            }
+            tx.execute(
+                "INSERT INTO node_access_entries(entry_id,node_id,name,region,wireguard_endpoint,probe_endpoint,probe_mode,enabled,sort_order,is_default,updated_at)
+                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,CURRENT_TIMESTAMP)
+                 ON CONFLICT(entry_id) DO UPDATE SET node_id=EXCLUDED.node_id,name=EXCLUDED.name,region=EXCLUDED.region,
+                   wireguard_endpoint=EXCLUDED.wireguard_endpoint,probe_endpoint=EXCLUDED.probe_endpoint,probe_mode=EXCLUDED.probe_mode,enabled=EXCLUDED.enabled,
+                   sort_order=EXCLUDED.sort_order,is_default=EXCLUDED.is_default,updated_at=CURRENT_TIMESTAMP",
+                &[&entry.entry_id,&entry.node_id,&entry.name,&entry.region,&entry.wireguard_endpoint,&entry.probe_endpoint,&entry.probe_mode,&entry.enabled,&entry.sort_order,&entry.is_default],
+            ).map_err(|error| format!("保存接入入口失败：{error}"))?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_node_access_entry(&self, entry_id: &str) -> Result<(), String> {
+        let entry_id = entry_id.to_owned();
+        self.on_thread(move |client| {
+            client
+                .execute(
+                    "DELETE FROM node_access_entries WHERE entry_id=$1",
+                    &[&entry_id],
+                )
+                .map_err(|error| format!("删除接入入口失败：{error}"))?;
+            Ok(())
+        })
     }
 
     /// Publish a related set of durable changes atomically. Callers publish

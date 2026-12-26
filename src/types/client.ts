@@ -2,6 +2,7 @@ export type TrafficMode = "internal" | "split" | "global";
 export type ClientPage = "connection" | "nodes" | "peers" | "forwards" | "settings";
 export type PortForwardProtocol = "tcp" | "udp";
 export type ThemePreference = "system" | "light" | "dark";
+export type ProbeMode = "udp" | "icmp";
 
 export interface NodeRateLimit {
   uploadMbps: number;
@@ -26,12 +27,17 @@ export interface PortForwardQuota {
 
 export interface NodeInfo {
   nodeId: string;
+  entryId: string;
+  physicalNodeId: string;
   name: string;
   wireguardEndpoint: string;
   probeEndpoint: string;
+  probeMode: ProbeMode;
   region?: string | null;
   healthy: boolean;
+  nodeHealthy: boolean;
   latencyMs?: number | null;
+  sortOrder: number;
   rateLimit: NodeRateLimit;
 }
 

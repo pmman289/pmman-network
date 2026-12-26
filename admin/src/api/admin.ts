@@ -12,6 +12,7 @@ import type {
   NodeSettings,
   NodeRelease,
   NodeBirdConfig,
+  NodeAccessEntry,
   ClientRelease,
   GeositeInfo,
   AddressLease,
@@ -54,6 +55,17 @@ export const api = {
     post<Node>(`/admin/nodes/${encodeURIComponent(id)}/update`, { version }),
   nodeBirdConfig: (id: string) =>
     get<NodeBirdConfig>(`/admin/nodes/${encodeURIComponent(id)}/bird-config`),
+  nodeEntries: (id: string) =>
+    get<NodeAccessEntry[]>(`/admin/nodes/${encodeURIComponent(id)}/entries`),
+  createNodeEntry: (id: string, data: unknown) =>
+    post<NodeAccessEntry>(`/admin/nodes/${encodeURIComponent(id)}/entries`, data),
+  editNodeEntry: (id: string, entryId: string, data: unknown) =>
+    post<NodeAccessEntry>(
+      `/admin/nodes/${encodeURIComponent(id)}/entries/${encodeURIComponent(entryId)}`,
+      data,
+    ),
+  deleteNodeEntry: (id: string, entryId: string) =>
+    remove(`/admin/nodes/${encodeURIComponent(id)}/entries/${encodeURIComponent(entryId)}`),
   nodeRelease: () => get<NodeRelease | null>('/admin/node-release'),
   clientReleases: (channel: 'stable' | 'beta') =>
     get<ClientRelease[]>(`/admin/client-releases/${channel}`),

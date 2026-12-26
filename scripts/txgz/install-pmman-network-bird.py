@@ -94,6 +94,7 @@ def main() -> int:
         main_after,
         (
             """        export filter {\n            if source != RTS_STATIC && net ~ OWNNETSETv6 then {""",
+            """        export filter {\n            if source != RTS_STATIC && is_valid_network_v6() then {""",
             """        export filter {\n            if source = RTS_PIPE then reject;\n            if source != RTS_STATIC && net ~ OWNNETSETv6 then {""",
         ),
         """        export filter {\n            if proto = \"pmman_network_direct\" || proto = \"pmman_network_kernel_v6\" then reject;\n            if source != RTS_STATIC && net ~ OWNNETSETv6 then {""",

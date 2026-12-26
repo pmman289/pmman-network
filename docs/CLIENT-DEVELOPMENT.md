@@ -1,5 +1,10 @@
 # Windows 客户端前端规范
 
+客户端通用连接逻辑位于 `client-core/`，Windows service 逐步收敛为平台适配器组合层和现有 Named Pipe IPC。
+修改路由、分流、MTU、连接回滚、P2P 状态或端口转发期望规则时，先运行
+`cargo test --manifest-path client-core/Cargo.toml`，再运行 service 检查；核心 crate 不得引入
+Windows API、Tauri、系统命令或平台路径。Linux/Android 目前只保留适配器接口，不在本轮作为可用网络客户端交付。
+
 ## 设计与工程
 
 - Vue 3 / strict TypeScript / Tauri 2，使用 `@lucide/vue` 的统一矢量图标；资源本地打包，不依赖公网字体或 CDN。
@@ -17,7 +22,7 @@
 - Windows 服务会异步尝试 UPnP IGD，为 P2P 专用随机 UDP socket 申请 5 分钟短期 UDP 映射并周期续租；映射失败或网关不支持时自动降级到节点反射地址和认证 relay。UI 可展示服务返回的 `p2pMessage`，但不得把 UPnP 成功当作业务连接成功，真实成功仍以 WireGuard 握手和业务流量为准。
 - 新 Windows 待测程序必须通过 `hyperv-test-executables` SYSTEM broker；多客户端使用 request group 和明确网络 profile。构建工具、单元测试和可信浏览器验证可以本地运行。`scripts/run-p2p-hyperv.ps1` 默认在三个同时工作的隔离 Windows 中安装规范 NSIS 产物、连接公网主控/不同节点并断言真实 peer 业务，包括 IPv4/IPv6 TCP 和 UDP、本轮准确公钥的新握手、未访问 pair 零握手，不将浏览器夹具当成网络证据。
 
-- 所有登录、节点信息、连接、配置、心跳与撤销经已有 Tauri/Named Pipe 服务访问主控。前端不直接请求节点或 HTTP API；UDP RTT 与真实 WireGuard 握手仍由服务处理。
+- 所有登录、节点信息、连接、配置、心跳与撤销经已有 Tauri/Named Pipe 服务访问主控。前端不直接请求节点或 HTTP API；入口 RTT 由服务按主控下发的 `probeMode` 使用 UDP 挑战回显或 ICMP Echo 测量，真实 WireGuard 握手仍由服务处理。
 - IPC 监听须在分派请求前保留下一管道实例；阻塞业务与状态读取分离。共享快照锁不得覆盖 HTTP、SCM、路由操作或 worker join。变更操作单路执行且明确拒绝并发；请求读写有期限和大小限制，单连接异常不终止后台监听。
 - 主控会话 401 与设备撤销分开处理：心跳、P2P 和上报使用共享认证上下文，DPAPI 恢复后最多重试一次；网络失败可重试，明确凭据失效则结束连接并要求重新登录。退出登录必须先完成设备撤销，再注销 bearer；迟到续期不得恢复已退出的账号。异步防火墙清理需在生命周期锁内确认没有替换连接。
 - 客户端版本发布、签名、下载、安装替换与回滚遵循 `docs/CLIENT-UPDATES.md`；客户端更新接口不携带用户 bearer token。

@@ -5,7 +5,7 @@ import { ElMessage } from 'element-plus';
 import type { FormInstance, FormRules } from 'element-plus';
 import { api } from '../api/admin';
 import { useAdminStore } from '../stores/admin';
-import type { Node, NodeBirdConfig, NodeNetworkConfig } from '../types';
+import type { Node, NodeAccessEntry, NodeBirdConfig, NodeNetworkConfig } from '../types';
 import { usePagination, useMutation, confirmAction, formatDate } from '../composables/useAdmin';
 import PageHeading from '../components/PageHeading.vue';
 import ListPagination from '../components/ListPagination.vue';
@@ -33,12 +33,24 @@ const dialog = ref(false);
 const birdConfig = ref<NodeBirdConfig | null>(null);
 const birdLoading = ref(false);
 const birdError = ref('');
-const form = reactive({
+const entries = ref<NodeAccessEntry[]>([]);
+const entryDialog = ref(false);
+const editingEntryId = ref<string | null>(null);
+const entryForm = reactive({
   name: '',
   region: '',
   wireguard_endpoint: '',
   probe_endpoint: '',
+  probe_mode: 'udp' as 'udp' | 'icmp',
+  enabled: true,
+  sort_order: 0,
+  is_default: false,
+});
+const form = reactive({
+  name: '',
+  region: '',
   route_table: '',
+  port_forward_snat_ipv4: '',
   enabled: true,
   connectable: true,
   uploadMbps: 0,
@@ -58,22 +70,6 @@ const form = reactive({
 const formRef = ref<FormInstance>();
 const rules: FormRules = {
   name: [{ required: true, message: '请输入节点名称', trigger: 'blur' }],
-  wireguard_endpoint: [
-    { required: true, message: '请输入 WireGuard 公网地址', trigger: 'blur' },
-    {
-      pattern: /^(\[[0-9a-fA-F:]+\]|[^:\s]+):\d{1,5}$/,
-      message: '格式应为 host:port 或 [IPv6]:port',
-      trigger: 'blur',
-    },
-  ],
-  probe_endpoint: [
-    { required: true, message: '请输入 UDP 探测地址', trigger: 'blur' },
-    {
-      pattern: /^(\[[0-9a-fA-F:]+\]|[^:\s]+):\d{1,5}$/,
-      message: '格式应为 host:port 或 [IPv6]:port',
-      trigger: 'blur',
-    },
-  ],
   route_table: [
     {
       pattern: /^[A-Za-z0-9_.-]{0,64}$/,
@@ -86,13 +82,14 @@ function edit(node: Node) {
   target.value = { ...node };
   birdConfig.value = null;
   birdError.value = '';
+  entries.value = [];
+  void loadEntries(node.nodeId);
   const network = node.network ?? ({} as NodeNetworkConfig);
   Object.assign(form, {
     name: node.name,
     region: node.region ?? '',
-    wireguard_endpoint: node.wireguardEndpoint,
-    probe_endpoint: node.probeEndpoint,
     route_table: node.routeTable ?? '',
+    port_forward_snat_ipv4: node.portForwardSnatIpv4 ?? '',
     enabled: node.enabled,
     connectable: node.connectable,
     uploadMbps: node.rateLimit?.uploadMbps ?? 0,
@@ -113,6 +110,71 @@ function edit(node: Node) {
   });
   dialog.value = true;
   void loadBirdConfig(node.nodeId);
+}
+async function loadEntries(nodeId: string) {
+  try {
+    entries.value = await api.nodeEntries(nodeId);
+  } catch (cause) {
+    ElMessage.error(cause instanceof Error ? cause.message : '接入入口读取失败');
+  }
+}
+function newEntry() {
+  editingEntryId.value = null;
+  Object.assign(entryForm, {
+    name: '',
+    region: target.value?.region ?? '',
+    wireguard_endpoint: '',
+    probe_endpoint: '',
+    probe_mode: 'udp',
+    enabled: true,
+    sort_order: 0,
+    is_default: entries.value.length === 0,
+  });
+  entryDialog.value = true;
+}
+function editEntry(entry: NodeAccessEntry) {
+  editingEntryId.value = entry.entryId;
+  Object.assign(entryForm, {
+    name: entry.name,
+    region: entry.region ?? '',
+    wireguard_endpoint: entry.wireguardEndpoint,
+    probe_endpoint: entry.probeEndpoint,
+    probe_mode: entry.probeMode || 'udp',
+    enabled: entry.enabled,
+    sort_order: entry.sortOrder,
+    is_default: entry.isDefault,
+  });
+  entryDialog.value = true;
+}
+async function saveEntry() {
+  if (!target.value) return;
+  const data = {
+    ...entryForm,
+    name: entryForm.name.trim(),
+    region: entryForm.region.trim() || null,
+    wireguard_endpoint: entryForm.wireguard_endpoint.trim(),
+    probe_endpoint: entryForm.probe_endpoint.trim(),
+  };
+  await run(
+    () =>
+      editingEntryId.value
+        ? api.editNodeEntry(target.value!.nodeId, editingEntryId.value, data)
+        : api.createNodeEntry(target.value!.nodeId, data),
+    '接入入口已保存',
+    () => {
+      entryDialog.value = false;
+      void loadEntries(target.value!.nodeId);
+    },
+  );
+}
+async function removeEntry(entry: NodeAccessEntry) {
+  if (entry.isDefault || !(await confirmAction(`删除入口“${entry.name}”？`)) || !target.value)
+    return;
+  await run(
+    () => api.deleteNodeEntry(target.value!.nodeId, entry.entryId),
+    '接入入口已删除',
+    () => loadEntries(target.value!.nodeId),
+  );
 }
 async function loadBirdConfig(nodeId: string) {
   birdLoading.value = true;
@@ -145,9 +207,6 @@ function downloadBirdConfig() {
 }
 async function save() {
   if (!target.value || !(await formRef.value?.validate().catch(() => false))) return;
-  const changedEndpoint =
-    target.value.wireguardEndpoint !== form.wireguard_endpoint.trim() ||
-    target.value.probeEndpoint !== form.probe_endpoint.trim();
   const changedIdentity =
     target.value.name !== form.name.trim() || target.value.region !== (form.region.trim() || null);
   const changedTable = target.value.routeTable !== (form.route_table.trim() || null);
@@ -211,24 +270,17 @@ async function save() {
   };
   const changedNetwork = JSON.stringify(oldNetwork) !== JSON.stringify(network);
   if (
-    (changedTable ||
-      changedLimit ||
-      changedEndpoint ||
-      changedIdentity ||
-      changedNetwork ||
-      !form.enabled) &&
+    (changedTable || changedLimit || changedIdentity || changedNetwork || !form.enabled) &&
     !(await confirmAction(
       !form.enabled
         ? '停用节点将撤销该节点的活动连接，确认保存？'
-        : changedEndpoint
-          ? '修改节点公网接入地址会影响新客户端连接，确认保存？'
-          : changedIdentity
-            ? '修改节点名称或区域会影响管理识别和自动选节点，确认保存？'
-            : changedNetwork
-              ? '修改节点网关、DNS 或 pmmandns 配置会影响后续客户端；请确认节点网络可达。确认保存？'
-              : changedLimit
-                ? '修改限速会影响该节点上的客户端传输，确认保存？'
-                : '修改返回路由表会迁移客户端主机路由，请确保网络已使用该路由表。确认保存？',
+        : changedIdentity
+          ? '修改节点名称或区域会影响管理识别和自动选节点，确认保存？'
+          : changedNetwork
+            ? '修改节点网关、DNS 或 pmmandns 配置会影响后续客户端；请确认节点网络可达。确认保存？'
+            : changedLimit
+              ? '修改限速会影响该节点上的客户端传输，确认保存？'
+              : '修改返回路由表会迁移客户端主机路由，请确保网络已使用该路由表。确认保存？',
     ))
   )
     return;
@@ -237,9 +289,8 @@ async function save() {
       api.node(target.value!.nodeId, {
         name: form.name.trim(),
         region: form.region.trim(),
-        wireguard_endpoint: form.wireguard_endpoint.trim(),
-        probe_endpoint: form.probe_endpoint.trim(),
         route_table: form.route_table.trim() || null,
+        port_forward_snat_ipv4: form.port_forward_snat_ipv4.trim(),
         enabled: form.enabled,
         connectable: form.connectable,
         rate_limit: { uploadMbps: form.uploadMbps, downloadMbps: form.downloadMbps },
@@ -389,14 +440,6 @@ async function updateNode(node: Node) {
           <el-form-item label="区域" prop="region"
             ><el-input v-model="form.region" maxlength="128" placeholder="例如 Guangzhou"
           /></el-form-item>
-          <el-form-item label="WireGuard 公网接入地址" prop="wireguard_endpoint">
-            <el-input v-model="form.wireguard_endpoint" placeholder="例如 vpn.example.com:51820" />
-            <div class="form-help">客户端通过此地址连接节点；修改不会改变节点本机监听配置。</div>
-          </el-form-item>
-          <el-form-item label="UDP 探测地址" prop="probe_endpoint">
-            <el-input v-model="form.probe_endpoint" placeholder="例如 probe.example.com:51840" />
-            <div class="form-help">客户端使用 UDP 探测此地址计算延迟，不经过 HTTP。</div>
-          </el-form-item>
           <el-form-item label="WireGuard 服务端公钥">
             <el-input
               :model-value="target?.serverPublicKey || '等待节点首次注册后自动生成'"
@@ -414,6 +457,18 @@ async function updateNode(node: Node) {
             />
             <div class="form-help">节点在此表安装客户端 IPv4 /32、IPv6 /128 主机路由。</div>
           </el-form-item>
+          <el-form-item label="IPv4 端口转发 SNAT 源地址">
+            <el-input
+              v-model="form.port_forward_snat_ipv4"
+              placeholder="留空时使用节点 WireGuard IPv4 地址"
+              maxlength="15"
+            />
+            <div class="form-help">
+              IPv4 转发到客户端时，节点会用此地址替换来源地址。留空使用节点 WireGuard
+              网关地址；请填写客户端可经隧道返回的地址。更改后新连接使用新地址，已建立连接保留原映射。仅
+              IPv4 生效，IPv6 转发保持现有行为。
+            </div>
+          </el-form-item>
           <el-form-item label="启用节点服务">
             <el-switch v-model="form.enabled" />
             <div class="form-help">停用会撤销该节点上的活动连接，端口转发入口也会停止。</div>
@@ -424,6 +479,107 @@ async function updateNode(node: Node) {
               关闭后节点仍可作为端口转发入口，但不会出现在客户端连接节点列表或 P2P 中转选择中。
             </div>
           </el-form-item>
+        </el-tab-pane>
+        <el-tab-pane label="接入入口">
+          <el-alert
+            title="一个物理节点可以配置多个客户端接入入口"
+            description="入口共享物理节点的 WireGuard 身份、路由和 DNS；入口禁用只影响新连接。端口转发公网入口仍在端口转发模块中管理。"
+            type="info"
+            :closable="false"
+            show-icon
+          />
+          <div class="bird-toolbar">
+            <el-button type="primary" @click="newEntry">新增入口</el-button>
+            <el-button @click="target && loadEntries(target.nodeId)">刷新入口</el-button>
+          </div>
+          <el-table :data="entries" row-key="entryId" empty-text="暂无接入入口">
+            <el-table-column prop="name" label="名称" min-width="130" />
+            <el-table-column prop="region" label="地域" min-width="110" />
+            <el-table-column
+              prop="wireguardEndpoint"
+              label="WireGuard 地址"
+              min-width="200"
+              show-overflow-tooltip
+            />
+            <el-table-column
+              prop="probeEndpoint"
+              label="探测地址"
+              min-width="190"
+              show-overflow-tooltip
+            />
+            <el-table-column label="探测方式" width="105"
+              ><template #default="{ row }">{{
+                row.probeMode === 'icmp' ? 'ICMP' : 'UDP'
+              }}</template>
+            </el-table-column>
+            <el-table-column label="状态" width="90"
+              ><template #default="{ row }"
+                ><el-tag :type="row.enabled ? 'success' : 'info'">{{
+                  row.enabled ? '启用' : '停用'
+                }}</el-tag></template
+              ></el-table-column
+            >
+            <el-table-column label="默认" width="70"
+              ><template #default="{ row }">{{
+                row.isDefault ? '是' : '—'
+              }}</template></el-table-column
+            >
+            <el-table-column label="操作" width="140"
+              ><template #default="{ row }"
+                ><el-button link type="primary" @click="editEntry(row)">编辑</el-button
+                ><el-button link type="danger" :disabled="row.isDefault" @click="removeEntry(row)"
+                  >删除</el-button
+                ></template
+              ></el-table-column
+            >
+          </el-table>
+          <el-dialog
+            v-model="entryDialog"
+            :title="editingEntryId ? '编辑接入入口' : '新增接入入口'"
+            width="520px"
+            append-to-body
+          >
+            <el-form label-position="top">
+              <el-form-item label="入口名称"
+                ><el-input v-model="entryForm.name" maxlength="128"
+              /></el-form-item>
+              <el-form-item label="地域"
+                ><el-input v-model="entryForm.region" maxlength="128" placeholder="例如 中国广州"
+              /></el-form-item>
+              <el-form-item label="WireGuard 公网地址"
+                ><el-input
+                  v-model="entryForm.wireguard_endpoint"
+                  placeholder="vpn.example.com:51820"
+              /></el-form-item>
+              <el-form-item label="探测目标地址"
+                ><el-input v-model="entryForm.probe_endpoint" placeholder="probe.example.com:51840"
+              /></el-form-item>
+              <el-form-item label="延迟探测方式">
+                <el-select v-model="entryForm.probe_mode" style="width: 100%">
+                  <el-option label="UDP 探测（推荐，需节点 UDP 回显）" value="udp" />
+                  <el-option label="ICMP 探测（需允许 ICMP Echo）" value="icmp" />
+                </el-select>
+                <div class="form-help">
+                  客户端只使用这里选择的方式测量该入口延迟；探测失败不会自动切换协议。
+                </div>
+              </el-form-item>
+              <el-form-item label="排序"
+                ><el-input-number v-model="entryForm.sort_order" :min="-100000" :max="100000"
+              /></el-form-item>
+              <el-form-item label="启用入口"
+                ><el-switch v-model="entryForm.enabled"
+              /></el-form-item>
+              <el-form-item label="默认入口"
+                ><el-switch v-model="entryForm.is_default"
+              /></el-form-item>
+            </el-form>
+            <template #footer
+              ><el-button @click="entryDialog = false">取消</el-button
+              ><el-button type="primary" :loading="saving" @click="saveEntry"
+                >保存</el-button
+              ></template
+            >
+          </el-dialog>
         </el-tab-pane>
         <el-tab-pane label="路由广播">
           <el-alert

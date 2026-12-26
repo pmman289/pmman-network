@@ -6,7 +6,6 @@ use pmman_protocol::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
     env, fs,
     io::{self, Write},
     path::PathBuf,
@@ -140,8 +139,8 @@ fn command_output_timeout(
     })
 }
 
-const MIN_IPV6_TUNNEL_MTU: u16 = 1280;
-const MAX_TUNNEL_MTU: u16 = 1420;
+const MIN_IPV6_TUNNEL_MTU: u16 = pmman_client_core::mtu::MIN_IPV6_TUNNEL_MTU;
+const MAX_TUNNEL_MTU: u16 = pmman_client_core::mtu::MAX_TUNNEL_MTU;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MtuDecision {
@@ -152,17 +151,19 @@ struct MtuDecision {
 /// the IPv6 minimum MTU; a smaller value would make an IPv6 tunnel invalid,
 /// so it is reported as an error instead of silently creating a broken one.
 fn tunnel_mtu_from_path(path_mtu: u16, outer_ipv6: bool) -> Result<u16, String> {
-    let overhead = if outer_ipv6 { 80 } else { 60 };
-    let inner = path_mtu
-        .checked_sub(overhead)
-        .ok_or_else(|| format!("节点公网路径 MTU {path_mtu} 小于 WireGuard 外层开销 {overhead}"))?;
-    if inner < MIN_IPV6_TUNNEL_MTU {
-        return Err(format!(
-            "节点公网路径 MTU {path_mtu} 不足以承载 IPv6 隧道（需要至少 {}）",
-            MIN_IPV6_TUNNEL_MTU + overhead
-        ));
-    }
-    Ok(inner.min(MAX_TUNNEL_MTU))
+    pmman_client_core::mtu::tunnel_mtu_from_path(path_mtu, outer_ipv6).map_err(|error| {
+        let overhead = if outer_ipv6 { 80 } else { 60 };
+        match error.code.as_str() {
+            "path_mtu_below_wireguard_overhead" => {
+                format!("节点公网路径 MTU {path_mtu} 小于 WireGuard 外层开销 {overhead}")
+            }
+            "path_mtu_cannot_carry_ipv6" => format!(
+                "节点公网路径 MTU {path_mtu} 不足以承载 IPv6 隧道（需要至少 {}）",
+                MIN_IPV6_TUNNEL_MTU + overhead
+            ),
+            _ => error.to_string(),
+        }
+    })
 }
 
 #[cfg(windows)]
@@ -270,16 +271,22 @@ fn decide_tunnel_mtu(endpoint: std::net::SocketAddr) -> Result<MtuDecision, Stri
 }
 
 fn port_forward_firewall_rules(forwards: &[PortForwardView]) -> Vec<(String, u16)> {
-    let mut rules = BTreeSet::new();
-    for forward in forwards {
-        if !matches!(forward.state.as_str(), "pending" | "applying" | "active") {
-            continue;
-        }
-        for protocol in &forward.protocols {
-            rules.insert((protocol.as_str().to_ascii_uppercase(), forward.target_port));
-        }
-    }
-    rules.into_iter().collect()
+    let targets = forwards
+        .iter()
+        .flat_map(|forward| {
+            forward.protocols.iter().map(|protocol| {
+                pmman_client_core::port_forward::ForwardTarget {
+                    protocol: protocol.as_str().to_string(),
+                    target_port: forward.target_port,
+                    state: forward.state.clone(),
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    pmman_client_core::port_forward::desired_firewall_rules(&targets)
+        .into_iter()
+        .map(|rule| (rule.protocol, rule.target_port))
+        .collect()
 }
 
 #[cfg(windows)]
@@ -658,6 +665,10 @@ struct DeviceConfig {
     server_public_key: String,
     endpoint: String,
     #[serde(default)]
+    entry_id: Option<String>,
+    #[serde(default)]
+    physical_node_id: Option<String>,
+    #[serde(default)]
     gateway_ipv4: Option<String>,
     #[serde(default)]
     gateway_ipv6: Option<String>,
@@ -698,26 +709,19 @@ fn compose_routes(config: &DeviceConfig) -> Result<ComposedRoutes, String> {
     }
     let snapshot = split_routes::snapshot()?;
     let uses_split = config.ipv4_mode == "split" || config.ipv6_mode == "split";
-    let mut routes = config.routes.clone();
-    if config.ipv4_mode == "global" {
-        routes.extend(["0.0.0.0/1".into(), "128.0.0.0/1".into()]);
-    } else if config.ipv4_mode == "split" {
-        routes.extend(snapshot.ipv4.iter().cloned());
-    } else if config.ipv4_mode != "internal" {
-        return Err(format!("IPv4 流量模式无效：{}", config.ipv4_mode));
-    }
-    if config.ipv6_mode == "global" {
-        routes.extend(["::/1".into(), "8000::/1".into()]);
-    } else if config.ipv6_mode == "split" {
-        routes.extend(snapshot.ipv6.iter().cloned());
-    } else if config.ipv6_mode != "internal" {
-        return Err(format!("IPv6 流量模式无效：{}", config.ipv6_mode));
-    }
-    strip_unrequested_defaults(config, &mut routes);
-    routes.sort();
-    routes.dedup();
+    let ipv4_mode = pmman_client_core::routing::TrafficMode::parse(&config.ipv4_mode)
+        .map_err(|error| error.to_string())?;
+    let ipv6_mode = pmman_client_core::routing::TrafficMode::parse(&config.ipv6_mode)
+        .map_err(|error| error.to_string())?;
+    let composed = pmman_client_core::routing::compose_routes(
+        &config.routes,
+        ipv4_mode,
+        ipv6_mode,
+        Some(snapshot),
+    )
+    .map_err(|error| error.to_string())?;
     Ok(ComposedRoutes {
-        routes,
+        routes: composed.routes,
         metadata: uses_split.then(|| snapshot.metadata.clone()),
     })
 }
@@ -737,65 +741,42 @@ fn strip_unrequested_defaults(config: &DeviceConfig, routes: &mut Vec<String>) {
     });
 }
 
-fn gateway_host_ip(value: &str, prefix: &str) -> Option<String> {
-    let (address, supplied_prefix) = value.split_once('/')?;
-    if supplied_prefix != prefix {
-        return None;
-    }
-    address
-        .parse::<std::net::IpAddr>()
-        .ok()
-        .map(|_| address.to_string())
-}
-
-fn gateway_allowed_ips(config: &DeviceConfig) -> Vec<String> {
-    let mut result = Vec::new();
-    if let Some(address) = config.gateway_ipv4.as_deref().and_then(|value| {
-        gateway_host_ip(value, "32").or_else(|| {
-            value.split_once('/').and_then(|(ip, _)| {
-                ip.parse::<std::net::Ipv4Addr>()
-                    .ok()
-                    .map(|_| ip.to_string())
-            })
-        })
-    }) {
-        result.push(format!("{address}/32"));
-    }
-    if let Some(address) = config.gateway_ipv6.as_deref().and_then(|value| {
-        gateway_host_ip(value, "128").or_else(|| {
-            value.split_once('/').and_then(|(ip, _)| {
-                ip.parse::<std::net::Ipv6Addr>()
-                    .ok()
-                    .map(|_| ip.to_string())
-            })
-        })
-    }) {
-        result.push(format!("{address}/128"));
-    }
-    result
-}
-
 fn wireguard_allowed_ips(config: &DeviceConfig, routes: &[String]) -> Vec<String> {
-    let mut allowed = gateway_allowed_ips(config);
-    if matches!(config.ipv6_mode.as_str(), "internal" | "split") {
-        // Keep the peer eligible to carry replies sourced from the assigned
-        // global IPv6 address. The Windows route is installed with a high
-        // metric, so an existing physical default remains preferred.
-        allowed.push("::/0".into());
-    }
-    allowed.extend(routes.iter().cloned());
-    allowed.sort();
-    allowed.dedup();
-    allowed
+    let ipv6_mode = pmman_client_core::routing::TrafficMode::parse(&config.ipv6_mode)
+        .unwrap_or(pmman_client_core::routing::TrafficMode::Internal);
+    pmman_client_core::routing::wireguard_allowed_ips(
+        ipv6_mode,
+        config.gateway_ipv4.as_deref(),
+        config.gateway_ipv6.as_deref(),
+        routes,
+    )
 }
 
 #[derive(serde::Serialize)]
 struct RegisterRequest<'a> {
     node_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entry_id: Option<&'a str>,
     public_key: &'a str,
     ipv4_mode: &'a str,
     ipv6_mode: &'a str,
     split_route_source: &'static str,
+}
+
+fn node_entry_id(node: &NodeInfo) -> &str {
+    if node.entry_id.is_empty() {
+        &node.node_id
+    } else {
+        &node.entry_id
+    }
+}
+
+fn node_physical_id(node: &NodeInfo) -> &str {
+    if node.physical_node_id.is_empty() {
+        &node.node_id
+    } else {
+        &node.physical_node_id
+    }
 }
 
 #[derive(Deserialize)]
@@ -1113,7 +1094,8 @@ impl TunnelManager {
                 |remaining| {
                     control_plane_config(
                         &master_url,
-                        &node.node_id,
+                        node_physical_id(node),
+                        (!node.entry_id.is_empty()).then_some(node_entry_id(node)),
                         &session.token,
                         &public_key,
                         ipv4_mode,
@@ -2260,6 +2242,7 @@ fn heartbeat_status(status: u16) -> Result<HeartbeatResult, String> {
 fn control_plane_config(
     master_url: &str,
     node_id: &str,
+    entry_id: Option<&str>,
     token: &str,
     public_key: &str,
     ipv4_mode: &str,
@@ -2286,6 +2269,7 @@ fn control_plane_config(
         .header("Authorization", &format!("Bearer {token}"))
         .send_json(RegisterRequest {
             node_id,
+            entry_id,
             public_key,
             ipv4_mode,
             ipv6_mode,
@@ -2840,8 +2824,64 @@ fn peer_routes(
     Ok(())
 }
 
-fn node_latency(endpoint: &str) -> Option<u64> {
-    udp_latency(endpoint).or_else(|| icmp_latency(endpoint))
+fn normalized_probe_mode(value: &str) -> Option<&'static str> {
+    if value.trim().eq_ignore_ascii_case("icmp") {
+        Some("icmp")
+    } else if value.trim().eq_ignore_ascii_case("udp") {
+        Some("udp")
+    } else {
+        None
+    }
+}
+
+fn node_latency(node: &NodeInfo) -> Option<u64> {
+    // Older masters may omit this field (serde supplies `udp`), but a value
+    // that is present must be interpreted exactly as configured. In
+    // particular, do not silently turn malformed `icmp` values into UDP.
+    let mode = normalized_probe_mode(&node.probe_mode);
+    let entry_id = node_entry_id(node);
+    diagnostics::log(
+        "probe",
+        &format!(
+            "start entry={} mode={} endpoint={}",
+            entry_id,
+            mode.unwrap_or("invalid"),
+            node.probe_endpoint
+        ),
+    );
+    let result = match mode {
+        Some("icmp") => icmp_latency(&node.probe_endpoint),
+        // A failed probe is intentionally not retried with another protocol
+        // because the administrator chose the measurement semantics for this
+        // entry.
+        Some("udp") => udp_latency(&node.probe_endpoint),
+        None => {
+            diagnostics::log(
+                "probe",
+                &format!("invalid_mode entry={} mode={}", entry_id, node.probe_mode),
+            );
+            None
+        }
+        Some(other) => {
+            diagnostics::log(
+                "probe",
+                &format!("invalid_mode entry={} mode={}", entry_id, other),
+            );
+            None
+        }
+    };
+    diagnostics::log(
+        "probe",
+        &format!(
+            "complete entry={} mode={} result_ms={}",
+            entry_id,
+            mode.unwrap_or("invalid"),
+            result
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "none".into())
+        ),
+    );
+    result
 }
 
 fn apply_probe_health(nodes: &mut [NodeInfo], master_health: &[bool]) {
@@ -2858,8 +2898,13 @@ fn apply_probe_health(nodes: &mut [NodeInfo], master_health: &[bool]) {
 fn icmp_latency(endpoint: &str) -> Option<u64> {
     use std::net::ToSocketAddrs;
     let address = endpoint.to_socket_addrs().ok()?.next()?;
-    let started = std::time::Instant::now();
-    let mut command = hidden_command("ping.exe");
+    // The desktop app can be launched with a reduced user PATH. Resolve the
+    // Windows system utility explicitly so the service does not report an
+    // ICMP probe as failed merely because `ping.exe` was not found.
+    let ping_program = std::env::var_os("SystemRoot")
+        .map(|root| std::path::PathBuf::from(root).join("System32\\ping.exe"))
+        .unwrap_or_else(|| "ping.exe".into());
+    let mut command = hidden_command(ping_program);
     if address.ip().is_ipv6() {
         command.arg("-6");
     }
@@ -2868,10 +2913,78 @@ fn icmp_latency(endpoint: &str) -> Option<u64> {
         .arg(address.ip().to_string())
         .output()
         .ok()?;
-    output
-        .status
-        .success()
-        .then(|| started.elapsed().as_millis() as u64)
+    // Do not measure process startup time. Windows ping prints the actual
+    // Echo reply RTT in the response line; it is localized as `time=24ms`
+    // or `时间=24ms` and may use `<1ms` for a very short path.
+    let result = parse_windows_ping_latency(&output.stdout)
+        .or_else(|| parse_windows_ping_latency(&output.stderr));
+    diagnostics::log(
+        "probe",
+        &format!(
+            "icmp_process endpoint={} success={} code={:?} stdout_bytes={} stderr_bytes={} parsed_ms={}",
+            endpoint,
+            output.status.success(),
+            output.status.code(),
+            output.stdout.len(),
+            output.stderr.len(),
+            result
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "none".into())
+        ),
+    );
+    result
+}
+
+fn parse_windows_ping_latency(output: &[u8]) -> Option<u64> {
+    // `ms` and the numeric RTT are ASCII even when the surrounding output is
+    // localized as GBK/CP936. Parse that byte sequence first so decoding the
+    // console language is not part of the measurement path.
+    if let Some(value) = parse_ascii_ms_value(output) {
+        return Some(value);
+    }
+    // When stdout is redirected, some Windows builds/locales emit UTF-16LE
+    // instead of the console code page. Detect that form before searching for
+    // the ASCII `time=` marker; otherwise a successful ping looks like a
+    // probe failure because every character is separated by NUL bytes.
+    let text = if output.len() >= 2
+        && output.len() % 2 == 0
+        && (output.starts_with(&[0xff, 0xfe])
+            || output.chunks_exact(2).filter(|pair| pair[1] == 0).count() > output.len() / 4)
+    {
+        let offset = usize::from(output.starts_with(&[0xff, 0xfe])) * 2;
+        let units: Vec<u16> = output[offset..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(output).into_owned()
+    };
+    parse_ascii_ms_value(text.as_bytes())
+}
+
+fn parse_ascii_ms_value(output: &[u8]) -> Option<u64> {
+    for index in 0..output.len().saturating_sub(1) {
+        if output[index] != b'm' || output[index + 1] != b's' {
+            continue;
+        }
+        let end = index;
+        let mut start = end;
+        while start > 0 && output[start - 1].is_ascii_digit() {
+            start -= 1;
+        }
+        if start == end {
+            continue;
+        }
+        if let Ok(value) = std::str::from_utf8(&output[start..end])
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or(())
+        {
+            return Some(value.max(1));
+        }
+    }
+    None
 }
 
 fn udp_latency(endpoint: &str) -> Option<u64> {
@@ -2943,7 +3056,17 @@ fn fetch_nodes(token: &str) -> Result<Vec<NodeInfo>, String> {
             });
         return Err(format!("主控 HTTP {}；{}", status.as_u16(), detail));
     }
-    serde_json::from_str(&text).map_err(|error| format!("节点列表响应无效：{error}"))
+    let mut nodes: Vec<NodeInfo> =
+        serde_json::from_str(&text).map_err(|error| format!("节点列表响应无效：{error}"))?;
+    for node in &mut nodes {
+        if node.physical_node_id.is_empty() {
+            node.physical_node_id = node.node_id.clone();
+        }
+        if !node.node_healthy {
+            node.node_healthy = node.healthy;
+        }
+    }
+    Ok(nodes)
 }
 
 fn control_plane_port_forward_entries(token: &str) -> Result<Vec<PortForwardEntryView>, String> {
@@ -3257,7 +3380,7 @@ fn choose_node(
         std::thread::scope(|scope| {
             for node in batch {
                 scope.spawn(move || {
-                    node.latency_ms = node_latency(&node.probe_endpoint);
+                    node.latency_ms = node_latency(node);
                 });
             }
         });
@@ -3266,14 +3389,20 @@ fn choose_node(
     let selected = if let Some(node_id) = selected_node_id {
         nodes
             .iter()
-            .find(|node| node.node_id == node_id && node.healthy)
+            .find(|node| node_entry_id(node) == node_id && node.healthy)
             .cloned()
             .ok_or_else(|| format!("指定节点不可用：{node_id}"))?
     } else {
         nodes
             .iter()
             .filter(|node| node.healthy)
-            .min_by_key(|node| node.latency_ms.unwrap_or(u64::MAX))
+            .min_by_key(|node| {
+                (
+                    node.latency_ms.unwrap_or(u64::MAX),
+                    node.sort_order,
+                    node_entry_id(node).to_owned(),
+                )
+            })
             .cloned()
             .ok_or_else(|| "所有节点均不可达".to_string())?
     };
@@ -4005,7 +4134,7 @@ fn handle_request_inner_with_pending(
                         snapshot
                             .nodes
                             .iter()
-                            .find(|candidate| candidate.node_id == node.node_id)
+                            .find(|candidate| node_entry_id(candidate) == node_entry_id(&node))
                             .map(|candidate| candidate.name.clone())
                     });
                     snapshot.node_selection = if request.node_id.is_some() {
@@ -4116,7 +4245,7 @@ fn handle_request_inner_with_pending(
                 .lock()
                 .expect("selected node state poisoned")
                 .as_ref()
-                .map(|node| node.node_id.clone());
+                .map(|node| node_entry_id(node).to_owned());
             let (session, node, nodes) = match choose_node_with_session_refresh(
                 state,
                 &mut snapshot,
@@ -4134,7 +4263,7 @@ fn handle_request_inner_with_pending(
                 }
             };
             snapshot.nodes = nodes;
-            snapshot.selected_node_id = Some(node.node_id.clone());
+            snapshot.selected_node_id = Some(node_entry_id(&node).to_owned());
             snapshot.selected_node_name = Some(node.name.clone());
             snapshot.node_rate_limit = node.rate_limit;
             let ipv4_mode = if snapshot.ipv4_mode.is_empty() {
@@ -4199,7 +4328,10 @@ fn handle_request_inner_with_pending(
                         "connection",
                         &format!(
                             "connect_tunnel_ready node={} ipv4_mode={} ipv6_mode={} routes={}",
-                            node.node_id, snapshot.ipv4_mode, snapshot.ipv6_mode, route_count
+                            node_entry_id(&node),
+                            snapshot.ipv4_mode,
+                            snapshot.ipv6_mode,
+                            route_count
                         ),
                     );
                 }) {
@@ -4850,6 +4982,7 @@ mod tests {
                 control_plane_config(
                     &url,
                     "fixture-node",
+                    None,
                     "fixture-token",
                     "fixture-key",
                     "internal",
@@ -4956,12 +5089,17 @@ mod tests {
         NodeInfo {
             rate_limit: NodeRateLimit::default(),
             node_id: id.into(),
+            entry_id: id.into(),
+            physical_node_id: id.into(),
             name: id.into(),
             wireguard_endpoint: format!("{id}:51820"),
             probe_endpoint: format!("{id}:51840"),
+            probe_mode: "udp".into(),
             region: None,
             healthy,
+            node_healthy: healthy,
             latency_ms,
+            sort_order: 0,
         }
     }
 
@@ -4983,6 +5121,46 @@ mod tests {
             nodes.iter().map(|node| node.healthy).collect::<Vec<_>>(),
             [true, false]
         );
+    }
+
+    #[test]
+    fn probe_mode_normalization_never_turns_invalid_icmp_into_udp() {
+        assert_eq!(normalized_probe_mode("icmp"), Some("icmp"));
+        assert_eq!(normalized_probe_mode(" ICMP "), Some("icmp"));
+        assert_eq!(normalized_probe_mode("udp"), Some("udp"));
+        assert_eq!(normalized_probe_mode("icmpv6"), None);
+        assert_eq!(normalized_probe_mode(""), None);
+    }
+
+    #[test]
+    fn windows_ping_latency_uses_reply_time_without_process_startup() {
+        assert_eq!(
+            parse_windows_ping_latency(b"Reply from 112.95.75.227: bytes=32 time=24ms TTL=100\r\n"),
+            Some(24)
+        );
+        assert_eq!(
+            parse_windows_ping_latency(
+                "来自 112.95.75.227 的回复: 字节=32 时间=28ms TTL=100\r\n".as_bytes()
+            ),
+            Some(28)
+        );
+        assert_eq!(
+            parse_windows_ping_latency(b"Reply from 127.0.0.1: time<1ms"),
+            Some(1)
+        );
+        assert_eq!(parse_windows_ping_latency(b"Request timed out."), None);
+        assert_eq!(
+            parse_windows_ping_latency(&[
+                0xca, 0xb1, 0xbc, 0xe4, b'=', b'2', b'7', b'm', b's', b' ', b'T', b'T', b'L', b'=',
+                b'1', b'0', b'0',
+            ]),
+            Some(27)
+        );
+        let utf16 = "Reply from 112.95.75.227: bytes=32 time=26ms TTL=100"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert_eq!(parse_windows_ping_latency(&utf16), Some(26));
     }
 
     #[test]
@@ -5111,6 +5289,8 @@ mod tests {
             device_id: "device".into(),
             server_public_key: "server".into(),
             endpoint: "node:51820".into(),
+            entry_id: None,
+            physical_node_id: None,
             gateway_ipv4: None,
             gateway_ipv6: None,
             split_route_source: Some(split_routes::SOURCE.into()),

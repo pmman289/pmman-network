@@ -4,12 +4,30 @@ Development runtime is `ssh txgz`; builds run locally (Windows MSVC and local WS
 The Windows application is Tauri 2/Vue 3 with a privileged Rust sidecar over an ACL-protected Named Pipe.
 The admin application is Vue 3/Element Plus, embedded in the Rust master.
 
+## Client core and platform adapters
+
+The reusable client domain lives in the `client-core/` Rust crate. It contains
+traffic-mode and route composition, the embedded cnipgen snapshot validator,
+WireGuard MTU calculations, connection lifecycle/rollback, P2P counters,
+port-forward desired rules, session decisions, and structured error phases.
+It has no Windows, Tauri, Tokio, service-manager, registry, socket, or
+filesystem dependency.
+
+The Windows service remains the current composition root. `RouteManager` is
+already a concrete `RoutePort`; the remaining tunnel, probe/MTU, DNS, firewall,
+P2P, credential, diagnostics, and control-plane calls are being moved behind
+the same ports while the existing service path remains the compatibility
+adapter. The existing IPC and master/node wire contracts therefore remain
+unchanged while platform code can later be implemented for Linux and Android.
+Unsupported platform capabilities are reported explicitly by the core and
+never silently become a global tunnel.
+
 ## Network boundaries
 
 ```mermaid
 flowchart LR
     C[Windows client] -->|HTTPS: login, node list, connect, config, heartbeat, revoke| M[Master]
-    C -->|UDP challenge echo: latency| N[Node A ... N]
+    C -->|UDP challenge echo or ICMP Echo: latency| N[Node A ... N]
     C -->|WireGuard UDP: encrypted traffic| N
     N -->|Outbound control: registration, desired peers, installation reports| M
     A[Admin web] -->|HTTPS management API| M
@@ -43,7 +61,7 @@ client address. See [PORT-FORWARDING.md](PORT-FORWARDING.md).
 
 1. Double-click the release client; Windows UAC elevates it and the sibling sidecar starts without a console.
 2. Login and obtain node candidates from the public HTTPS master.
-3. The sidecar probes each candidate's `probeEndpoint` with UDP. It sends three 24-byte challenges,
+3. The sidecar probes each candidate's `probeEndpoint` with its configured method: UDP sends three 24-byte challenges, while ICMP uses one bounded Echo request.
    validates both the source socket and an unpredictable per-packet nonce, and uses the median successful RTT.
    Each sample times out after 400 ms; up to 16 nodes are probed concurrently.
 4. Automatic selection chooses the lowest reported RTT; manual selection validates the chosen candidate.

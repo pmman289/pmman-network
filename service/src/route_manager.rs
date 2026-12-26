@@ -54,47 +54,81 @@ pub fn plan(
     gateway_ipv6: Option<&str>,
     ipv6_mode: &str,
 ) -> Result<Vec<RouteSpec>, String> {
-    if !matches!(ipv6_mode, "internal" | "split" | "global") {
-        return Err(format!("IPv6 流量模式无效：{ipv6_mode}"));
-    }
-    let mut result = Vec::new();
-    let mut seen = HashSet::new();
-    let mut add = |value: &str, metric: u32| -> Result<(), String> {
-        let route = RouteSpec::parse(value, metric)?;
-        if seen.insert(route.clone()) {
-            result.push(route);
-        }
-        Ok(())
-    };
-
-    if let Some(gateway) = gateway_ipv4.and_then(host_address) {
-        add(&format!("{gateway}/32"), 5)?;
-    }
-    if let Some(gateway) = gateway_ipv6.and_then(host_address) {
-        add(&format!("{gateway}/128"), 5)?;
-    }
-    for route in assigned_routes {
-        add(route, 5)?;
-    }
-
-    if ipv6_mode != "global" {
-        // This fallback is deliberately less preferred than a normal physical
-        // IPv6 route. It keeps the tunnel usable for assigned-GUA replies when
-        // no physical IPv6 default exists, at the cost of sending other IPv6
-        // traffic through the tunnel on IPv6-less networks.
-        add("::/0", 5000)?;
-    }
-    Ok(result)
-}
-
-fn host_address(value: &str) -> Option<String> {
-    let (address, _) = value.split_once('/')?;
-    address.parse::<IpAddr>().ok().map(|_| address.to_string())
+    let mode = pmman_client_core::routing::TrafficMode::parse(ipv6_mode)
+        .map_err(|error| error.to_string())?;
+    pmman_client_core::routing::plan_route_specs(assigned_routes, gateway_ipv4, gateway_ipv6, mode)
+        .map(|routes| {
+            routes
+                .into_iter()
+                .map(|route| RouteSpec::parse(&route.cidr, route.metric))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .map_err(|error| error.to_string())?
 }
 
 pub struct RouteManager {
     tunnel: String,
     owned: Mutex<HashSet<RouteSpec>>,
+}
+
+/// Windows is the current composition root, but the route implementation also
+/// satisfies the platform-independent port. This keeps the OS calls here and
+/// lets a future Linux netlink adapter implement the same core contract.
+impl pmman_client_core::platform::RoutePort for RouteManager {
+    fn install(
+        &self,
+        routes: &[pmman_client_core::platform::RouteSpec],
+        ctx: &pmman_client_core::platform::OperationContext<'_>,
+    ) -> Result<(), pmman_client_core::CoreError> {
+        ctx.check(pmman_client_core::Phase::Routes)?;
+        let converted = routes
+            .iter()
+            .map(|route| RouteSpec::parse(&route.cidr, route.metric))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| {
+                pmman_client_core::CoreError::new("route_invalid", pmman_client_core::Phase::Routes)
+                    .source(error)
+            })?;
+        self.install_with_timeout(&converted, ctx.remaining())
+            .map_err(|error| {
+                pmman_client_core::CoreError::new(
+                    "route_install_failed",
+                    pmman_client_core::Phase::Routes,
+                )
+                .retryable()
+                .source(error)
+            })
+    }
+
+    fn clear_owned(
+        &self,
+        ctx: &pmman_client_core::platform::OperationContext<'_>,
+    ) -> Result<(), pmman_client_core::CoreError> {
+        ctx.check(pmman_client_core::Phase::Cleanup)?;
+        self.clear().map_err(|error| {
+            pmman_client_core::CoreError::new(
+                "route_cleanup_failed",
+                pmman_client_core::Phase::Cleanup,
+            )
+            .retryable()
+            .source(error)
+        })
+    }
+
+    fn owned(&self) -> Vec<pmman_client_core::platform::RouteSpec> {
+        self.owned
+            .lock()
+            .map(|routes| {
+                routes
+                    .iter()
+                    .map(|route| pmman_client_core::platform::RouteSpec {
+                        cidr: route.cidr(),
+                        metric: route.metric,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 impl RouteManager {

@@ -145,7 +145,7 @@ const diagnosticText = computed(() =>
 let copyVersion = 0;
 
 const forwardEntryLatency = (entry: { node_id: string }) =>
-  status.value.nodes.find((node) => node.nodeId === entry.node_id)?.latencyMs ??
+  status.value.nodes.find((node) => (node.physicalNodeId || node.nodeId) === entry.node_id)?.latencyMs ??
   null;
 const sortedForwardEntries = computed(() =>
   [...status.value.portForwardEntries].sort(
@@ -236,6 +236,7 @@ const sortedNodes = computed(() =>
     (a, b) =>
       Number(b.healthy) - Number(a.healthy) ||
       (a.latencyMs ?? Infinity) - (b.latencyMs ?? Infinity) ||
+      a.sortOrder - b.sortOrder ||
       a.name.localeCompare(b.name),
   ),
 );
@@ -902,7 +903,7 @@ watch(
           <template v-else-if="page === 'nodes'">
             <div class="section-toolbar">
               <span class="muted"
-                >{{ availableNodes.length }} 个可用节点 · 显示网络延迟</span
+                >{{ availableNodes.length }} 个可用接入入口 · 显示独立网络延迟</span
               ><button
                 class="button secondary compact"
                 :disabled="locked"
@@ -927,7 +928,7 @@ watch(
               <span class="auto-icon"><Sparkles :size="23" /></span
               ><span
                 ><strong>自动选择</strong
-                ><span>连接时自动选择延迟最低的可用节点</span></span
+              ><span>连接时自动选择延迟最低的可用入口</span></span
               ><span class="recommended">推荐</span
               ><Check v-if="automatic" :size="19" />
             </button>
@@ -936,7 +937,7 @@ watch(
                 <div class="node-group-heading">
                   <span class="section-kicker">区域</span>
                   <h2>{{ group.region }}</h2>
-                  <span class="muted">{{ group.nodes.length }} 个节点</span>
+                  <span class="muted">{{ group.nodes.length }} 个入口</span>
                 </div>
                 <div class="node-grid">
               <button
@@ -963,8 +964,8 @@ watch(
                     !node.healthy
                       ? "不可用"
                       : node.latencyMs == null
-                        ? "待探测"
-                        : `${node.latencyMs} ms`
+                        ? `待探测 · ${node.probeMode === "icmp" ? "ICMP" : "UDP"}`
+                        : `${node.latencyMs} ms · ${node.probeMode === "icmp" ? "ICMP" : "UDP"}`
                   }}</span></span
                 ><strong class="node-name">{{ node.name }}</strong
                 ><span class="node-region">{{
@@ -974,7 +975,7 @@ watch(
                   formatRateLimit(node.rateLimit)
                 }}</span
                 ><span class="node-card-bottom"
-                  ><span>{{ node.nodeId }}</span
+                  ><span>{{ node.physicalNodeId && node.physicalNodeId !== node.nodeId ? `物理节点：${node.physicalNodeId}` : node.nodeId }}</span
                   ><Check
                     v-if="!automatic && status.selectedNodeId === node.nodeId"
                     :size="17" /><ArrowRight v-else :size="16"
@@ -1474,6 +1475,14 @@ watch(
             <dd>{{ nodeLabel }}</dd>
           </div>
           <div>
+            <dt>所属物理节点</dt>
+            <dd>{{ selectedNode?.physicalNodeId || "—" }}</dd>
+          </div>
+          <div>
+            <dt>实际接入地址</dt>
+            <dd class="mono">{{ selectedNode?.wireguardEndpoint || "—" }}</dd>
+          </div>
+          <div>
             <dt>加密隧道</dt>
             <dd>{{ connected ? "WireGuard" : "尚未建立" }}</dd>
           </div>
@@ -1497,7 +1506,7 @@ watch(
             <dd>
               {{
                 selectedNode?.latencyMs != null
-                  ? `${selectedNode.latencyMs} ms（UDP）`
+                  ? `${selectedNode.latencyMs} ms（${selectedNode.probeMode === 'icmp' ? 'ICMP' : 'UDP'}）`
                   : "尚未探测"
               }}
             </dd>

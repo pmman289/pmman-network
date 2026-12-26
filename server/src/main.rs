@@ -65,6 +65,7 @@ struct AppState {
     internal_cidrs: Arc<RwLock<Vec<String>>>,
     settings_store: Option<PathBuf>,
     nodes: Arc<RwLock<HashMap<String, Node>>>,
+    node_access_entries: Arc<RwLock<HashMap<String, NodeAccessEntry>>>,
     node_store: Option<PathBuf>,
     node_resource_dir: Option<PathBuf>,
     port_forward_store: port_forward::PortForwardStore,
@@ -360,6 +361,8 @@ struct Device {
     username: String,
     public_key: String,
     node_id: String,
+    #[serde(default)]
+    entry_id: Option<String>,
     ipv4: String,
     ipv6: String,
     ipv4_mode: String,
@@ -375,6 +378,18 @@ struct Device {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_probe_mode() -> String {
+    "udp".to_owned()
+}
+
+fn normalize_probe_mode(value: &str) -> Option<String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "udp" => Some("udp".into()),
+        "icmp" => Some("icmp".into()),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -410,6 +425,8 @@ struct Node {
     server_public_key: String,
     #[serde(default)]
     wireguard_interface: Option<String>,
+    #[serde(default)]
+    port_forward_snat_ipv4: Option<String>,
     route_table: Option<String>,
     node_token: String,
     last_seen_at: DateTime<Utc>,
@@ -425,6 +442,66 @@ struct Node {
     region_override: Option<String>,
     #[serde(default)]
     server_public_key_override: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NodeAccessEntry {
+    entry_id: String,
+    node_id: String,
+    name: String,
+    region: Option<String>,
+    wireguard_endpoint: String,
+    probe_endpoint: String,
+    #[serde(default = "default_probe_mode")]
+    probe_mode: String,
+    enabled: bool,
+    sort_order: i32,
+    is_default: bool,
+}
+
+#[derive(Deserialize)]
+struct NodeAccessEntryRequest {
+    name: String,
+    region: Option<String>,
+    wireguard_endpoint: String,
+    probe_endpoint: String,
+    #[serde(default = "default_probe_mode")]
+    probe_mode: String,
+    enabled: bool,
+    #[serde(default)]
+    sort_order: i32,
+    #[serde(default)]
+    is_default: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClientNodeEntrySummary {
+    entry_id: String,
+    node_id: String,
+    physical_node_id: String,
+    name: String,
+    region: Option<String>,
+    wireguard_endpoint: String,
+    probe_endpoint: String,
+    #[serde(default = "default_probe_mode")]
+    probe_mode: String,
+    healthy: bool,
+    node_healthy: bool,
+    latency_ms: Option<u64>,
+    sort_order: i32,
+    rate_limit: NodeRateLimit,
+    server_public_key: String,
+    wireguard_interface: Option<String>,
+    route_table: Option<String>,
+    enabled: bool,
+    connectable: bool,
+    last_seen_at: DateTime<Utc>,
+    registered: bool,
+    resource_version: Option<String>,
+    desired_resource_version: Option<String>,
+    network: NodeNetworkConfig,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -577,6 +654,7 @@ struct NodeSummary {
     region: Option<String>,
     server_public_key: String,
     wireguard_interface: Option<String>,
+    port_forward_snat_ipv4: Option<String>,
     route_table: Option<String>,
     enabled: bool,
     connectable: bool,
@@ -622,6 +700,8 @@ struct NodeHeartbeatResponse {
     port_forwards: Vec<pmman_protocol::NodePortForward>,
     #[serde(default)]
     revoked_forward_ids: Vec<String>,
+    #[serde(default)]
+    port_forward_snat_ipv4: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -728,7 +808,10 @@ struct UserPortForwardPolicyRequest {
 
 #[derive(Deserialize)]
 struct ClientConnectionRequest {
-    node_id: String,
+    #[serde(default)]
+    node_id: Option<String>,
+    #[serde(default)]
+    entry_id: Option<String>,
     #[serde(flatten)]
     registration: RegisterRequest,
 }
@@ -748,6 +831,10 @@ struct DeviceConfig {
     dns_policy: Option<pmman_protocol::ClientDnsPolicy>,
     server_public_key: String,
     endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    physical_node_id: Option<String>,
     config_version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_public_key: Option<String>,
@@ -1132,6 +1219,8 @@ struct NodeSettingsRequest {
     probe_endpoint: Option<String>,
     #[serde(default)]
     network: Option<NodeNetworkConfig>,
+    #[serde(default)]
+    port_forward_snat_ipv4: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1192,6 +1281,8 @@ fn config_with_routes(
         dns_policy: None,
         server_public_key: gateway.server_public_key.clone(),
         endpoint: gateway.endpoint.clone(),
+        entry_id: None,
+        physical_node_id: None,
         config_version: device.config_version,
         previous_public_key,
         gateway_ipv4: None,
@@ -1248,6 +1339,73 @@ fn node_is_connectable(node: &Node) -> bool {
     node.connectable && node_is_healthy(node)
 }
 
+fn access_entries_for_node(state: &AppState, node: &Node) -> Vec<NodeAccessEntry> {
+    let entries: Vec<_> = state
+        .node_access_entries
+        .read()
+        .expect("access entry registry poisoned")
+        .values()
+        .filter(|entry| entry.node_id == node.node_id)
+        .cloned()
+        .collect();
+    if entries.is_empty() && !node.wireguard_endpoint.is_empty() && !node.probe_endpoint.is_empty()
+    {
+        vec![default_access_entry(node)]
+    } else {
+        entries
+    }
+}
+
+fn resolve_client_entry(
+    state: &AppState,
+    entry_id: Option<&str>,
+    legacy_node_id: Option<&str>,
+) -> Result<(Node, NodeAccessEntry), String> {
+    let nodes = state.nodes.read().expect("node registry poisoned");
+    let entries = state
+        .node_access_entries
+        .read()
+        .expect("access entry registry poisoned");
+    let entry = if let Some(id) = entry_id {
+        Some(entries.get(id).cloned().ok_or("所选接入入口不存在")?)
+    } else {
+        legacy_node_id.and_then(|id| entries.values().find(|entry| entry.entry_id == id).cloned())
+    };
+    let (node, entry) = if let Some(entry) = entry {
+        let node = nodes
+            .get(&entry.node_id)
+            .cloned()
+            .ok_or("所属物理节点不存在")?;
+        (node, entry)
+    } else if let Some(node_id) = legacy_node_id {
+        let node = nodes.get(node_id).cloned().ok_or("所选节点不存在")?;
+        let mut node_entries: Vec<_> = entries
+            .values()
+            .filter(|entry| entry.node_id == node.node_id)
+            .cloned()
+            .collect();
+        if node_entries.is_empty()
+            && !node.wireguard_endpoint.is_empty()
+            && !node.probe_endpoint.is_empty()
+        {
+            node_entries.push(default_access_entry(&node));
+        }
+        let entry = node_entries
+            .iter()
+            .find(|entry| entry.is_default)
+            .cloned()
+            .or_else(|| node_entries.into_iter().next())
+            .ok_or("该物理节点没有接入入口")?;
+        (node, entry)
+    } else {
+        return Err("必须指定接入入口".into());
+    };
+    if !entry.enabled || !node_is_connectable(&node) {
+        return Err("所选接入入口已禁用或物理节点离线，请刷新节点列表".into());
+    }
+    Ok((node, entry))
+}
+
 fn node_summary(node: &Node) -> NodeSummary {
     NodeSummary {
         rate_limit: node.rate_limit,
@@ -1257,6 +1415,7 @@ fn node_summary(node: &Node) -> NodeSummary {
         region: node.region.clone(),
         server_public_key: node.server_public_key.clone(),
         wireguard_interface: node.wireguard_interface.clone(),
+        port_forward_snat_ipv4: node.port_forward_snat_ipv4.clone(),
         route_table: node.route_table.clone(),
         enabled: node.enabled,
         connectable: node.connectable,
@@ -1316,6 +1475,10 @@ fn node_bird_config(node: &Node) -> NodeBirdConfigResponse {
         .replace(
             "define PMMAN_NETWORK_INTERFACE = \"wgnetport\";",
             &format!("define PMMAN_NETWORK_INTERFACE = \"{interface_value}\";"),
+        )
+        .replace(
+            "interface \"wgnetport\";",
+            &format!("interface \"{interface_value}\";"),
         );
     if numeric_table.is_none() || interface.is_none() {
         config = format!(
@@ -1555,6 +1718,19 @@ fn validate_route_table(value: &str) -> Result<String, String> {
         return Err(format!("返回路由表名称无效：{value}"));
     }
     Ok(value.to_owned())
+}
+
+fn validate_port_forward_snat_ipv4(value: Option<&str>) -> Result<Option<String>, String> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let address = value
+        .parse::<std::net::Ipv4Addr>()
+        .map_err(|_| "端口转发 SNAT 源地址必须是 IPv4 主机地址".to_string())?;
+    if address.is_unspecified() || address.is_multicast() || address.is_loopback() {
+        return Err("端口转发 SNAT 源地址不能是未指定、组播或回环地址".into());
+    }
+    Ok(Some(address.to_string()))
 }
 
 fn seed_users() -> HashMap<String, UserAccount> {
@@ -2065,6 +2241,7 @@ async fn register_node(
         // newly issued client configuration unusable.
         server_public_key: input.server_public_key,
         wireguard_interface,
+        port_forward_snat_ipv4: existing.port_forward_snat_ipv4,
         route_table: existing.route_table,
         node_token: token,
         // Registration alone is not a service heartbeat.  Keep the previous
@@ -2081,10 +2258,29 @@ async fn register_node(
         server_public_key_override: None,
     };
     let summary = node_summary(&node);
+    let registered_node_id = input.node_id.clone();
     let mut next = nodes.clone();
     next.insert(input.node_id, node);
     persist_nodes(&state, &next).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     *nodes = next;
+    let mut entries = state
+        .node_access_entries
+        .write()
+        .expect("access entry registry poisoned");
+    if !entries
+        .values()
+        .any(|entry| entry.node_id == registered_node_id)
+    {
+        let node = nodes.get(&registered_node_id).expect("node disappeared");
+        if !node.wireguard_endpoint.is_empty() && !node.probe_endpoint.is_empty() {
+            let entry = default_access_entry(node);
+            let mut next_entries = entries.clone();
+            next_entries.insert(entry.entry_id.clone(), entry);
+            persist_node_access_entries(&state, &next_entries)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            *entries = next_entries;
+        }
+    }
     Ok(Json(summary))
 }
 
@@ -2316,6 +2512,149 @@ fn persist_nodes(state: &AppState, nodes: &HashMap<String, Node>) -> Result<(), 
     let bytes = serde_json::to_vec(nodes).map_err(|_| "节点记录编码失败".to_string())?;
     atomic_write(path, &bytes, true)
         .map_err(|_| "节点接入记录保存失败，请检查主控存储路径和权限".into())
+}
+
+fn default_access_entry_id(node_id: &str) -> String {
+    format!("{node_id}-default")
+}
+
+fn access_entry_record(entry: &NodeAccessEntry) -> db::NodeAccessEntryRecord {
+    db::NodeAccessEntryRecord {
+        entry_id: entry.entry_id.clone(),
+        node_id: entry.node_id.clone(),
+        name: entry.name.clone(),
+        region: entry.region.clone(),
+        wireguard_endpoint: entry.wireguard_endpoint.clone(),
+        probe_endpoint: entry.probe_endpoint.clone(),
+        probe_mode: entry.probe_mode.clone(),
+        enabled: entry.enabled,
+        sort_order: entry.sort_order,
+        is_default: entry.is_default,
+    }
+}
+
+fn access_entry_from_record(record: db::NodeAccessEntryRecord) -> NodeAccessEntry {
+    NodeAccessEntry {
+        entry_id: record.entry_id,
+        node_id: record.node_id,
+        name: record.name,
+        region: record.region,
+        wireguard_endpoint: record.wireguard_endpoint,
+        probe_endpoint: record.probe_endpoint,
+        probe_mode: record.probe_mode,
+        enabled: record.enabled,
+        sort_order: record.sort_order,
+        is_default: record.is_default,
+    }
+}
+
+fn default_access_entry(node: &Node) -> NodeAccessEntry {
+    NodeAccessEntry {
+        entry_id: default_access_entry_id(&node.node_id),
+        node_id: node.node_id.clone(),
+        name: node.name.clone(),
+        region: node.region.clone(),
+        wireguard_endpoint: node.wireguard_endpoint.clone(),
+        probe_endpoint: node.probe_endpoint.clone(),
+        probe_mode: default_probe_mode(),
+        enabled: node.enabled,
+        sort_order: 0,
+        is_default: true,
+    }
+}
+
+fn persist_node_access_entries(
+    state: &AppState,
+    entries: &HashMap<String, NodeAccessEntry>,
+) -> Result<(), String> {
+    if let Some(database) = &state.database {
+        let records: Vec<_> = entries.values().map(access_entry_record).collect();
+        database.on_transaction(move |tx| {
+            for entry in &records {
+                if entry.is_default {
+                    tx.execute(
+                        "UPDATE node_access_entries SET is_default=FALSE,updated_at=CURRENT_TIMESTAMP WHERE node_id=$1",
+                        &[&entry.node_id],
+                    ).map_err(|error| format!("更新默认入口失败：{error}"))?;
+                }
+                tx.execute(
+                    "INSERT INTO node_access_entries(entry_id,node_id,name,region,wireguard_endpoint,probe_endpoint,probe_mode,enabled,sort_order,is_default,updated_at)
+                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,CURRENT_TIMESTAMP)
+                     ON CONFLICT(entry_id) DO UPDATE SET node_id=EXCLUDED.node_id,name=EXCLUDED.name,region=EXCLUDED.region,
+                       wireguard_endpoint=EXCLUDED.wireguard_endpoint,probe_endpoint=EXCLUDED.probe_endpoint,probe_mode=EXCLUDED.probe_mode,enabled=EXCLUDED.enabled,
+                       sort_order=EXCLUDED.sort_order,is_default=EXCLUDED.is_default,updated_at=CURRENT_TIMESTAMP",
+                    &[&entry.entry_id,&entry.node_id,&entry.name,&entry.region,&entry.wireguard_endpoint,&entry.probe_endpoint,&entry.probe_mode,&entry.enabled,&entry.sort_order,&entry.is_default],
+                ).map_err(|error| format!("保存接入入口失败：{error}"))?;
+            }
+            Ok(())
+        })
+    } else {
+        Ok(())
+    }
+}
+
+fn load_node_access_entries(state: &AppState) -> Result<(), String> {
+    let nodes = state.nodes.read().expect("node registry poisoned").clone();
+    let mut entries: HashMap<String, NodeAccessEntry> = if let Some(database) = &state.database {
+        database
+            .list_node_access_entries()?
+            .into_iter()
+            .map(access_entry_from_record)
+            .map(|entry| (entry.entry_id.clone(), entry))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    for node in nodes.values() {
+        let has_entry = entries.values().any(|entry| entry.node_id == node.node_id);
+        if !has_entry && !node.wireguard_endpoint.is_empty() && !node.probe_endpoint.is_empty() {
+            let entry = default_access_entry(node);
+            entries.insert(entry.entry_id.clone(), entry);
+        }
+    }
+    // Repair legacy rows that predate the default-entry invariant. Keep the
+    // first stable row as the fallback used by old clients.
+    let node_ids: HashSet<String> = entries
+        .values()
+        .map(|entry| entry.node_id.clone())
+        .collect();
+    for node_id in node_ids {
+        let mut ids: Vec<String> = entries
+            .values()
+            .filter(|entry| entry.node_id == node_id)
+            .map(|entry| entry.entry_id.clone())
+            .collect();
+        ids.sort();
+        let default_id = entries
+            .values()
+            .find(|entry| entry.node_id == node_id && entry.is_default)
+            .map(|entry| entry.entry_id.clone())
+            .or_else(|| ids.first().cloned());
+        for id in ids {
+            if let Some(entry) = entries.get_mut(&id) {
+                entry.is_default = Some(id.clone()) == default_id;
+            }
+        }
+    }
+    for entry in entries.values_mut() {
+        let Some(mode) = normalize_probe_mode(&entry.probe_mode) else {
+            return Err("接入入口记录包含无效的延迟探测方式".into());
+        };
+        entry.probe_mode = mode;
+    }
+    if entries.values().any(|entry| {
+        !valid_wireguard_endpoint(&entry.wireguard_endpoint)
+            || !valid_wireguard_endpoint(&entry.probe_endpoint)
+            || !endpoints_use_distinct_ports(&entry.wireguard_endpoint, &entry.probe_endpoint)
+    }) {
+        return Err("接入入口记录包含无效或冲突的地址".into());
+    }
+    persist_node_access_entries(state, &entries)?;
+    *state
+        .node_access_entries
+        .write()
+        .expect("access entry registry poisoned") = entries;
+    Ok(())
 }
 
 fn persist_devices(state: &AppState, devices: &HashMap<Uuid, Device>) -> Result<(), String> {
@@ -3468,6 +3807,7 @@ fn pending_node(mut input: NodeEnrollmentRequest, token: String) -> Result<Node,
         port_forward_errors: Vec::new(),
         server_public_key: String::new(),
         wireguard_interface,
+        port_forward_snat_ipv4: None,
         route_table,
         node_token: token,
         last_seen_at: DateTime::UNIX_EPOCH,
@@ -3555,18 +3895,57 @@ async fn cancel_enrollment(
 async fn list_client_nodes(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Vec<NodeSummary>>, StatusCode> {
+) -> Result<Json<Vec<ClientNodeEntrySummary>>, StatusCode> {
     authenticate(&state, &headers)?;
-    let mut nodes: Vec<_> = state
+    let physical_nodes: Vec<_> = state
         .nodes
         .read()
         .expect("node registry poisoned")
         .values()
         .filter(|node| node_is_connectable(node))
-        .map(node_summary)
+        .cloned()
         .collect();
-    nodes.sort_by(|left, right| left.node_id.cmp(&right.node_id));
-    Ok(Json(nodes))
+    let mut result = Vec::new();
+    for node in physical_nodes {
+        for entry in access_entries_for_node(&state, &node)
+            .into_iter()
+            .filter(|entry| entry.enabled)
+        {
+            result.push(ClientNodeEntrySummary {
+                entry_id: entry.entry_id.clone(),
+                // Compatibility alias: new clients use entry_id, old clients
+                // send node_id and are resolved to this node's default entry.
+                node_id: entry.entry_id,
+                physical_node_id: node.node_id.clone(),
+                name: entry.name,
+                region: entry.region,
+                wireguard_endpoint: entry.wireguard_endpoint,
+                probe_endpoint: entry.probe_endpoint,
+                probe_mode: entry.probe_mode,
+                healthy: true,
+                node_healthy: node_is_healthy(&node),
+                latency_ms: None,
+                sort_order: entry.sort_order,
+                rate_limit: node.rate_limit,
+                server_public_key: node.server_public_key.clone(),
+                wireguard_interface: node.wireguard_interface.clone(),
+                route_table: node.route_table.clone(),
+                enabled: node.enabled,
+                connectable: node.connectable,
+                last_seen_at: node.last_seen_at,
+                registered: node.registered,
+                resource_version: node.resource_version.clone(),
+                desired_resource_version: node.desired_resource_version.clone(),
+                network: node_network(&node),
+            });
+        }
+    }
+    result.sort_by(|left, right| {
+        left.region
+            .cmp(&right.region)
+            .then(left.entry_id.cmp(&right.entry_id))
+    });
+    Ok(Json(result))
 }
 
 async fn node_heartbeat(
@@ -3685,6 +4064,12 @@ async fn node_heartbeat(
         .expect("node registry poisoned")
         .get(&node_id)
         .and_then(|node| node.route_table.clone());
+    let port_forward_snat_ipv4 = state
+        .nodes
+        .read()
+        .expect("node registry poisoned")
+        .get(&node_id)
+        .and_then(|node| node.port_forward_snat_ipv4.clone());
     let mut network = state
         .nodes
         .read()
@@ -3758,6 +4143,7 @@ async fn node_heartbeat(
             .collect::<HashSet<_>>()
             .into_iter()
             .collect(),
+        port_forward_snat_ipv4,
     }))
 }
 
@@ -4412,6 +4798,243 @@ async fn list_nodes(
     Ok(Json(nodes))
 }
 
+fn validate_access_entry_request(input: &NodeAccessEntryRequest) -> Result<(), String> {
+    if input.name.trim().is_empty()
+        || input.name.len() > 128
+        || input.name.chars().any(char::is_control)
+    {
+        return Err("入口名称不能为空且最多 128 个字符".into());
+    }
+    if input
+        .region
+        .as_ref()
+        .is_some_and(|value| value.len() > 128 || value.chars().any(char::is_control))
+    {
+        return Err("入口区域最多 128 个字符".into());
+    }
+    if !valid_wireguard_endpoint(input.wireguard_endpoint.trim())
+        || !valid_wireguard_endpoint(input.probe_endpoint.trim())
+    {
+        return Err("WireGuard 和探测地址必须是 host:port 或 [IPv6]:port".into());
+    }
+    if !endpoints_use_distinct_ports(input.wireguard_endpoint.trim(), input.probe_endpoint.trim()) {
+        return Err("WireGuard 公网端口和探测端口必须不同".into());
+    }
+    if !matches!(
+        input.probe_mode.trim().to_ascii_lowercase().as_str(),
+        "udp" | "icmp"
+    ) {
+        return Err("延迟探测方式只能是 udp 或 icmp".into());
+    }
+    Ok(())
+}
+
+async fn list_node_access_entries(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+) -> Result<Json<Vec<NodeAccessEntry>>, StatusCode> {
+    require_admin(&state, &headers)?;
+    let node = state
+        .nodes
+        .read()
+        .expect("node registry poisoned")
+        .get(&node_id)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let mut entries = access_entries_for_node(&state, &node);
+    entries.sort_by_key(|entry| (entry.sort_order, entry.entry_id.clone()));
+    Ok(Json(entries))
+}
+
+async fn create_node_access_entry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+    Json(input): Json<NodeAccessEntryRequest>,
+) -> Result<Json<NodeAccessEntry>, (StatusCode, Json<ErrorResponse>)> {
+    require_admin(&state, &headers).map_err(|status| {
+        (
+            status,
+            Json(ErrorResponse {
+                error: "需要管理员权限".into(),
+            }),
+        )
+    })?;
+    validate_access_entry_request(&input)
+        .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })))?;
+    let _node = state
+        .nodes
+        .read()
+        .expect("node registry poisoned")
+        .get(&node_id)
+        .cloned()
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: "节点不存在".into(),
+            }),
+        ))?;
+    let mut entries = state
+        .node_access_entries
+        .write()
+        .expect("access entry registry poisoned");
+    let mut next = entries.clone();
+    if input.is_default {
+        for entry in next.values_mut().filter(|entry| entry.node_id == node_id) {
+            entry.is_default = false;
+        }
+    } else if !next.values().any(|entry| entry.node_id == node_id) {
+        // The first entry is always the fallback for legacy clients.
+        // Keep the invariant explicit even when the caller omitted is_default.
+    }
+    let entry = NodeAccessEntry {
+        entry_id: format!("{}-{}", node_id, Uuid::new_v4().simple()),
+        node_id: node_id.clone(),
+        name: input.name.trim().to_owned(),
+        region: input
+            .region
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty()),
+        wireguard_endpoint: input.wireguard_endpoint.trim().to_owned(),
+        probe_endpoint: input.probe_endpoint.trim().to_owned(),
+        probe_mode: input.probe_mode.trim().to_ascii_lowercase(),
+        enabled: input.enabled,
+        sort_order: input.sort_order,
+        is_default: input.is_default || !next.values().any(|e| e.node_id == node_id),
+    };
+    next.insert(entry.entry_id.clone(), entry.clone());
+    persist_node_access_entries(&state, &next).map_err(server_error)?;
+    *entries = next;
+    Ok(Json(entry))
+}
+
+async fn update_node_access_entry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((node_id, entry_id)): Path<(String, String)>,
+    Json(input): Json<NodeAccessEntryRequest>,
+) -> Result<Json<NodeAccessEntry>, (StatusCode, Json<ErrorResponse>)> {
+    require_admin(&state, &headers).map_err(|status| {
+        (
+            status,
+            Json(ErrorResponse {
+                error: "需要管理员权限".into(),
+            }),
+        )
+    })?;
+    validate_access_entry_request(&input)
+        .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })))?;
+    let mut entries = state
+        .node_access_entries
+        .write()
+        .expect("access entry registry poisoned");
+    let mut next = entries.clone();
+    let current = next.get(&entry_id).cloned().ok_or((
+        StatusCode::NOT_FOUND,
+        Json(ErrorResponse {
+            error: "接入入口不存在".into(),
+        }),
+    ))?;
+    if current.node_id != node_id {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: "接入入口不存在".into(),
+            }),
+        ));
+    }
+    if input.is_default {
+        for entry in next.values_mut().filter(|entry| entry.node_id == node_id) {
+            entry.is_default = false;
+        }
+    }
+    let updated = NodeAccessEntry {
+        entry_id: entry_id.clone(),
+        node_id,
+        name: input.name.trim().to_owned(),
+        region: input
+            .region
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty()),
+        wireguard_endpoint: input.wireguard_endpoint.trim().to_owned(),
+        probe_endpoint: input.probe_endpoint.trim().to_owned(),
+        probe_mode: input.probe_mode.trim().to_ascii_lowercase(),
+        enabled: input.enabled,
+        sort_order: input.sort_order,
+        is_default: input.is_default || current.is_default,
+    };
+    next.insert(entry_id, updated.clone());
+    persist_node_access_entries(&state, &next).map_err(server_error)?;
+    *entries = next;
+    Ok(Json(updated))
+}
+
+async fn delete_node_access_entry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((node_id, entry_id)): Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+    require_admin(&state, &headers).map_err(|status| {
+        (
+            status,
+            Json(ErrorResponse {
+                error: "需要管理员权限".into(),
+            }),
+        )
+    })?;
+    let entries = state
+        .node_access_entries
+        .read()
+        .expect("access entry registry poisoned");
+    let entry = entries
+        .get(&entry_id)
+        .filter(|entry| entry.node_id == node_id)
+        .cloned()
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: "接入入口不存在".into(),
+            }),
+        ))?;
+    if entry.is_default {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: "默认入口不能删除，请先设置其他默认入口".into(),
+            }),
+        ));
+    }
+    let devices = state.devices.read().expect("device registry poisoned");
+    if devices
+        .values()
+        .any(|device| device.status == "active" && device.entry_id.as_deref() == Some(&entry_id))
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: "入口仍被活动设备使用，请先撤销连接".into(),
+            }),
+        ));
+    }
+    drop(devices);
+    drop(entries);
+    let mut entries = state
+        .node_access_entries
+        .write()
+        .expect("access entry registry poisoned");
+    let mut next = entries.clone();
+    next.remove(&entry_id);
+    persist_node_access_entries(&state, &next).map_err(server_error)?;
+    if let Some(database) = &state.database {
+        database
+            .delete_node_access_entry(&entry_id)
+            .map_err(server_error)?;
+    }
+    *entries = next;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn update_node_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4489,6 +5112,11 @@ async fn update_node_settings(
         validate_node_network(network)
             .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })))?;
     }
+    let snat_ipv4_update = input
+        .port_forward_snat_ipv4
+        .map(|value| validate_port_forward_snat_ipv4(Some(&value)))
+        .transpose()
+        .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })))?;
     // Connection install checks and forwarding allocation take devices before
     // nodes. Never wait for devices while retaining a node write lock.
     let mut devices = state.devices.write().expect("device registry poisoned");
@@ -4541,6 +5169,9 @@ async fn update_node_settings(
     if let Some(network) = input.network {
         node.network = network.clone();
         node.network_override = Some(network);
+    }
+    if let Some(address) = snat_ipv4_update {
+        node.port_forward_snat_ipv4 = address;
     }
     node.route_table = route_table;
     if let Some(limit) = input.rate_limit {
@@ -4847,6 +5478,7 @@ fn register_device(
         username: principal.username.clone(),
         public_key: input.public_key,
         node_id: node_id.into(),
+        entry_id: None,
         ipv4: pair.0.clone(),
         ipv6: pair.1.clone(),
         ipv4_mode: input.ipv4_mode,
@@ -5102,19 +5734,9 @@ async fn client_connect(
             }),
         ));
     }
-    let node = state
-        .nodes
-        .read()
-        .expect("node registry poisoned")
-        .get(&input.node_id)
-        .filter(|node| node_is_connectable(node))
-        .cloned()
-        .ok_or((
-            StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                error: "所选节点已离线或停用，请刷新节点列表".into(),
-            }),
-        ))?;
+    let (node, access_entry) =
+        resolve_client_entry(&state, input.entry_id.as_deref(), input.node_id.as_deref())
+            .map_err(|error| (StatusCode::CONFLICT, Json(ErrorResponse { error })))?;
     let geosite = client_geosite(&state, &node).map_err(|error| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -5136,6 +5758,8 @@ async fn client_connect(
         dns_policy: None,
         server_public_key: String::new(),
         endpoint: String::new(),
+        entry_id: None,
+        physical_node_id: None,
         config_version: 0,
         previous_public_key: None,
         gateway_ipv4: None,
@@ -5151,7 +5775,7 @@ async fn client_connect(
         geosite.clone(),
     )
     .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })))?;
-    let assigned = register_device(
+    let mut assigned = register_device(
         &state,
         principal,
         input.registration,
@@ -5160,6 +5784,18 @@ async fn client_connect(
         false,
     )?
     .0;
+    assigned.entry_id = Some(access_entry.entry_id.clone());
+    assigned.physical_node_id = Some(node.node_id.clone());
+    assigned.endpoint = access_entry.wireguard_endpoint.clone();
+    {
+        let mut devices = state.devices.write().expect("device registry poisoned");
+        let mut next = devices.clone();
+        if let Some(device) = next.get_mut(&assigned.device_id) {
+            device.entry_id = Some(access_entry.entry_id.clone());
+        }
+        persist_devices(&state, &next).map_err(server_error)?;
+        *devices = next;
+    }
     let internal_cidrs = assigned.routes.clone();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
     let failure = loop {
@@ -6246,6 +6882,14 @@ fn app(state: AppState) -> Router {
         .route("/v1/admin/nodes", get(list_nodes).post(enroll_node))
         .route("/v1/admin/nodes/{node_id}", post(update_node_settings))
         .route(
+            "/v1/admin/nodes/{node_id}/entries",
+            get(list_node_access_entries).post(create_node_access_entry),
+        )
+        .route(
+            "/v1/admin/nodes/{node_id}/entries/{entry_id}",
+            post(update_node_access_entry).delete(delete_node_access_entry),
+        )
+        .route(
             "/v1/admin/nodes/{node_id}/update",
             post(update_node_release),
         )
@@ -6353,6 +6997,7 @@ fn new_state_with_database(
                 }),
         ),
         nodes: Arc::new(RwLock::new(HashMap::new())),
+        node_access_entries: Arc::new(RwLock::new(HashMap::new())),
         node_store: env::var("PMMAN_NODE_STORE").ok().map(PathBuf::from),
         node_resource_dir: env::var("PMMAN_NODE_RESOURCE_DIR").ok().map(PathBuf::from),
         port_forward_store,
@@ -6534,6 +7179,7 @@ fn main() {
     load_network_settings(&state).expect("invalid network settings storage");
     load_user_registry(&state).expect("invalid user storage");
     load_node_registry(&state).expect("invalid node enrollment storage/bootstrap");
+    load_node_access_entries(&state).expect("invalid node access entry storage/bootstrap");
     load_device_registry(&state).expect("invalid device storage");
     address_pools::initialize(&state).expect("invalid address pool storage/migration");
     let cleanup_state = state.clone();
@@ -6618,6 +7264,7 @@ mod tests {
             region: None,
             server_public_key: String::new(),
             wireguard_interface: interface.map(str::to_owned),
+            port_forward_snat_ipv4: None,
             route_table: route_table.map(str::to_owned),
             node_token: "test-token".into(),
             last_seen_at: DateTime::UNIX_EPOCH,
@@ -6769,6 +7416,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             )),
+            node_access_entries: Arc::new(RwLock::new(HashMap::new())),
             node_store: None,
             node_resource_dir: None,
             geosite_dir: None,
@@ -7605,6 +8253,7 @@ mod tests {
             username: "u1".into(),
             public_key: "key".into(),
             node_id: "node-a".into(),
+            entry_id: None,
             ipv4: "10.88.0.10".into(),
             ipv6: "fd88:1000::a".into(),
             ipv4_mode: "split".into(),
@@ -7640,6 +8289,7 @@ mod tests {
             username: "u1".into(),
             public_key: "key".into(),
             node_id: "node-a".into(),
+            entry_id: None,
             ipv4: "10.88.0.10".into(),
             ipv6: "fd88:1000::a".into(),
             ipv4_mode: "split".into(),
@@ -7738,6 +8388,78 @@ mod tests {
                 "172.16.30.0/24".to_string(),
                 "fd20:1000::/48".to_string()
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn node_access_entries_are_independent_client_choices() {
+        let state = test_state();
+        {
+            let mut nodes = state.nodes.write().unwrap();
+            let node = nodes.get_mut("node-a").unwrap();
+            node.registered = true;
+            node.last_seen_at = Utc::now();
+            node.wireguard_endpoint = "default.example:51820".into();
+            node.probe_endpoint = "default.example:51840".into();
+            node.server_public_key = "Egh8MitVQY/209St4o0Jg5/V7XtmNOWM/3B1zAVdPXQ=".into();
+        }
+        let app = app(state);
+        let admin = login_token(&app, "admin", "adminpw").await;
+        for (name, endpoint, probe, probe_mode, is_default) in [
+            (
+                "广州电信",
+                "telecom.example:51820",
+                "telecom.example:51840",
+                "udp",
+                true,
+            ),
+            (
+                "广州联通",
+                "unicom.example:51821",
+                "unicom.example:51841",
+                "icmp",
+                false,
+            ),
+        ] {
+            let response = app.clone().oneshot(json_post(
+                "/v1/admin/nodes/node-a/entries", &admin,
+                serde_json::json!({"name":name,"region":"中国广州","wireguard_endpoint":endpoint,"probe_endpoint":probe,"probe_mode":probe_mode,"enabled":true,"sort_order":0,"is_default":is_default}),
+            )).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let user = login_token(&app, "u1", "userpw").await;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/client/nodes")
+                    .header("authorization", format!("Bearer {user}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let entries: Vec<ClientNodeEntrySummary> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries
+            .iter()
+            .all(|entry| entry.node_id != entry.physical_node_id));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.wireguard_endpoint == "telecom.example:51820"));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.wireguard_endpoint == "unicom.example:51821"));
+        assert_eq!(
+            entries
+                .iter()
+                .find(|entry| entry.wireguard_endpoint == "unicom.example:51821")
+                .map(|entry| entry.probe_mode.as_str()),
+            Some("icmp")
         );
     }
 
@@ -8113,6 +8835,84 @@ mod tests {
         assert_eq!(
             app.oneshot(invalid).await.unwrap().status(),
             StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn node_forward_snat_source_is_admin_configured_persisted_and_sent_to_node() {
+        let state = test_state();
+        let app = app(state.clone());
+        register_node(&app, "node-a", "node-secret").await;
+        let admin = login_token(&app, "admin", "adminpw").await;
+        let response = app
+            .clone()
+            .oneshot(json_post(
+                "/v1/admin/nodes/node-a",
+                &admin,
+                serde_json::json!({
+                    "enabled": true,
+                    "port_forward_snat_ipv4": "172.20.60.97"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let summary: NodeSummary = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            summary.port_forward_snat_ipv4.as_deref(),
+            Some("172.20.60.97")
+        );
+
+        register_node(&app, "node-a", "node-secret").await;
+        assert_eq!(
+            state.nodes.read().unwrap()["node-a"]
+                .port_forward_snat_ipv4
+                .as_deref(),
+            Some("172.20.60.97")
+        );
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/nodes/node-a/heartbeat")
+                    .header("x-pmman-node-token", "node-secret")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let heartbeat: NodeHeartbeatResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            heartbeat.port_forward_snat_ipv4.as_deref(),
+            Some("172.20.60.97")
+        );
+
+        let invalid = app
+            .oneshot(json_post(
+                "/v1/admin/nodes/node-a",
+                &admin,
+                serde_json::json!({
+                    "enabled": true,
+                    "port_forward_snat_ipv4": "2001:db8::1"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            state.nodes.read().unwrap()["node-a"]
+                .port_forward_snat_ipv4
+                .as_deref(),
+            Some("172.20.60.97")
         );
     }
 

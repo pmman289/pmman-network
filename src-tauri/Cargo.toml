@@ -1,6 +1,6 @@
 [package]
 name = "pmman-client"
-version = "0.1.22-alpha"
+version = "0.1.25-alpha"
 description = "Pmman internal network client"
 authors = ["you"]
 edition = "2021"

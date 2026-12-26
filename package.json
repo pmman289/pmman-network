@@ -1,7 +1,7 @@
 {
   "name": "pmman-network-client",
   "private": true,
-  "version": "0.1.22-alpha",
+  "version": "0.1.25-alpha",
   "type": "module",
   "scripts": {
     "dev": "vite",

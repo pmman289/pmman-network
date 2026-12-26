@@ -535,6 +535,8 @@ struct NodeHeartbeatResponse {
     port_forwards: Vec<NodePortForward>,
     #[serde(default)]
     revoked_forward_ids: Vec<String>,
+    #[serde(default)]
+    port_forward_snat_ipv4: Option<String>,
 }
 #[derive(Deserialize)]
 struct ActiveNodePeer {
@@ -1713,11 +1715,36 @@ fn target_route(config: &NodeConfig, address: &str) -> Result<(), String> {
     }
 }
 
+fn validate_forward_snat_ipv4(value: &str) -> Result<String, String> {
+    let address = value
+        .parse::<std::net::Ipv4Addr>()
+        .map_err(|_| "port-forward SNAT source must be an IPv4 host address".to_string())?;
+    if address.is_unspecified() || address.is_multicast() || address.is_loopback() {
+        return Err(
+            "port-forward SNAT source cannot be unspecified, multicast, or loopback".into(),
+        );
+    }
+    Ok(address.to_string())
+}
+
+fn configured_wireguard_ipv4(config: &NodeConfig) -> Option<String> {
+    config
+        .ipv4_address
+        .as_deref()
+        .and_then(|value| value.split('/').next())
+        .and_then(|value| validate_forward_snat_ipv4(value).ok())
+}
+
 fn reconcile_port_forwards(
     config: &NodeConfig,
     desired: &[NodePortForward],
+    snat_ipv4: Option<&str>,
     report: &mut NodeHeartbeatRequest,
 ) -> bool {
+    let effective_snat_ipv4 = match snat_ipv4 {
+        Some(source) => validate_forward_snat_ipv4(source).map(Some),
+        None => Ok(configured_wireguard_ipv4(config)),
+    };
     let mut routing = match node_forward_routing::Routing::load(config) {
         Ok(value) => value,
         Err(error) => {
@@ -1754,6 +1781,15 @@ fn reconcile_port_forwards(
                 .map_err(|_| "invalid target address".to_string())?;
             if listen.is_ipv4() != target.is_ipv4() {
                 return Err("listen and target address families differ".into());
+            }
+            if listen.is_ipv4() {
+                match &effective_snat_ipv4 {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        return Err("IPv4 port-forward SNAT source is not configured".into())
+                    }
+                    Err(error) => return Err(error.clone()),
+                }
             }
             if forward.listen_port == 0 || forward.target_port == 0 {
                 return Err("port must be between 1 and 65535".into());
@@ -1816,7 +1852,12 @@ fn reconcile_port_forwards(
                     path.ingress.interface, path.ingress.local_address, forward.listen_port, routing.dnat_mark(path), target));
             }
             if masqueraded.insert(routing.mark(path)) {
-                script.push_str(&routing.masquerade_rule(path));
+                let source = if ipv4 {
+                    effective_snat_ipv4.as_ref().ok().cloned().flatten()
+                } else {
+                    None
+                };
+                script.push_str(&routing.snat_rule(path, source.as_deref()));
             }
         }
         if let Err(error) = nft_script(config, &script) {
@@ -2073,7 +2114,12 @@ fn reconcile(
             }),
         }
     }
-    if reconcile_port_forwards(&config, &desired_port_forwards, &mut report) {
+    if reconcile_port_forwards(
+        &config,
+        &desired_port_forwards,
+        heartbeat.port_forward_snat_ipv4.as_deref(),
+        &mut report,
+    ) {
         report.released_forward_ids = revoked_forward_ids.into_iter().collect();
     }
     report.cleanup_ok = cleanup_error.is_none() && pending_cleanup.is_empty();
@@ -2299,6 +2345,7 @@ fn expire_authorization(state: &NodeState, relay: &RwLock<RelayRegistry>, now: I
             geosite: None,
             port_forwards: Vec::new(),
             revoked_forward_ids: Vec::new(),
+            port_forward_snat_ipv4: None,
         },
         &mut authorization.pending_cleanup,
         // Expired cleanup is incremental: don't monopolize the gate with an
@@ -2585,6 +2632,7 @@ fi
                 geosite: None,
                 port_forwards: Vec::new(),
                 revoked_forward_ids: Vec::new(),
+                port_forward_snat_ipv4: None,
             }
         }
         fn lease_start(&self) -> Instant {
@@ -2886,6 +2934,43 @@ fi
         );
     }
 
+    #[test]
+    fn forwarding_snat_source_is_ipv4_only_and_uses_explicit_node_setting() {
+        assert_eq!(
+            validate_forward_snat_ipv4("172.20.60.97").unwrap(),
+            "172.20.60.97"
+        );
+        assert!(validate_forward_snat_ipv4("2001:db8::1").is_err());
+        assert!(validate_forward_snat_ipv4("172.20.60.97/32").is_err());
+        assert!(validate_forward_snat_ipv4("127.0.0.1").is_err());
+
+        let fixture = KernelFixture::new();
+        let config = fixture.state.config.read().unwrap().clone();
+        let mut report = NodeHeartbeatRequest::default();
+        assert!(reconcile_port_forwards(
+            &config,
+            &[fixture_forward(false)],
+            Some("172.20.60.98"),
+            &mut report,
+        ));
+        assert!(report.port_forward_errors.is_empty());
+        let nft = fixture.read("nft-log");
+        assert!(nft.contains("snat to 172.20.60.98"));
+        assert!(!nft.contains("masquerade"));
+
+        let mut report = NodeHeartbeatRequest::default();
+        assert!(reconcile_port_forwards(
+            &config,
+            &[fixture_forward(false)],
+            Some("2001:db8::1"),
+            &mut report,
+        ));
+        assert_eq!(report.port_forward_errors.len(), 1);
+        assert!(report.port_forward_errors[0]
+            .error
+            .contains("IPv4 host address"));
+    }
+
     fn fixture_forward(ipv6: bool) -> NodePortForward {
         NodePortForward {
             forward_id: if ipv6 { "test-v6" } else { "test-v4" }.into(),
@@ -2913,7 +2998,12 @@ fi
         let config = fixture.state.config.read().unwrap().clone();
         let forwards = vec![fixture_forward(false), fixture_forward(true)];
         let mut report = NodeHeartbeatRequest::default();
-        assert!(reconcile_port_forwards(&config, &forwards, &mut report));
+        assert!(reconcile_port_forwards(
+            &config,
+            &forwards,
+            None,
+            &mut report
+        ));
         assert!(
             report.port_forward_errors.is_empty(),
             "{:?}",
@@ -2940,8 +3030,14 @@ fi
         assert!(nft.contains("ct direction reply ct status dnat"));
         assert!(nft.contains("meta mark set (meta mark & 0xffff) | 0x504d0000"));
         assert!(nft.contains("udp dport 50510"));
+        assert!(nft.contains("snat to 10.88.0.1"));
         let mut second = NodeHeartbeatRequest::default();
-        assert!(reconcile_port_forwards(&config, &forwards, &mut second));
+        assert!(reconcile_port_forwards(
+            &config,
+            &forwards,
+            None,
+            &mut second
+        ));
         assert_eq!(
             journal,
             fs::read(format!("{}.port-forward-routing.json", config.version_path)).unwrap()
@@ -2968,7 +3064,7 @@ fi
                 _ => fs::write(fixture.path.join("fail-routing"), "").unwrap(),
             }
             let mut report = NodeHeartbeatRequest::default();
-            reconcile_port_forwards(&config, &[fixture_forward(false)], &mut report);
+            reconcile_port_forwards(&config, &[fixture_forward(false)], None, &mut report);
             assert_eq!(report.port_forward_errors.len(), 1, "{mode}");
             assert!(report.applied_port_forwards.is_empty());
             assert!(!fixture.read("nft-log").contains("dnat to"), "{mode}");
@@ -3001,7 +3097,12 @@ fi
             }
         }
         let mut report = NodeHeartbeatRequest::default();
-        assert!(reconcile_port_forwards(&config, &desired, &mut report));
+        assert!(reconcile_port_forwards(
+            &config,
+            &desired,
+            None,
+            &mut report
+        ));
         assert!(
             report.port_forward_errors.is_empty(),
             "{:?}",

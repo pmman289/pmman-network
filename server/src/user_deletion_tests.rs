@@ -388,6 +388,7 @@ fn seed(db: &Database, state: &AppState) -> (Uuid, Uuid) {
                 username: username.into(),
                 public_key: format!("key-{suffix}"),
                 node_id: "node-a".into(),
+                entry_id: None,
                 ipv4: format!("10.88.0.{suffix}"),
                 ipv6: format!("fd88:1000::{suffix:x}"),
                 ipv4_mode: "internal".into(),

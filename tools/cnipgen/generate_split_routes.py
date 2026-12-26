@@ -22,7 +22,10 @@ from pathlib import Path
 
 GENERATOR_VERSION = "client_builtin_v1"
 ROOT = Path(__file__).resolve().parents[2]
-RESOURCE_DIR = ROOT / "service" / "resources" / "cnipgen"
+# The snapshot belongs to the platform-independent client core. Keeping the
+# generator pointed at the same directory as the Rust include_str! prevents a
+# refresh from updating a dead copy that is no longer shipped.
+RESOURCE_DIR = ROOT / "client-core" / "resources" / "cnipgen"
 SNAPSHOT_DIR = Path(__file__).resolve().parent / "snapshots"
 
 URLS = {
@@ -161,6 +164,8 @@ def build(work: Path) -> tuple[list[ipaddress.IPv4Network], list[ipaddress.IPv6N
 
 def validate(directory: Path) -> dict:
     metadata = json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
+    if metadata.get("generator_version") != GENERATOR_VERSION:
+        raise ValueError("unsupported generator version")
     for family, maximum in (("ipv4", 32), ("ipv6", 128)):
         path = directory / f"overseas-{family[-2:]}.txt"
         values = [ipaddress.ip_network(line.strip(), strict=True) for line in path.read_text(encoding="ascii").splitlines() if line.strip()]
@@ -172,6 +177,15 @@ def validate(directory: Path) -> dict:
             raise ValueError(f"{family} snapshot is not sorted")
         if len(values) != len(set(values)):
             raise ValueError(f"{family} snapshot contains duplicates")
+        if any(left.overlaps(right) for left, right in zip(values, values[1:])):
+            raise ValueError(f"{family} snapshot contains overlapping routes")
+        special = SPECIAL_V4 if family == "ipv4" else SPECIAL_V6
+        if any(value.overlaps(block) for value in values for block in special):
+            raise ValueError(f"{family} snapshot contains special-use routes")
+        if family == "ipv6" and any(
+            not value.subnet_of(ipaddress.ip_network("2000::/3")) for value in values
+        ):
+            raise ValueError("IPv6 snapshot is outside global unicast space")
         expected = metadata[f"{family}_count"]
         if len(values) != expected:
             raise ValueError(f"{family} metadata count mismatch")

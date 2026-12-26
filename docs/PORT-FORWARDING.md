@@ -236,14 +236,16 @@ Linux 节点第一版使用 nftables/conntrack，不为每个端口启动一个 
 - WireGuard peer 路由；
 - 转发防火墙规则。
 
-第一版默认启用节点侧 SNAT/MASQUERADE，保证目标客户端回程路径稳定：
+IPv4 转发使用节点级 `port_forward_snat_ipv4` 指定的源地址；留空时节点使用其 `PMMAN_WG_IPV4_ADDRESS` 主机地址。节点生成显式 `snat to <address>`，配置地址无效或没有可用的 WireGuard IPv4 地址时，不会启用对应 IPv4 转发。管理员填写的地址必须能由客户端通过隧道返回。
+
+IPv6 继续使用现有节点规则，不由此 IPv4 设置控制。SNAT 的目的仍是保证目标客户端回程路径稳定：
 
 ~~~text
 公网客户端 → 入口节点 → WireGuard → 用户客户端
 用户客户端 → WireGuard → 入口节点 → 公网客户端
 ~~~
 
-后续可以增加“保留真实源地址”模式，但必须额外验证客户端默认路由、策略路由和 IPv4/IPv6 回程，不能把无 SNAT 作为第一版隐含前提。
+IPv4 目前不提供保留真实源地址模式；如需调整 IPv6 的现有 NAT 行为，应单独验证客户端默认路由、策略路由和双栈回程。
 
 节点通过心跳接收完整 desired state：
 

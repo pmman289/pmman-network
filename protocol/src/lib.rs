@@ -244,13 +244,20 @@ impl NodeNetworkConfig {
         })
     }
 
-    /// Generate an editable initial policy only when no upstream was chosen.
-    /// Never overwrite a custom group or enable DNS on an opted-out node.
+    /// Generate the node's initial resolver policy when it owns a WireGuard
+    /// gateway. Every client-facing node must provide DNS; an explicit
+    /// upstream or rule set still wins and is never overwritten.
     pub fn apply_managed_dns_defaults(&mut self) -> bool {
         if !self.pmmandns_upstreams.is_empty()
             || !self.pmmandns_domestic_upstreams.is_empty()
             || !self.pmmandns_foreign_upstreams.is_empty()
-            || !(self.gateway_dns_requested() || self.managed_dns_enabled())
+            // An explicit non-gateway resolver is an administrator choice;
+            // preserve it even when the node also has WireGuard gateways.
+            || (!self.dns_servers.is_empty() && !self.gateway_dns_requested())
+            || (self.gateway_ipv4.is_none()
+                && self.gateway_ipv6.is_none()
+                && !self.gateway_dns_requested()
+                && !self.managed_dns_enabled())
         {
             return false;
         }
@@ -446,14 +453,30 @@ pub struct ClientUpdate {
 #[serde(rename_all = "camelCase")]
 pub struct NodeInfo {
     pub node_id: String,
+    #[serde(default)]
+    pub entry_id: String,
+    #[serde(default)]
+    pub physical_node_id: String,
     pub name: String,
     pub wireguard_endpoint: String,
     pub probe_endpoint: String,
+    /// How the client measures latency to this access entry. Older masters
+    /// omit the field and therefore keep the historical UDP behavior.
+    #[serde(default = "default_probe_mode")]
+    pub probe_mode: String,
     pub region: Option<String>,
     pub healthy: bool,
+    #[serde(default)]
+    pub node_healthy: bool,
     pub latency_ms: Option<u64>,
     #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default)]
     pub rate_limit: NodeRateLimit,
+}
+
+fn default_probe_mode() -> String {
+    "udp".to_owned()
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
