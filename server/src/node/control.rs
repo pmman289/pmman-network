@@ -17,7 +17,7 @@ pub(super) enum PollResult {
 
 pub(super) struct MasterSync<'a> {
     config: &'a NodeConfig,
-    registration: NodeRegistration<'a>,
+    registration: Vec<u8>,
     registered: bool,
 }
 
@@ -25,19 +25,25 @@ impl<'a> MasterSync<'a> {
     pub(super) fn new(config: &'a NodeConfig) -> Result<Self, String> {
         // Registration describes the immutable bootstrap, including file-backed
         // routes and rules. Never mix a live gateway override with bootstrap DNS.
+        let registration = serde_json::to_vec(&NodeRegistration {
+            gateway_protocol: super::GATEWAY_PROTOCOL,
+            node_id: &config.node_id,
+            name: &config.name,
+            probe_endpoint: &config.probe_endpoint,
+            network: network_config(config)?,
+            wireguard_endpoint: &config.wireguard_endpoint,
+            region: &config.region,
+            server_public_key: &config.server_public_key,
+            route_table: &config.route_table,
+            wireguard_interface: &config.interface,
+        })
+        .map_err(|_| "cannot encode node registration")?;
+        if registration.len() > pmman_protocol::control::MAX_NODE_CONFIG_BYTES {
+            return Err("combined node registration exceeds the 16 MiB master limit".into());
+        }
         Ok(Self {
             config,
-            registration: NodeRegistration {
-                node_id: &config.node_id,
-                name: &config.name,
-                probe_endpoint: &config.probe_endpoint,
-                network: network_config(config)?,
-                wireguard_endpoint: &config.wireguard_endpoint,
-                region: &config.region,
-                server_public_key: &config.server_public_key,
-                route_table: &config.route_table,
-                wireguard_interface: &config.interface,
-            },
+            registration,
             registered: false,
         })
     }
@@ -50,7 +56,9 @@ impl<'a> MasterSync<'a> {
         let response = match master_agent()
             .post(format!("{}/v1/nodes/register", self.config.master_url))
             .header("X-PMMAN-NODE-TOKEN", &self.config.node_token)
-            .send_json(&self.registration)
+            .header("Prefer", "return=minimal")
+            .header("Content-Type", "application/json")
+            .send(self.registration.as_slice())
         {
             // A disabled node and a wrong credential are deliberately
             // indistinguishable here. Only the heartbeat can authenticate ACKs.
@@ -61,13 +69,9 @@ impl<'a> MasterSync<'a> {
         if !response.status().is_success() {
             return Err(format!("registration returned HTTP {}", response.status()));
         }
-        response
-            .into_body()
-            .with_config()
-            .limit(4 * 1024 * 1024)
-            .read_to_vec()
-            .map(|_| true)
-            .map_err(|e| format!("registration response failed: {e}"))
+        // Old masters echo their full configuration. The success status only
+        // permits a poll. Authorization still requires a decoded heartbeat.
+        Ok(true)
     }
 
     pub(super) fn poll(
@@ -117,6 +121,10 @@ pub(super) fn heartbeat(
             config.master_url, config.node_id
         ))
         .header("X-PMMAN-NODE-TOKEN", &config.node_token)
+        .header(
+            pmman_protocol::control::NETWORK_VIEW_HEADER,
+            pmman_protocol::control::COMPACT_NETWORK_VIEW,
+        )
         .send_json(report)
         .map_err(|e| format!("heartbeat failed: {e}"))?;
     if !response.status().is_success() {

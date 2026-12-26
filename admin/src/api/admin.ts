@@ -82,7 +82,10 @@ export const api = {
     remove(`/admin/client-releases/${release.channel}/${encodeURIComponent(release.version)}`, {
       ifMatch: '"' + release.signature + '"',
     }),
-  revoke: (id: string) => post(`/admin/devices/${encodeURIComponent(id)}/revoke`),
+  revoke: (device: Device) =>
+    post('/admin/devices/' + encodeURIComponent(device.device_id) + '/revoke', undefined, {
+      deviceGeneration: String(device.config_version) + ':' + device.public_key,
+    }),
   savePool: (ipv4_pool: string, ipv6_pool: string, internal_cidrs: string[]) =>
     post<Pool>('/admin/settings/address-pool', { ipv4_pool, ipv6_pool, internal_cidrs }),
   portForwardEntries: () => get<PortForwardEntry[]>('/admin/port-forward/entries'),

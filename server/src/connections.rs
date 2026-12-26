@@ -254,14 +254,14 @@ pub(super) fn register_device(
     )
 }
 
-fn register_selected_device(
+pub(super) fn register_selected_device(
     state: &AppState,
     principal: Principal,
     input: RegisterRequest,
     node_id: &str,
     gateway: &GatewayConfig,
     apply_gateway_peer: bool,
-    entry: Option<&NodeAccessEntry>,
+    entry: Option<(&NodeAccessEntry, &NodeNetworkConfig)>,
 ) -> Result<Json<DeviceConfig>, (StatusCode, Json<ErrorResponse>)> {
     let mode_allowed = |mode: &str, allow_global: bool, allow_split: bool| match mode {
         "internal" => true,
@@ -294,12 +294,16 @@ fn register_selected_device(
         ));
     }
     let mut devices = state.devices.write().expect("device registry poisoned");
-    if let Some(selected) = entry {
-        let (owner, current) = resolve_client_entry(state, Some(&selected.entry_id), None)
+    if let Some((selected, network)) = entry {
+        // Selection and policy validation precede this lock. A fast migration
+        // may have been confirmed in that window, before we owned a lease.
+        let (owner, current) = resolve_client_entry(state, Some(&selected.entry_id), None, true)
             .map_err(|error| release_error(StatusCode::CONFLICT, error))?;
         if owner.node_id != node_id
-            || owner.server_public_key != gateway.server_public_key
+            || owner.gateway.server_public_key != gateway.server_public_key
             || current.wireguard_endpoint != selected.wireguard_endpoint
+            || !address_pools::gateway_addresses(network)
+                .eq(address_pools::gateway_addresses(&owner.network))
         {
             return Err(release_error(
                 StatusCode::CONFLICT,
@@ -494,7 +498,7 @@ fn register_selected_device(
             .clone()
             .filter(|_| apply_gateway_peer)
             .map(LegacyPeer::Installed),
-        entry_id: entry.map(|e| e.entry_id.clone()),
+        entry_id: entry.map(|(e, _)| e.entry_id.clone()),
         split_route_source: input.split_route_source,
         ipv4: pair.0.clone(),
         ipv6: pair.1.clone(),
@@ -637,9 +641,9 @@ pub(super) fn node_device_config(
 
 fn client_geosite(
     state: &AppState,
-    node: &Node,
+    node: &ConnectionNode,
 ) -> Result<Option<pmman_protocol::GeositeConfig>, String> {
-    let network = node_network(node);
+    let network = &node.network;
     let required = !network.dns_servers.is_empty() || network.pmmandns_geosite_enabled;
     if !required {
         return Ok(None);
@@ -650,14 +654,31 @@ fn client_geosite(
     }
 }
 
+#[cfg(test)]
 pub(super) fn node_device_config_with_capability(
     node: &Node,
+    device: DeviceConfig,
+    internal_cidrs: &[String],
+    split_route_source: Option<&str>,
+    geosite: Option<pmman_protocol::GeositeConfig>,
+) -> Result<DeviceConfig, String> {
+    connection_config(
+        &ConnectionNode::snapshot(node, split_route_source == Some("client_builtin_v1")),
+        device,
+        internal_cidrs,
+        split_route_source,
+        geosite,
+    )
+}
+
+fn connection_config(
+    node: &ConnectionNode,
     mut device: DeviceConfig,
     internal_cidrs: &[String],
     split_route_source: Option<&str>,
     geosite: Option<pmman_protocol::GeositeConfig>,
 ) -> Result<DeviceConfig, String> {
-    let network = node_network(node);
+    let network = &node.network;
     network.validate_managed_dns()?;
     device.rate_limit = node.rate_limit;
     device.routes = internal_cidrs.to_vec();
@@ -690,7 +711,7 @@ pub(super) fn node_device_config_with_capability(
     }
     // An internal-network connection always prefers the node DNS. The
     // Windows service appends the pre-existing local DNS servers as fallback.
-    device.dns_servers = network.dns_servers;
+    device.dns_servers.clone_from(&network.dns_servers);
     let mut foreign_rules = network.pmmandns_foreign_rules.clone();
     foreign_rules.extend(
         network
@@ -705,7 +726,7 @@ pub(super) fn node_device_config_with_capability(
     {
         device.dns_policy = Some(pmman_protocol::ClientDnsPolicy {
             geosite,
-            domestic_rules: network.pmmandns_domestic_rules,
+            domestic_rules: network.pmmandns_domestic_rules.clone(),
             foreign_rules,
         });
     }
@@ -714,20 +735,21 @@ pub(super) fn node_device_config_with_capability(
     Ok(device)
 }
 
-fn installation_status(
+fn installed_node(
     state: &AppState,
     node_id: &str,
-    device: &DeviceConfig,
+    device_id: Uuid,
     public_key: &str,
-) -> Result<bool, String> {
+    config_version: u64,
+) -> Result<Option<ConnectionNode>, String> {
     let devices = state.devices.read().expect("device registry poisoned");
-    let Some(current) = devices.get(&device.device_id) else {
+    let Some(current) = devices.get(&device_id) else {
         return Err("租约已不存在".into());
     };
     if current.status != "active"
         || current.node_id != node_id
         || current.public_key != public_key
-        || current.config_version != device.config_version
+        || current.config_version != config_version
     {
         return Err("连接请求已被撤销或替代".into());
     }
@@ -737,21 +759,29 @@ fn installation_status(
         return Err("节点已离线或停用".into());
     }
     if let Some(error) = node.sync_errors.iter().find(|error| {
-        error.device_id == device.device_id
+        error.device_id == device_id
             && error.public_key == public_key
-            && error.config_version == device.config_version
+            && error.config_version == config_version
     }) {
         return Err(format!(
             "节点安装 peer/返回路由失败：{}",
             error.error.chars().take(200).collect::<String>()
         ));
     }
-    Ok(node.applied_route_table == node.route_table
+    let installed = node.applied_route_table == node.route_table
         && node.applied.iter().any(|peer| {
-            peer.device_id == device.device_id
+            peer.device_id == device_id
                 && peer.public_key == public_key
-                && peer.config_version == device.config_version
-        }))
+                && peer.config_version == config_version
+        });
+    // Copy the effective configuration only when installation is confirmed.
+    // No disk or network access while holding the device and node guards.
+    Ok(installed.then(|| {
+        ConnectionNode::snapshot(
+            node,
+            current.split_route_source.as_deref() == Some("client_builtin_v1"),
+        )
+    }))
 }
 
 pub(super) async fn client_connect(
@@ -775,9 +805,14 @@ pub(super) async fn client_connect(
             }),
         ));
     }
-    let (node, access_entry) =
-        resolve_client_entry(&state, input.entry_id.as_deref(), input.node_id.as_deref())
-            .map_err(|error| (StatusCode::CONFLICT, Json(ErrorResponse { error })))?;
+    let split_route_source = input.registration.split_route_source.clone();
+    let (node, access_entry) = resolve_client_entry(
+        &state,
+        input.entry_id.as_deref(),
+        input.node_id.as_deref(),
+        split_route_source.as_deref() == Some("client_builtin_v1"),
+    )
+    .map_err(|error| (StatusCode::CONFLICT, Json(ErrorResponse { error })))?;
     let geosite = client_geosite(&state, &node).map_err(|error| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -786,7 +821,6 @@ pub(super) async fn client_connect(
     })?;
     // Validate requested route policy before allocating a lease.
     let public_key = input.registration.public_key.clone();
-    let split_route_source = input.registration.split_route_source.clone();
     let check = DeviceConfig {
         rate_limit: NodeRateLimit::default(),
         device_id: Uuid::nil(),
@@ -808,12 +842,12 @@ pub(super) async fn client_connect(
         split_route_source: None,
     };
     let internal_cidrs = address_pools::internal_routes(&state);
-    node_device_config_with_capability(
+    connection_config(
         &node,
         check,
         &internal_cidrs,
         split_route_source.as_deref(),
-        geosite.clone(),
+        geosite,
     )
     .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })))?;
     let mut assigned = register_selected_device(
@@ -821,32 +855,47 @@ pub(super) async fn client_connect(
         principal,
         input.registration,
         &node.node_id,
-        &gateway_for_node(&node),
+        &node.gateway,
         false,
-        Some(&access_entry),
+        Some((&access_entry, &node.network)),
     )?
     .0;
     assigned.endpoint = access_entry.wireguard_endpoint.clone();
     let internal_cidrs = assigned.routes.clone();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
     let failure = loop {
-        match installation_status(&state, &node.node_id, &assigned, &public_key) {
-            Ok(true) => {
-                return node_device_config_with_capability(
-                    &node,
-                    assigned,
-                    &internal_cidrs,
-                    split_route_source.as_deref(),
-                    geosite,
-                )
-                .map(Json)
-                .map_err(server_error)
+        match installed_node(
+            &state,
+            &node.node_id,
+            assigned.device_id,
+            &public_key,
+            assigned.config_version,
+        ) {
+            Ok(Some(current)) => {
+                // Harmless DNS/prefix edits are allowed during installation.
+                // Never return the snapshot captured before the lease existed.
+                assigned
+                    .server_public_key
+                    .clone_from(&current.gateway.server_public_key);
+                let result = client_geosite(&state, &current).and_then(|geosite| {
+                    connection_config(
+                        &current,
+                        assigned.clone(),
+                        &internal_cidrs,
+                        split_route_source.as_deref(),
+                        geosite,
+                    )
+                });
+                match result {
+                    Ok(config) => return Ok(Json(config)),
+                    Err(error) => break error,
+                }
             }
             Err(error) => break error,
-            Ok(false) if tokio::time::Instant::now() >= deadline => {
+            Ok(None) if tokio::time::Instant::now() >= deadline => {
                 break "等待节点安装确认超时，已撤销本次连接".into()
             }
-            Ok(false) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
         }
     };
     if let Err(error) = revoke_failed_connection(&state, &assigned, &public_key) {
@@ -916,20 +965,17 @@ pub(super) async fn get_config(
             None,
         )));
     }
-    let node = state
-        .nodes
-        .read()
-        .expect("node registry poisoned")
-        .get(&device.node_id)
-        .cloned()
-        .ok_or_else(|| server_error("节点不存在".into()))?;
+    let node = installed_node(
+        &state,
+        &device.node_id,
+        device.device_id,
+        &device.public_key,
+        device.config_version,
+    )
+    .map_err(server_error)?
+    .ok_or_else(|| release_error(StatusCode::CONFLICT, "节点尚未确认安装"))?;
     let internal_cidrs = address_pools::internal_routes(&state);
-    let mut assigned = config_with_routes(
-        &device,
-        &gateway_for_node(&node),
-        internal_cidrs.clone(),
-        None,
-    );
+    let mut assigned = config_with_routes(&device, &node.gateway, internal_cidrs.clone(), None);
     if let Some(id) = &device.entry_id {
         let entries = state
             .node_access_entries
@@ -941,17 +987,7 @@ pub(super) async fn get_config(
             .ok_or_else(|| release_error(StatusCode::CONFLICT, "设备接入入口已变更，请重新连接"))?;
         assigned.endpoint = entry.wireguard_endpoint.clone();
     }
-    if !installation_status(&state, &device.node_id, &assigned, &device.public_key)
-        .map_err(server_error)?
-    {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                error: "节点尚未确认安装".into(),
-            }),
-        ));
-    }
-    node_device_config_with_capability(
+    connection_config(
         &node,
         assigned,
         &internal_cidrs,
@@ -1166,6 +1202,15 @@ pub(super) async fn admin_revoke(
         let Some(existing) = devices.get(&id).cloned() else {
             return StatusCode::NOT_FOUND;
         };
+        // Reconnects reuse a device ID. A stale administrator confirmation
+        // must never disconnect a later generation of the same device.
+        let mut expected = headers.get_all("x-pmman-expected-device-generation").iter();
+        if let Some(value) = expected.next() {
+            let current = format!("{}:{}", existing.config_version, existing.public_key);
+            if expected.next().is_some() || value.as_bytes() != current.as_bytes() {
+                return StatusCode::PRECONDITION_FAILED;
+            }
+        }
         // Released account-deletion history is terminal. Repeated historical
         // actions must not reserve a recycled address or resend old revocations.
         if existing.status == "released" {

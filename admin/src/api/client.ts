@@ -42,7 +42,7 @@ function expireSession() {
   window.dispatchEvent(new Event('pmman:unauthorized'));
 }
 
-type Condition = { ifMatch?: string; ifNoneMatch?: '*' };
+type Condition = { ifMatch?: string; ifNoneMatch?: '*'; deviceGeneration?: string };
 
 // Capture identity before dispatch. Neither a late success nor an old 401 may
 // update another session. Login and best-effort revocation are self-contained.
@@ -56,6 +56,7 @@ async function request<T>(
     userId,
     ifMatch,
     ifNoneMatch,
+    deviceGeneration,
   }: { blob?: boolean; revokeToken?: string; userId?: string } & Condition = {},
 ): Promise<T> {
   const scoped = url !== '/auth/login' && url !== '/auth/logout';
@@ -68,6 +69,7 @@ async function request<T>(
     const headers: Record<string, string> = {};
     if (token) headers.Authorization = `Bearer ${token}`;
     if (userId) headers['X-Pmman-Expected-User-Id'] = userId;
+    if (deviceGeneration) headers['X-Pmman-Expected-Device-Generation'] = deviceGeneration;
     if (ifMatch) headers['If-Match'] = ifMatch;
     if (ifNoneMatch) headers['If-None-Match'] = ifNoneMatch;
     const response = await client.request<T>({

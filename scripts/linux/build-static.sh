@@ -14,7 +14,9 @@ test -s server/admin-dist/index.html && test -s server/admin-dist/register.html 
     exit 1
 }
 export PMMAN_SERVER_VERSION="$version"
-export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-3}"
+# On a 4 GiB local WSL builder concurrent master/node links can exhaust RAM.
+# Use the native cache and keep the steady-state build serial unless overridden.
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
 export GOMAXPROCS="${GOMAXPROCS:-3}"
 # Keep compiler intermediates on the WSL filesystem and give the Windows
 # packaging tools only the final three static executable outputs.

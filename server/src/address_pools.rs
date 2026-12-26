@@ -341,7 +341,7 @@ fn valid_host(value: &str, family: u8) -> Result<IpAddr, String> {
     Ok(ip)
 }
 
-fn gateway_addresses(network: &NodeNetworkConfig) -> impl Iterator<Item = IpAddr> + '_ {
+pub(super) fn gateway_addresses(network: &NodeNetworkConfig) -> impl Iterator<Item = IpAddr> + '_ {
     [
         network.gateway_ipv4.as_deref(),
         network.gateway_ipv6.as_deref(),
@@ -432,13 +432,7 @@ fn gateways(state: &AppState) -> Vec<Interval> {
     let nodes = state.nodes.read().expect("nodes poisoned");
     nodes
         .values()
-        .flat_map(|n| {
-            [
-                &n.network,
-                n.network_override.as_ref().unwrap_or(&n.network),
-            ]
-        })
-        .flat_map(gateway_addresses)
+        .flat_map(Node::reserved_gateways)
         .map(|ip| {
             let (family, n) = ip_value(ip);
             Interval {

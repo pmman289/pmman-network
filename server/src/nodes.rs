@@ -1,6 +1,11 @@
 //! Physical node registration, operator settings and client access entries.
 use super::*;
 use db::{hashed_node_token, node_token_hash};
+#[path = "gateway_reservations.rs"]
+mod gateway_reservations;
+#[path = "gateway_transition.rs"]
+mod gateway_transition;
+use gateway_transition::{GatewayTransition, GATEWAY_PROTOCOL};
 
 fn default_true() -> bool {
     true
@@ -35,6 +40,10 @@ pub(super) struct Node {
     pub(super) network: NodeNetworkConfig,
     #[serde(default)]
     pub(super) network_override: Option<NodeNetworkConfig>,
+    #[serde(default)]
+    pub(super) gateway_protocol: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) gateway_transition: Option<GatewayTransition>,
     #[serde(skip)]
     pub(super) applied: Vec<AppliedNodePeer>,
     #[serde(skip)]
@@ -129,11 +138,14 @@ pub(super) struct ClientNodeEntrySummary {
     pub(super) registered: bool,
     pub(super) resource_version: Option<String>,
     pub(super) desired_resource_version: Option<String>,
-    pub(super) network: NodeNetworkConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) network: Option<NodeNetworkConfig>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct NodeRegistrationRequest {
+    #[serde(default)]
+    pub(super) gateway_protocol: u8,
     pub(super) node_id: String,
     pub(super) name: String,
     pub(super) wireguard_endpoint: String,
@@ -150,6 +162,10 @@ pub(super) struct NodeRegistrationRequest {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct NodeSummary {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) pending_gateway_addresses: Vec<IpAddr>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) gateway_upgrade_required: bool,
     pub(super) rate_limit: NodeRateLimit,
     pub(super) node_id: String,
     pub(super) name: String,
@@ -188,6 +204,8 @@ pub(super) struct NodeBirdConfigResponse {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct NodeHeartbeatResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) gateway_transition: Option<GatewayTransition>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) cleanup_only: bool,
     #[serde(default)]
@@ -243,6 +261,8 @@ pub(super) struct NodeSyncError {
 
 #[derive(Default, Deserialize)]
 pub(super) struct NodeHeartbeatRequest {
+    #[serde(default)]
+    pub(super) applied_gateway_transition: Option<Uuid>,
     #[serde(default)]
     pub(super) cleanup_only: bool,
     #[serde(default)]
@@ -327,7 +347,7 @@ pub(super) fn node_is_healthy(node: &Node) -> bool {
 }
 
 pub(super) fn node_is_connectable(node: &Node) -> bool {
-    node.connectable && node_is_healthy(node)
+    node.connectable && node.gateway_transition.is_none() && node_is_healthy(node)
 }
 
 fn access_entries_for_node(state: &AppState, node: &Node) -> Vec<NodeAccessEntry> {
@@ -347,11 +367,32 @@ fn access_entries_for_node(state: &AppState, node: &Node) -> Vec<NodeAccessEntry
     }
 }
 
+/// Only copy data used by this connection. In particular, the node's peer
+/// reports and legacy split tables are never needed for a built-in client.
+pub(super) struct ConnectionNode {
+    pub(super) node_id: String,
+    pub(super) gateway: GatewayConfig,
+    pub(super) rate_limit: NodeRateLimit,
+    pub(super) network: NodeNetworkConfig,
+}
+
+impl ConnectionNode {
+    pub(super) fn snapshot(node: &Node, compact: bool) -> Self {
+        Self {
+            node_id: node.node_id.clone(),
+            gateway: gateway_for_node(node),
+            rate_limit: node.rate_limit,
+            network: network_view(node, compact),
+        }
+    }
+}
+
 pub(super) fn resolve_client_entry(
     state: &AppState,
     entry_id: Option<&str>,
     legacy_node_id: Option<&str>,
-) -> Result<(Node, NodeAccessEntry), String> {
+    compact: bool,
+) -> Result<(ConnectionNode, NodeAccessEntry), String> {
     let nodes = state.nodes.read().expect("node registry poisoned");
     let entries = state
         .node_access_entries
@@ -363,13 +404,10 @@ pub(super) fn resolve_client_entry(
         legacy_node_id.and_then(|id| entries.values().find(|entry| entry.entry_id == id).cloned())
     };
     let (node, entry) = if let Some(entry) = entry {
-        let node = nodes
-            .get(&entry.node_id)
-            .cloned()
-            .ok_or("所属物理节点不存在")?;
+        let node = nodes.get(&entry.node_id).ok_or("所属物理节点不存在")?;
         (node, entry)
     } else if let Some(node_id) = legacy_node_id {
-        let node = nodes.get(node_id).cloned().ok_or("所选节点不存在")?;
+        let node = nodes.get(node_id).ok_or("所选节点不存在")?;
         let mut node_entries: Vec<_> = entries
             .values()
             .filter(|entry| entry.node_id == node.node_id)
@@ -379,7 +417,7 @@ pub(super) fn resolve_client_entry(
             && !node.wireguard_endpoint.is_empty()
             && !node.probe_endpoint.is_empty()
         {
-            node_entries.push(default_access_entry(&node));
+            node_entries.push(default_access_entry(node));
         }
         let entry = node_entries
             .iter()
@@ -391,14 +429,21 @@ pub(super) fn resolve_client_entry(
     } else {
         return Err("必须指定接入入口".into());
     };
-    if !entry.enabled || !node_is_connectable(&node) {
+    if node.gateway_transition.is_some() {
+        return Err(node.gateway_wait_message().into());
+    }
+    if !entry.enabled || !node_is_connectable(node) {
         return Err("所选接入入口已禁用或物理节点离线，请刷新节点列表".into());
     }
-    Ok((node, entry))
+    Ok((ConnectionNode::snapshot(node, compact), entry))
 }
 
 fn node_summary(node: &Node) -> NodeSummary {
     NodeSummary {
+        pending_gateway_addresses: node.pending_gateways().to_vec(),
+        gateway_upgrade_required: node.registered
+            && node.gateway_transition.is_some()
+            && node.gateway_protocol != GATEWAY_PROTOCOL,
         rate_limit: node.rate_limit,
         node_id: node.node_id.clone(),
         name: node.name.clone(),
@@ -517,10 +562,38 @@ pub(super) fn node_bird_config(node: &Node) -> NodeBirdConfigResponse {
 }
 
 pub(super) fn node_network(node: &Node) -> NodeNetworkConfig {
-    let mut network = node
-        .network_override
-        .clone()
-        .unwrap_or_else(|| node.network.clone());
+    network_view(node, false)
+}
+
+fn compact_requested(headers: &HeaderMap) -> bool {
+    headers
+        .get(pmman_protocol::control::NETWORK_VIEW_HEADER)
+        .is_some_and(|v| v == pmman_protocol::control::COMPACT_NETWORK_VIEW)
+}
+
+fn network_view(node: &Node, compact: bool) -> NodeNetworkConfig {
+    let original = node.network_override.as_ref().unwrap_or(&node.network);
+    let mut network = if compact {
+        // Do not clone up to 200,000 legacy route strings on every poll.
+        NodeNetworkConfig {
+            ipv4_split_routes: None,
+            ipv6_split_routes: None,
+            dns_servers: original.dns_servers.clone(),
+            pmmandns_upstreams: original.pmmandns_upstreams.clone(),
+            pmmandns_domestic_upstreams: original.pmmandns_domestic_upstreams.clone(),
+            pmmandns_foreign_upstreams: original.pmmandns_foreign_upstreams.clone(),
+            pmmandns_domestic_rules: original.pmmandns_domestic_rules.clone(),
+            pmmandns_foreign_rules: original.pmmandns_foreign_rules.clone(),
+            pmmandns_default_group: original.pmmandns_default_group.clone(),
+            pmmandns_rules: original.pmmandns_rules.clone(),
+            pmmandns_geosite: original.pmmandns_geosite.clone(),
+            pmmandns_geosite_enabled: original.pmmandns_geosite_enabled,
+            gateway_ipv4: original.gateway_ipv4.clone(),
+            gateway_ipv6: original.gateway_ipv6.clone(),
+        }
+    } else {
+        original.clone()
+    };
     network.apply_managed_dns_defaults();
     if network.dns_servers.is_empty() && pmmandns_enabled(&network) {
         network.dns_servers = [
@@ -629,11 +702,33 @@ fn require_node(
     }
 }
 
+/// Keep transient node failures small. Only actionable, authenticated
+/// conflicts carry a public message. Credentials and internal errors never do.
+pub(super) enum NodeRequestError {
+    Status(StatusCode),
+    Conflict(String),
+}
+
+impl From<StatusCode> for NodeRequestError {
+    fn from(status: StatusCode) -> Self {
+        Self::Status(status)
+    }
+}
+
+impl IntoResponse for NodeRequestError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Status(status) => status.into_response(),
+            Self::Conflict(message) => release_error(StatusCode::CONFLICT, message).into_response(),
+        }
+    }
+}
+
 pub(super) async fn register_node(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(mut input): Json<NodeRegistrationRequest>,
-) -> Result<Json<NodeSummary>, StatusCode> {
+) -> Result<Response, NodeRequestError> {
     let token = node_token_from_headers(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
     if (input.node_id != "legacy" && !valid_node_id(&input.node_id))
         || input.name.trim().is_empty()
@@ -652,7 +747,7 @@ pub(super) async fn register_node(
             .as_deref()
             .is_some_and(|v| validate_route_table(v).is_err())
     {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
     let devices = state.devices.read().expect("device registry poisoned");
     let reservations = address_pools::GatewayReservations::read(&state);
@@ -662,22 +757,51 @@ pub(super) async fn register_node(
         .cloned()
         .ok_or(StatusCode::UNAUTHORIZED)?;
     if !existing.enabled || !valid_node_token(&existing, &token) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(StatusCode::UNAUTHORIZED.into());
     }
     let wireguard_interface =
         validate_optional_linux_interface(input.wireguard_interface.as_deref())
             .map_err(|_| StatusCode::BAD_REQUEST)?
             .or(existing.wireguard_interface.clone());
+    // A clean inventory from another link cannot prove that the previous
+    // link has dropped its gateways.
+    if existing.registered
+        && existing.wireguard_interface.is_some()
+        && existing.wireguard_interface != wireguard_interface
+        && existing.reserved_gateways().next().is_some()
+    {
+        return Err(StatusCode::CONFLICT.into());
+    }
     // A restarted node may still report its pre-update network. Only an
     // unconfigured node is authoritative for its own network.
-    let configured_network = if let Some(network) = &existing.network_override {
-        network.clone()
+    let (configured_network, gateway_transition) = if let Some(network) = &existing.network_override
+    {
+        // Legacy nodes pre-install bootstrap addresses even on a failed or
+        // disabled registration. Also cover the first upgrade of such a node.
+        // Version 1 waits for authorization, so future registrations must not
+        // reserve a stale bootstrap address that has already been released.
+        let legacy = input.gateway_protocol != GATEWAY_PROTOCOL
+            || (existing.registered && existing.gateway_protocol == 0);
+        // Upgrading agents never install the bootstrap. Allow removal of
+        // a historical stale address even if it was prematurely reassigned.
+        if input.gateway_protocol != GATEWAY_PROTOCOL {
+            reservations
+                .check(&devices, Some(&existing), &input.network)
+                .map_err(|_| StatusCode::CONFLICT)?;
+        }
+        let transition = existing
+            .plan_gateways(&devices, network, legacy.then_some(&input))
+            .map_err(NodeRequestError::Conflict)?;
+        (network.clone(), transition)
     } else {
         prepare_node_network(&mut input.network).map_err(|_| StatusCode::BAD_REQUEST)?;
         reservations
             .check(&devices, Some(&existing), &input.network)
             .map_err(|_| StatusCode::CONFLICT)?;
-        input.network
+        let transition = existing
+            .plan_gateways(&devices, &input.network, None)
+            .map_err(NodeRequestError::Conflict)?;
+        (input.network, transition)
     };
     let wireguard_endpoint = existing
         .wireguard_endpoint_override
@@ -688,9 +812,9 @@ pub(super) async fn register_node(
         .clone()
         .unwrap_or_else(|| input.probe_endpoint.clone());
     if !endpoints_use_distinct_ports(&wireguard_endpoint, &probe_endpoint) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
-    let node = Node {
+    let mut node = Node {
         rate_limit: existing.rate_limit,
         resource_version: existing.resource_version,
         desired_resource_version: existing.desired_resource_version,
@@ -700,6 +824,8 @@ pub(super) async fn register_node(
         probe_endpoint,
         network: configured_network,
         network_override: existing.network_override,
+        gateway_protocol: input.gateway_protocol,
+        gateway_transition,
         applied: Vec::new(),
         sync_errors: Vec::new(),
         applied_route_table: None,
@@ -727,7 +853,9 @@ pub(super) async fn register_node(
         region_override: existing.region_override,
         server_public_key_override: None,
     };
-    let summary = node_summary(&node);
+    node.invalidate_gateway_ack();
+    let minimal = headers.get("prefer").is_some_and(|v| v == "return=minimal");
+    let summary = (!minimal).then(|| node_summary(&node));
     let mut entries = state
         .node_access_entries
         .write()
@@ -743,7 +871,19 @@ pub(super) async fn register_node(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     *nodes = next;
     *entries = next_entries;
-    Ok(Json(summary))
+    drop(entries);
+    drop(nodes);
+    drop(reservations);
+    drop(devices);
+    if let Some(summary) = summary {
+        Ok(Json(summary).into_response())
+    } else {
+        Ok((
+            StatusCode::NO_CONTENT,
+            [("preference-applied", "return=minimal")],
+        )
+            .into_response())
+    }
 }
 
 pub(super) fn valid_node_id(value: &str) -> bool {
@@ -758,7 +898,7 @@ pub(super) fn valid_node_id(value: &str) -> bool {
 pub(super) fn validate_node_network(network: &NodeNetworkConfig) -> Result<(), String> {
     pmman_protocol::dns::node_policy(network)?;
     if let Some(routes) = &network.ipv4_split_routes {
-        if routes.len() > 100_000 {
+        if routes.len() > pmman_protocol::control::MAX_SPLIT_ROUTES_PER_FAMILY {
             return Err("IPv4 分流表过大".into());
         }
         for route in routes {
@@ -766,7 +906,7 @@ pub(super) fn validate_node_network(network: &NodeNetworkConfig) -> Result<(), S
         }
     }
     if let Some(routes) = &network.ipv6_split_routes {
-        if routes.len() > 100_000 {
+        if routes.len() > pmman_protocol::control::MAX_SPLIT_ROUTES_PER_FAMILY {
             return Err("IPv6 分流表过大".into());
         }
         for route in routes {
@@ -1082,6 +1222,8 @@ pub(super) fn pending_node(
         probe_endpoint: String::new(),
         network: input.network,
         network_override: None,
+        gateway_protocol: 0,
+        gateway_transition: None,
         applied: Vec::new(),
         sync_errors: Vec::new(),
         applied_route_table: None,
@@ -1203,20 +1345,34 @@ pub(super) async fn list_client_nodes(
     headers: HeaderMap,
 ) -> Result<(HeaderMap, Json<Vec<ClientNodeEntrySummary>>), StatusCode> {
     let caller = authenticate(&state, &headers)?;
-    let physical_nodes: Vec<_> = state
-        .nodes
+    let compact = compact_requested(&headers);
+    let physical_nodes = state.nodes.read().expect("node registry poisoned");
+    let entries = state
+        .node_access_entries
         .read()
-        .expect("node registry poisoned")
+        .expect("access entry registry poisoned");
+    let mut grouped: HashMap<&str, Vec<NodeAccessEntry>> = HashMap::new();
+    for entry in entries.values() {
+        // An explicit set with no enabled entries is different from a legacy
+        // physical node with no set, for which we supply the default entry.
+        let group = grouped.entry(&entry.node_id).or_default();
+        if entry.enabled {
+            group.push(entry.clone());
+        }
+    }
+    let mut result = Vec::new();
+    for node in physical_nodes
         .values()
         .filter(|node| node_is_connectable(node))
-        .cloned()
-        .collect();
-    let mut result = Vec::new();
-    for node in physical_nodes {
-        for entry in access_entries_for_node(&state, &node)
-            .into_iter()
-            .filter(|entry| entry.enabled)
-        {
+    {
+        let selected = grouped.remove(node.node_id.as_str()).unwrap_or_else(|| {
+            if node.wireguard_endpoint.is_empty() || node.probe_endpoint.is_empty() {
+                Vec::new()
+            } else {
+                vec![default_access_entry(node)]
+            }
+        });
+        for entry in selected {
             result.push(ClientNodeEntrySummary {
                 entry_id: entry.entry_id.clone(),
                 // Compatibility alias: new clients use entry_id, old clients
@@ -1229,7 +1385,7 @@ pub(super) async fn list_client_nodes(
                 probe_endpoint: entry.probe_endpoint,
                 probe_mode: entry.probe_mode,
                 healthy: true,
-                node_healthy: node_is_healthy(&node),
+                node_healthy: true,
                 latency_ms: None,
                 sort_order: entry.sort_order,
                 rate_limit: node.rate_limit,
@@ -1242,10 +1398,13 @@ pub(super) async fn list_client_nodes(
                 registered: node.registered,
                 resource_version: node.resource_version.clone(),
                 desired_resource_version: node.desired_resource_version.clone(),
-                network: node_network(&node),
+                network: (!compact).then(|| node_network(node)),
             });
         }
     }
+    drop(grouped);
+    drop(entries);
+    drop(physical_nodes);
     result.sort_by(|left, right| {
         left.region
             .cmp(&right.region)
@@ -1271,7 +1430,7 @@ pub(super) async fn node_heartbeat(
     headers: HeaderMap,
     Path(node_id): Path<String>,
     body: axum::body::Bytes,
-) -> Result<Json<NodeHeartbeatResponse>, StatusCode> {
+) -> Result<Json<NodeHeartbeatResponse>, NodeRequestError> {
     let (source_enabled, managed_network) = require_node(&state, &headers, &node_id)?;
     let mut input: NodeHeartbeatRequest = if body.is_empty() {
         NodeHeartbeatRequest::default()
@@ -1288,7 +1447,7 @@ pub(super) async fn node_heartbeat(
             || !input.applied_port_forwards.is_empty()
             || !input.port_forward_errors.is_empty())
     {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
     let cleanup_only = !source_enabled || input.cleanup_only;
     if cleanup_only || managed_network {
@@ -1314,7 +1473,7 @@ pub(super) async fn node_heartbeat(
             .iter()
             .any(|id| id.is_empty() || id.len() > 256)
     {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
     if cleanup_only {
         input.applied_port_forwards.clear();
@@ -1335,7 +1494,7 @@ pub(super) async fn node_heartbeat(
             id.is_empty() || id.len() > 256 || v == 0 || v > i64::MAX as u64 || !reports.insert(id)
         })
     {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
     state
         .port_forward_store
@@ -1355,7 +1514,14 @@ pub(super) async fn node_heartbeat(
     // Take one coherent device/node snapshot, in the same order as disable
     // and connect. Never build a reply from several independently read nodes.
     let devices = state.devices.read().expect("device registry poisoned");
-    let (enabled, route_table, port_forward_snat_ipv4, mut network, desired_resource_version) = {
+    let (
+        enabled,
+        route_table,
+        port_forward_snat_ipv4,
+        mut network,
+        desired_resource_version,
+        gateway_transition,
+    ) = {
         let reservations = input
             .network
             .as_ref()
@@ -1363,18 +1529,31 @@ pub(super) async fn node_heartbeat(
         let mut nodes = state.nodes.write().expect("node registry poisoned");
         let node = nodes.get(&node_id).ok_or(StatusCode::UNAUTHORIZED)?;
         let enabled = node.enabled && !cleanup_only;
-        if let (Some(network), Some(reservations)) = (input.network, reservations) {
-            if enabled && node.network_override.is_none() && node.network != network {
+        let confirmed = enabled && node.confirms_gateway(&input);
+        let changed = input
+            .network
+            .zip(reservations.as_ref())
+            .filter(|(network, _)| {
+                enabled && node.network_override.is_none() && &node.network != network
+            });
+        if confirmed || changed.is_some() {
+            // Neither a failed write nor an ACK for the previous desired
+            // snapshot may release an address. Normal polls never write.
+            let mut next = nodes.clone();
+            let updated = next.get_mut(&node_id).expect("node disappeared");
+            if let Some((network, reservations)) = changed {
                 reservations
                     .check(&devices, Some(node), &network)
                     .map_err(|_| StatusCode::CONFLICT)?;
-                // Keep a self-reported gateway reserved across restarts, even
-                // before that node is online again. Unchanged polls never write.
-                let mut next = nodes.clone();
-                next.get_mut(&node_id).expect("node disappeared").network = network;
-                persist_nodes(&state, &next).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-                *nodes = next;
+                updated.gateway_transition = node
+                    .plan_gateways(&devices, &network, None)
+                    .map_err(NodeRequestError::Conflict)?;
+                updated.network = network;
+            } else {
+                updated.gateway_transition = None;
             }
+            persist_nodes(&state, &next).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            *nodes = next;
         }
         let node = nodes.get_mut(&node_id).expect("node disappeared");
         node.last_seen_at = Utc::now();
@@ -1393,11 +1572,12 @@ pub(super) async fn node_heartbeat(
             node.route_table.clone(),
             node.port_forward_snat_ipv4.clone(),
             if enabled {
-                node_network(node)
+                network_view(node, compact_requested(&headers))
             } else {
                 NodeNetworkConfig::default()
             },
             node.desired_resource_version.clone(),
+            node.gateway_transition.clone().filter(|_| enabled),
         )
     };
     let revoked = devices
@@ -1469,6 +1649,7 @@ pub(super) async fn node_heartbeat(
     revoked_forward_ids.dedup();
     Ok(Json(NodeHeartbeatResponse {
         cleanup_only: !enabled,
+        gateway_transition,
         relay_peers: if enabled {
             p2p::relay_peers(&state)
         } else {
@@ -1817,6 +1998,26 @@ pub(super) async fn update_node_settings(
             }),
         ));
     };
+    // Optional compare-and-set for an online bandwidth test. Check after
+    // taking the same write lock that publishes the new node snapshot.
+    let mut prior = headers.get_all("x-pmman-expected-node-rate").iter();
+    if let Some(value) = prior.next() {
+        let current = format!(
+            "{}:{}",
+            node.rate_limit.upload_mbps, node.rate_limit.download_mbps
+        );
+        if prior.next().is_some()
+            || !node.enabled
+            || !input.enabled
+            || input.rate_limit.is_none()
+            || value.as_bytes() != current.as_bytes()
+        {
+            return Err(release_error(
+                StatusCode::PRECONDITION_FAILED,
+                "节点限速或启用状态已变更，请刷新后重试",
+            ));
+        }
+    }
     let effective_wireguard_endpoint = input
         .wireguard_endpoint
         .as_deref()
@@ -1861,6 +2062,9 @@ pub(super) async fn update_node_settings(
         reservations
             .check(&devices, Some(node), &network)
             .map_err(|error| release_error(StatusCode::CONFLICT, error))?;
+        node.gateway_transition = node
+            .plan_gateways(&devices, &network, None)
+            .map_err(|error| release_error(StatusCode::CONFLICT, error))?;
         node.network = network.clone();
         node.network_override = Some(network);
     }
@@ -1877,9 +2081,16 @@ pub(super) async fn update_node_settings(
     let was_connectable = node.connectable;
     node.enabled = input.enabled;
     if was_enabled != node.enabled {
+        node.invalidate_gateway_ack();
         node.last_seen_at = DateTime::UNIX_EPOCH;
     }
     if let Some(connectable) = input.connectable {
+        if !was_connectable && connectable && node.gateway_transition.is_some() {
+            return Err(release_error(
+                StatusCode::CONFLICT,
+                node.gateway_wait_message(),
+            ));
+        }
         node.connectable = connectable;
     }
     let node_id = node.node_id.clone();

@@ -5,7 +5,13 @@ import { api } from '../../api/admin';
 import type { Node, NodeSettings } from '../../types';
 import { confirmAction, useMutation, messageOf } from '../../composables/useAdmin';
 import { validIP } from '../../utils/validation';
-import { routeTableRule, buildNetwork, checkIdentity, networkDraft } from '../../utils/nodeNetwork';
+import {
+  routeTableRule,
+  buildNetwork,
+  checkIdentity,
+  networkDraft,
+  replacesGateway,
+} from '../../utils/nodeNetwork';
 import NetworkFields from './NetworkFields.vue';
 import AccessEntries from './AccessEntries.vue';
 import BirdConfig from './BirdConfig.vue';
@@ -50,11 +56,18 @@ async function save() {
       throw new Error('SNAT 源地址应为单个 IPv4 地址');
     if (!Number.isInteger(form.uploadMbps) || !Number.isInteger(form.downloadMbps))
       throw new Error('上下行限速需使用整数，0 为不限速');
-    if (JSON.stringify(network.value) !== JSON.stringify(networkDraft(node.network)))
-      next.network = buildNetwork(network.value, node.network);
   } catch (cause) {
     failure.value = messageOf(cause);
     return;
+  }
+  if (JSON.stringify(network.value) !== JSON.stringify(networkDraft(node.network))) {
+    try {
+      next.network = buildNetwork(network.value, node.network);
+    } catch (cause) {
+      active.value = 'network';
+      failure.value = messageOf(cause);
+      return;
+    }
   }
   const impacts = [];
   if (node.enabled && !next.enabled) impacts.push('停用节点将撤销活动连接并停止公网入口。');
@@ -64,7 +77,11 @@ async function save() {
     impacts.push('返回路由表变更将迁移客户端主机路由，请先核对网络配置。');
   if (node.name !== next.name || (node.region ?? '') !== next.region)
     impacts.push('名称或区域变化将影响节点识别。');
-  if (next.network) impacts.push('网关或 DNS 更改将影响新的客户端连接。');
+  if (next.network && replacesGateway(node.network, next.network))
+    impacts.push(
+      '网关迁移期间将暂停新连接。若有活动设备，请先单独关闭“允许客户端连接”并保存，完成迁移后再开放接入。',
+    );
+  else if (next.network) impacts.push('网关或 DNS 更改将影响新的客户端连接。');
   if (
     node.rateLimit.uploadMbps !== form.uploadMbps ||
     node.rateLimit.downloadMbps !== form.downloadMbps
@@ -92,6 +109,18 @@ async function save() {
     @close="emit('close')"
   >
     <el-alert v-if="failure" type="error" :title="failure" :closable="false" role="alert" />
+    <el-alert
+      v-if="node.pendingGatewayAddresses?.length"
+      :title="
+        node.gatewayUpgradeRequired ? '旧版节点需要升级才能确认网关迁移' : '网关迁移中，暂停新连接'
+      "
+      type="warning"
+      :closable="false"
+      show-icon
+    >
+      <template v-if="node.gatewayUpgradeRequired">请在节点列表中使用“一键更新”升级节点。</template>
+      请保持节点服务启用，刷新节点列表确认迁移完成后再开放接入。
+    </el-alert>
     <el-tabs v-model="active">
       <el-tab-pane name="basic" label="基础信息">
         <el-form
@@ -145,7 +174,10 @@ async function save() {
             <div class="form-help">停用会撤销该节点上的活动连接，端口转发入口也会停止。</div>
           </el-form-item>
           <el-form-item label="允许客户端连接">
-            <el-switch v-model="form.connectable" />
+            <el-switch
+              v-model="form.connectable"
+              :disabled="!node.connectable && !!node.pendingGatewayAddresses?.length"
+            />
             <div class="form-help">关闭会撤销现有连接，节点可继续作为公网转发入口。</div>
           </el-form-item>
         </el-form>
@@ -155,7 +187,10 @@ async function save() {
       </el-tab-pane>
       <el-tab-pane name="network" label="网络与 DNS" lazy>
         <el-form label-position="top" :disabled="saving" @submit.prevent="save"
-          ><NetworkFields v-model="network"
+          ><NetworkFields
+            v-model="network"
+            :original="node.network"
+            :pending-addresses="node.pendingGatewayAddresses"
         /></el-form>
       </el-tab-pane>
       <el-tab-pane name="rates" label="路由与限速">

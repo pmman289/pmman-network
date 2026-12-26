@@ -1,10 +1,15 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
+import type { NodeNetworkConfig } from '../../types';
 import { api } from '../../api/admin';
 import { useRead } from '../../composables/useAdmin';
 import GeositeDialog from '../GeositeDialog.vue';
 import { needsGeosite, type NetworkDraft } from '../../utils/nodeNetwork';
-defineProps<{ enrolling?: boolean }>();
+defineProps<{
+  enrolling?: boolean;
+  original?: NodeNetworkConfig;
+  pendingAddresses?: string[];
+}>();
 const form = defineModel<NetworkDraft>({ required: true });
 const { data: geosite, error, loading, refresh } = useRead(api.geosite);
 const needsResource = computed(() => needsGeosite(form.value));
@@ -28,13 +33,27 @@ watch(manage, (open) => {
 });
 </script>
 <template>
+  <el-alert
+    v-if="pendingAddresses?.length"
+    type="warning"
+    title="旧网关地址仍在保留中"
+    :closable="false"
+    show-icon
+  >
+    <p>{{ pendingAddresses.join('、') }}</p>
+    节点确认新地址生效且旧地址已移除后，主控才会释放这些地址。如长期未确认，请检查节点是否已启用、在线并已升级。
+  </el-alert>
   <div class="form-grid">
-    <el-form-item label="IPv4 网关地址（CIDR）" :required="enrolling"
+    <el-form-item label="IPv4 网关地址（CIDR）" :required="enrolling || !!original?.gateway_ipv4"
       ><el-input v-model="form.gateway_ipv4" placeholder="10.99.0.1/24"
     /></el-form-item>
-    <el-form-item label="IPv6 网关地址（CIDR）" :required="enrolling"
+    <el-form-item label="IPv6 网关地址（CIDR）" :required="enrolling || !!original?.gateway_ipv6"
       ><el-input v-model="form.gateway_ipv6" placeholder="fd99:1000::1/64"
     /></el-form-item>
+  </div>
+  <div v-if="original?.gateway_ipv4 || original?.gateway_ipv6" class="form-help">
+    已配置的网关不能直接清空。改址前请在“基础信息”中关闭“允许客户端连接”并单独保存，撤销现有连接。然后填写同一地址族的新地址，同步修改
+    DNS 监听地址或将其留空。待节点确认旧地址已回收，再开放接入。
   </div>
   <el-form-item label="DNS 监听地址">
     <el-input v-model="form.dns_servers" placeholder="例如 10.99.0.1, fd99:1000::1" />

@@ -4,6 +4,13 @@ use super::*;
 #[path = "poll_tests.rs"]
 mod poll_tests;
 
+#[cfg(unix)]
+#[path = "gateway_address_tests.rs"]
+mod gateway_address_tests;
+#[cfg(unix)]
+#[path = "route_recovery_tests.rs"]
+mod route_recovery;
+
 #[test]
 fn master_http_is_limited_to_loopback_development_addresses() {
     assert!(validate_master_url("https://network.pmman.tech").is_ok());
@@ -66,7 +73,18 @@ fi
                 r#"#!/bin/sh
 d=${0%/*}
 printf '%s\n' "$*" >> "$d/ip-log"
-    if [ "$1" = -j ]; then
+    if [ "$1" = -N ]; then
+        [ ! -f "$d/fail-inventory" ] || exit 98
+        shift
+    fi
+    if [ "$*" = "-j address show dev pmman-test" ]; then
+        [ ! -f "$d/fail-address-list" ] || exit 98
+        if [ -f "$d/bad-address-list" ]; then cat "$d/bad-address-list"; exit; fi
+        touch "$d/addresses"
+        printf '[{"ifname":"pmman-test","addr_info":['
+        awk -F/ 'NF==2 {printf "%s{\"local\":\"%s\",\"prefixlen\":%s}",sep,$1,$2; sep=","}' "$d/addresses"
+        printf ']}]\n'
+    elif [ "$1" = -j ]; then
         if [ "$3" = address ]; then
             if [ "$2" = -4 ]; then echo '[{"ifname":"eth0","addr_info":[{"local":"192.0.2.10","scope":"global"}]}]'; else echo '[{"ifname":"eth0","addr_info":[{"local":"2001:db8::10","scope":"global"}]}]'; fi
         elif [ "$3" = rule ] && [ -f "$d/rule-json" ]; then cat "$d/rule-json"
@@ -81,12 +99,16 @@ printf '%s\n' "$*" >> "$d/ip-log"
             set) printf '%s\n' "$5" > "$d/link-state" ;;
         esac
     elif { [ "$1" = -4 ] || [ "$1" = -6 ]; } && [ "$2" = address ]; then
-        # Address reconciliation is intentionally accepted by the fixture so
-        # quarantine tests cover the real node's address re-application path.
         if [ "$3" = show ]; then
             if [ "$1" = -4 ]; then echo '2: eth0    inet 192.0.2.10/24 scope global'; else echo '2: eth0    inet6 2001:db8::10/64 scope global'; fi
         else
-            exit 0
+            [ "$5" = dev ] && [ "$6" = pmman-test ] || exit 97
+            [ ! -f "$d/fail-address-$3" ] || exit 98
+            [ ! -f "$d/skip-address-$3" ] || exit 0
+            touch "$d/addresses"
+            awk -v cidr="$4" '$0 != cidr' "$d/addresses" > "$d/addresses.next"
+            if [ "$3" = replace ]; then printf '%s\n' "$4" >> "$d/addresses.next"; fi
+            mv "$d/addresses.next" "$d/addresses"
         fi
     elif { [ "$1" = -4 ] || [ "$1" = -6 ]; } && [ "$2" = route ] && [ "$3" = get ]; then
         if [ "$1" = -4 ]; then echo '1.1.1.1 via 192.0.2.1 dev eth0 src 192.0.2.10'; else echo '2001:4860:4860::8888 via 2001:db8::1 dev eth0 src 2001:db8::10'; fi
@@ -95,9 +117,13 @@ printf '%s\n' "$*" >> "$d/ip-log"
     elif { [ "$1" = -4 ] || [ "$1" = -6 ]; } && [ "$2" = route ] && { [ "$4" = default ] || [ "$4" = unreachable ]; }; then
         [ ! -f "$d/fail-routing" ] || exit 98
     elif { [ "$1" = -4 ] || [ "$1" = -6 ]; } && [ "$2" = rule ]; then
-        [ "$5" = 10000 ] && [ "$9" = 51820 ] || exit 97
+        [ "$5" = 10000 ] || exit 97
+        case "$9" in 51820|51821|ospf_return) ;; *) exit 97;; esac
+        if [ "$3" = del ] && [ -f "$d/fail-rule" ]; then echo 'mock policy failure' >&2; exit 1; fi
+        if [ "$3" = add ] && [ "$1" = -6 ] && [ -f "$d/fail-install" ]; then echo 'mock install failure' >&2; exit 1; fi
     else
-        [ "$6" = pmman-test ] && [ "$8" = 51820 ] || exit 97
+        [ "$6" = pmman-test ] || exit 97
+        case "$8" in 51820|51821|ospf_return) ;; *) exit 97;; esac
         if [ "$3" = del ] && [ -f "$d/fail-route" ]; then echo 'mock route failure' >&2; exit 1; fi
         if [ "$3" = del ] && [ -f "$d/missing-route" ]; then echo 'RTNETLINK answers: No such process' >&2; exit 2; fi
         if [ "$3" = replace ] && [ "$(cat "$d/link-state" 2>/dev/null)" = down ]; then echo 'Error: Device for nexthop is not up.' >&2; exit 2; fi
@@ -134,6 +160,7 @@ fi
             private_key_path: path.join("private.key").to_string_lossy().into_owned(),
             ipv4_address: Some("10.88.0.1/24".into()),
             ipv6_address: Some("fd88:1000::1/64".into()),
+            bootstrap_addresses: Vec::new(),
             listen_port: 51830,
             server_public_key: "test".into(),
             wg_binary: wg.to_str().unwrap().into(),
@@ -172,6 +199,7 @@ fi
     }
     fn heartbeat(&self, key: &str) -> NodeHeartbeatResponse {
         NodeHeartbeatResponse {
+            gateway_transition: None,
             cleanup_only: false,
             route_table: Some("51820".into()),
             network: NodeNetworkConfig::default(),
@@ -848,19 +876,50 @@ fn empty_optional_split_route_file_is_treated_as_unconfigured() {
 
 #[test]
 fn repeated_heartbeat_reads_kernel_and_only_repairs_changed_routes() {
+    verify_stable_heartbeat(false);
+}
+
+#[test]
+fn bare_master_addresses_do_not_reset_the_peer_or_its_routes_on_each_poll() {
+    verify_stable_heartbeat(true);
+}
+
+fn verify_stable_heartbeat(bare: bool) {
     let f = KernelFixture::new();
-    let snapshot = || f.heartbeat("old-key");
+    let snapshot = || {
+        let mut next = f.heartbeat("old-key");
+        if bare {
+            next.active[0].ipv4 = "10.88.0.10".into();
+            next.active[0].ipv6 = "fd88:1000::a".into();
+        }
+        next
+    };
     accept_heartbeat(&f.state, &f.relay, snapshot());
     fs::write(
         f.path.join("route-json"),
-        r#"[{"dst":"10.88.0.10","flags":[]},{"dst":"fd88:1000::a","flags":[]}]"#,
+        r#"[{"dst":"10.88.0.10","dev":"pmman-test","protocol":"243","flags":[]},{"dst":"fd88:1000::a","dev":"pmman-test","protocol":"243","flags":[]}]"#,
     )
     .unwrap();
-    fs::write(f.path.join("rule-json"),r#"[{"priority":10000,"src":"all","dst":"10.88.0.10","table":"51820"},{"priority":10000,"src":"all","dst":"fd88:1000::a","table":"51820"}]"#).unwrap();
+    fs::write(f.path.join("rule-json"),r#"[{"priority":10000,"src":"all","dst":"10.88.0.10","table":"51820","protocol":"243"},{"priority":10000,"src":"all","dst":"fd88:1000::a","table":"51820","protocol":"243"}]"#).unwrap();
     let writes = || f.read("wg-log").matches("peer old-key allowed-ips").count();
     assert_eq!(writes(), 1);
-    accept_heartbeat(&f.state, &f.relay, snapshot());
-    assert_eq!(writes(), 1);
+    let initial = f.read("ip-log").len();
+    for _ in 0..3 {
+        accept_heartbeat(&f.state, &f.relay, snapshot());
+        assert_eq!(writes(), 1);
+    }
+    assert!(!f.read("wg-log").contains("peer old-key remove"));
+    let logged = f.read("ip-log");
+    for mutation in [
+        "rule add priority 10000",
+        "rule del priority 10000",
+        "route replace 10.88.0.10",
+        "route del 10.88.0.10",
+        "route replace fd88:1000::a",
+        "route del fd88:1000::a",
+    ] {
+        assert!(!logged[initial..].contains(mutation), "{mutation}");
+    }
     assert_eq!(
         f.state.authorization.lock().unwrap().report.applied.len(),
         1
@@ -876,7 +935,8 @@ fn invalid_gateway_pair_and_stale_response_cannot_change_configuration() {
     h.network.gateway_ipv4 = Some("10.9.0.1/24".into());
     h.network.gateway_ipv6 = Some("10.9.0.1/24".into());
     assert!(
-        apply_master_gateway_addresses(&mut f.state.config.write().unwrap(), &h.network).is_err()
+        apply_master_gateway_addresses(&mut f.state.config.write().unwrap(), &h.network, None)
+            .is_err()
     );
     assert_eq!(
         f.state.config.read().unwrap().ipv4_address.as_deref(),

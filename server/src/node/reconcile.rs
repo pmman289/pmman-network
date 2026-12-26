@@ -1,6 +1,80 @@
 //! Serialize changes to the active kernel peers and their authorization lease.
-use super::inventory::{exact_peer, wg_addresses, ReturnInventory};
+use super::inventory::{exact_peer, kernel_peers, wg_addresses, ReturnInventory, RouteJournal};
 use super::*;
+
+/// Record ownership before revoking keys, including on the first upgrade
+/// from a version that recorded return hosts only in WireGuard.
+fn prepare_peers(
+    config: &mut NodeConfig,
+    heartbeat: &NodeHeartbeatResponse,
+    peers: &mut HashMap<Uuid, PeerState>,
+    pending: &mut HashMap<String, PeerState>,
+) -> Result<(HashMap<String, String>, ReturnInventory), String> {
+    let mut installed = kernel_peers(config)?;
+    let mut journal = RouteJournal::open(config, &installed)?;
+    let desired: HashMap<_, _> = heartbeat
+        .active
+        .iter()
+        .map(|peer| {
+            (
+                peer.public_key.as_str(),
+                PeerState {
+                    public_key: peer.public_key.clone(),
+                    ipv4: peer.ipv4.clone(),
+                    ipv6: peer.ipv6.clone(),
+                    config_version: peer.config_version,
+                },
+            )
+        })
+        .collect();
+    let mut failure = None;
+    // A changed address on a retained key is a revocation too. Keep only
+    // exact, non-pending peers as evidence of an unchanged return path.
+    installed.retain(|key, ips| {
+        if !pending.contains_key(key)
+            && desired
+                .get(key.as_str())
+                .is_some_and(|peer| exact_peer(ips, peer))
+        {
+            return true;
+        }
+        pending.entry(key.clone()).or_insert_with(|| PeerState {
+            public_key: key.clone(),
+            ipv4: wg_addresses(ips)
+                .find(|ip| !ip.contains(':'))
+                .unwrap_or_default()
+                .into(),
+            ipv6: wg_addresses(ips)
+                .find(|ip| ip.contains(':'))
+                .unwrap_or_default()
+                .into(),
+            config_version: 0,
+        });
+        if let Err(error) = remove_gateway_peer(config, key) {
+            failure = Some(format!("WireGuard peer removal: {error}"));
+        }
+        false
+    });
+    // A route deletion failure must never keep a revoked key authorized.
+    // Conversely, a failed key removal does not stop return-path withdrawal.
+    // Pin the local commands and journal to one physical table. A revoked
+    // snapshot can always drain recorded IDs even after an alias disappears.
+    let target = if heartbeat.active.is_empty() {
+        None
+    } else {
+        RouteJournal::physical_table(config, heartbeat.route_table.as_deref())?
+    };
+    journal.withdraw(config, target.as_deref(), &installed)?;
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    pending.clear();
+    let active: HashSet<_> = heartbeat.active.iter().map(|peer| peer.device_id).collect();
+    peers.retain(|id, peer| active.contains(id) && installed.contains_key(&peer.public_key));
+    config.route_table = target;
+    let inventory = journal.prepare(config, &heartbeat.active)?;
+    Ok((installed, inventory))
+}
 
 pub(super) fn reconcile(
     state: &NodeState,
@@ -21,100 +95,18 @@ pub(super) fn reconcile(
     let mut config = live_config.clone();
     config.command_deadline = Some(deadline);
     let mut peers = state.peers.write().expect("node peer registry poisoned");
-    let desired_keys: HashSet<_> = heartbeat
-        .active
-        .iter()
-        .map(|peer| peer.public_key.clone())
-        .collect();
-    // The interface belongs exclusively to this node. Reconcile kernel peers as
-    // well as memory so old leases cannot survive either process restarting.
-    let mut cleanup_error = None;
-    let mut installed = HashMap::new();
-    pending_cleanup.retain(|_, peer| match remove_peer(&config, peer) {
-        Ok(()) => false,
+    let outcome = prepare_peers(&mut config, &heartbeat, &mut peers, pending_cleanup);
+    let (installed, inventory, cleanup_error) = match outcome {
+        Ok((installed, inventory)) => {
+            live_config.route_table = heartbeat.route_table;
+            (installed, inventory, None)
+        }
         Err(error) => {
-            cleanup_error = Some(error);
-            true
+            eprintln!("node peer cleanup incomplete: {error}");
+            (HashMap::new(), ReturnInventory::default(), Some(error))
         }
-    });
-    match kernel_output(
-        Command::new(&config.wg_binary).args(["show", &config.interface, "allowed-ips"]),
-        config.command_deadline,
-    ) {
-        Ok(output) if output.status.success() => {
-            for line in String::from_utf8_lossy(&output.stdout).lines() {
-                let Some((key, addresses)) = line.split_once('\t') else {
-                    continue;
-                };
-                if desired_keys.contains(key) {
-                    installed.insert(key.to_owned(), addresses.to_owned());
-                    continue;
-                }
-                let addresses: Vec<_> = wg_addresses(addresses).collect();
-                let peer = PeerState {
-                    public_key: key.into(),
-                    ipv4: addresses
-                        .iter()
-                        .find(|address| !address.contains(':'))
-                        .unwrap_or(&"")
-                        .to_string(),
-                    ipv6: addresses
-                        .iter()
-                        .find(|address| address.contains(':'))
-                        .unwrap_or(&"")
-                        .to_string(),
-                    config_version: 0,
-                };
-                if let Err(error) = remove_peer(&config, &peer) {
-                    cleanup_error = Some(error);
-                    pending_cleanup.insert(key.into(), peer);
-                }
-            }
-        }
-        Ok(_) => cleanup_error = Some("cannot read WireGuard peer state".into()),
-        Err(error) => cleanup_error = Some(error.to_string()),
-    }
-    let active: HashMap<_, _> = heartbeat
-        .active
-        .iter()
-        .map(|peer| (peer.device_id, peer))
-        .collect();
-    let stale: Vec<_> = peers
-        .iter()
-        .filter(|(id, previous)| {
-            active.get(*id).is_none_or(|next| {
-                next.public_key != previous.public_key
-                    || next.ipv4 != previous.ipv4
-                    || next.ipv6 != previous.ipv6
-            })
-        })
-        .map(|(id, peer)| (*id, peer.clone()))
-        .collect();
-    for (id, peer) in stale {
-        match remove_peer(&config, &peer) {
-            Ok(()) => {
-                peers.remove(&id);
-            }
-            Err(error) => cleanup_error = Some(error),
-        }
-    }
-    // Revocation always runs against the old table first. A failed table
-    // migration must neither skip stale keys nor enable the new forward list.
-    if heartbeat.route_table != config.route_table && cleanup_error.is_none() {
-        for peer in peers.values() {
-            if remove_routes(&config, peer).is_err() {
-                cleanup_error = Some("old return-route cleanup failed".into());
-            }
-        }
-        if cleanup_error.is_none() {
-            config.route_table = heartbeat.route_table;
-            live_config.route_table = config.route_table.clone();
-        }
-    }
-    report.route_table = config.route_table.clone();
-    // Read at most one routing and one rule dump per family. When the
-    // kernel differs, install the exact new generation and repair drift.
-    let inventory = (!installed.is_empty()).then(|| ReturnInventory::read(&config));
+    };
+    report.route_table = live_config.route_table.clone();
     for desired in heartbeat.active {
         let peer = PeerState {
             public_key: desired.public_key.clone(),
@@ -128,9 +120,7 @@ pub(super) fn reconcile(
                 && installed
                     .get(&peer.public_key)
                     .is_some_and(|ips| exact_peer(ips, &peer))
-                && inventory
-                    .as_ref()
-                    .is_some_and(|routes| routes.confirms(&peer)) =>
+                && inventory.confirms(&peer) =>
             {
                 Ok(())
             }
@@ -238,9 +228,16 @@ pub(super) fn accept_heartbeat_at(
         return;
     }
     authorization.quarantined = false;
-    let gateway_error = apply_master_gateway_addresses(&mut config, &heartbeat.network).err();
+    let gateway_transition = heartbeat.gateway_transition.take();
+    let gateway_error = apply_master_gateway_addresses(
+        &mut config,
+        &heartbeat.network,
+        gateway_transition.as_ref(),
+    )
+    .err();
     if gateway_error.is_none() {
         let mut live = state.config.write().expect("node config poisoned");
+        live.bootstrap_addresses.clear();
         live.ipv4_address.clone_from(&config.ipv4_address);
         live.ipv6_address.clone_from(&config.ipv6_address);
     }
@@ -324,6 +321,11 @@ pub(super) fn accept_heartbeat_at(
     // An already UP link must be actively fenced on *every* incomplete
     // cleanup, including when fresh heartbeats keep arriving indefinitely.
     if authorization.report.cleanup_ok && Instant::now() < deadline {
+        if authorization.report.errors.is_empty()
+            && authorization.report.port_forward_errors.is_empty()
+        {
+            authorization.report.applied_gateway_transition = gateway_transition.map(|t| t.id);
+        }
         relay
             .write()
             .expect("relay registry poisoned")
@@ -459,6 +461,7 @@ fn withdraw_authorization(
     authorization.report = reconcile(
         state,
         NodeHeartbeatResponse {
+            gateway_transition: None,
             cleanup_only: true,
             relay_peers: Vec::new(),
             active: Vec::new(),

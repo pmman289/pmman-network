@@ -33,6 +33,14 @@ fn poll_with(
     let handler = move |uri: Uri, headers: HeaderMap, Json(body): Json<Value>| {
         assert_eq!(headers["x-pmman-node-token"], "test-only");
         assert!(!headers.contains_key("authorization"));
+        if uri.path() == "/v1/nodes/register" {
+            assert_eq!(headers["prefer"], "return=minimal");
+        } else {
+            assert_eq!(
+                headers[pmman_protocol::control::NETWORK_VIEW_HEADER],
+                pmman_protocol::control::COMPACT_NETWORK_VIEW
+            );
+        }
         log.lock().unwrap().push((uri.path().to_owned(), body));
         let (status, body) = replies
             .lock()
@@ -244,4 +252,29 @@ fn rejected_credentials_or_failed_cleanup_cannot_confirm_or_install_grants() {
     assert_eq!(requests[0].0, "/v1/nodes/register");
     assert_eq!(requests[1].0, "/v1/nodes/register");
     assert_eq!(requests[2].1["released_forward_ids"], json!([]));
+}
+
+#[test]
+fn registration_can_consume_a_legacy_large_reply_without_requiring_the_echo() {
+    let f = KernelFixture::new();
+    let snapshot = active(&f, "live-key");
+    let requests = poll_with(
+        &f,
+        vec![
+            (
+                200,
+                json!({"network":{"ipv6_split_routes":["x".repeat(5*1024*1024)]}}),
+            ),
+            (200, snapshot),
+        ],
+        |master| {
+            assert!(matches!(
+                master.poll(&f.state, &f.relay).unwrap(),
+                PollResult::Authorized { .. }
+            ));
+            assert!(master.registered());
+        },
+    );
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].0, "/v1/nodes/test/heartbeat");
 }

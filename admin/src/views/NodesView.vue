@@ -110,7 +110,11 @@ const NodeColumn = ElTableColumn<Node>;
       </NodeColumn>
       <NodeColumn label="状态" width="108"
         ><template #default="{ row }"
-          ><el-tag size="small" :type="nodeTone(row)">{{ nodeLabel(row) }}</el-tag></template
+          ><el-tag size="small" :type="nodeTone(row)">{{ nodeLabel(row) }}</el-tag>
+          <div v-if="row.pendingGatewayAddresses?.length" class="cell-secondary">
+            {{ row.gatewayUpgradeRequired ? '迁移需升级' : '网关迁移中' }}
+          </div>
+          <div v-else-if="!row.connectable" class="cell-secondary">已关闭接入</div></template
         ></NodeColumn
       >
       <NodeColumn label="WireGuard / 物理探测地址" min-width="212">

@@ -9,15 +9,24 @@ fn node_request(path: &str, data: Value) -> Request<Body> {
 }
 
 fn registration(network: Value) -> Request<Body> {
-    node_request(
-        "/v1/nodes/register",
-        json!({
-            "node_id":"node-a", "name":"A", "wireguard_endpoint":"a.example:21001",
-            "probe_endpoint":"a.example:21002", "server_public_key":STANDARD.encode([42u8;32]),
-            "network":network
-        }),
-    )
+    registration_version(network, 0)
 }
+
+fn registration_version(network: Value, version: u8) -> Request<Body> {
+    let mut body = json!({
+        "node_id":"node-a", "name":"A", "wireguard_endpoint":"a.example:21001",
+        "probe_endpoint":"a.example:21002", "server_public_key":STANDARD.encode([42u8;32]),
+        "network":network
+    });
+    if version != 0 {
+        body["gateway_protocol"] = json!(version);
+        body["wireguard_interface"] = json!("pmman-test");
+    }
+    node_request("/v1/nodes/register", body)
+}
+
+#[path = "gateway_transition_tests.rs"]
+mod gateway_transition;
 
 fn heartbeat(data: Value) -> Request<Body> {
     node_request("/v1/nodes/node-a/heartbeat", data)
@@ -319,7 +328,7 @@ fn postgres_self_reported_gateways_survive_restart_and_failed_writes_roll_back()
     address_pools::initialize(&state).unwrap();
     let old = json!({"dns_servers":[],"gateway_ipv4":"10.88.0.1/24"});
     let changed = json!({"dns_servers":[],"gateway_ipv4":"10.88.0.10/24"});
-    assert_eq!(send(registration(old.clone())), StatusCode::OK);
+    assert_eq!(send(registration_version(old.clone(), 1)), StatusCode::OK);
     let mut client = db.client();
     client
         .batch_execute(
@@ -356,6 +365,40 @@ fn postgres_self_reported_gateways_survive_restart_and_failed_writes_roll_back()
     assert_eq!(
         runtime.block_on(request_for_orphan_target(&state)),
         StatusCode::CONFLICT
+    );
+    let moved = json!({"dns_servers":[],"gateway_ipv4":"10.88.0.11/24"});
+    assert_eq!(send(settings(&moved)), StatusCode::OK);
+    let current = || {
+        state.nodes.read().unwrap()["node-a"]
+            .gateway_transition
+            .as_ref()
+            .map(|change| change.id)
+    };
+    let id = current().unwrap();
+    let ack = || heartbeat(json!({"cleanup_ok":true,"applied_gateway_transition":id}));
+    client
+        .batch_execute(
+            "CREATE TRIGGER reject_gateway BEFORE INSERT OR UPDATE ON pmman_documents
+             FOR EACH ROW WHEN (NEW.document_key='nodes') EXECUTE FUNCTION reject_gateway()",
+        )
+        .unwrap();
+    assert_eq!(send(ack()), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(current(), Some(id));
+    assert_eq!(
+        runtime.block_on(request_for_orphan_target(&state)),
+        StatusCode::CONFLICT
+    );
+    client
+        .batch_execute("DROP TRIGGER reject_gateway ON pmman_documents")
+        .unwrap();
+    load_node_registry(&state).unwrap();
+    assert_eq!(current(), Some(id));
+    assert_eq!(send(ack()), StatusCode::OK);
+    load_node_registry(&state).unwrap();
+    assert!(current().is_none());
+    assert_eq!(
+        runtime.block_on(request_for_orphan_target(&state)),
+        StatusCode::OK
     );
 }
 

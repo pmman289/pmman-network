@@ -134,7 +134,7 @@ fn body_limit(route: &str) -> usize {
         "/v1/nodes/register"
         | "/v1/nodes/{node_id}/heartbeat"
         | "/v1/admin/nodes"
-        | "/v1/admin/nodes/{node_id}" => 16 * MIB,
+        | "/v1/admin/nodes/{node_id}" => pmman_protocol::control::MAX_NODE_CONFIG_BYTES,
         _ if upload(route) => 65 * MIB,
         _ => 2 * MIB,
     }

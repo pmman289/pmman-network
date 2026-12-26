@@ -73,6 +73,13 @@ function upstreams(value: string) {
 function canonicalIP(value: string) {
   return value.includes(':') ? new URL('https://[' + value + ']/').hostname.slice(1, -1) : value;
 }
+export function replacesGateway(previous: NodeNetworkConfig, next: NodeNetworkConfig) {
+  return (['gateway_ipv4', 'gateway_ipv6'] as const).some((field) => {
+    const before = previous[field]?.split('/')[0];
+    const after = next[field]?.split('/')[0];
+    return Boolean(before && (!after || canonicalIP(before) !== canonicalIP(after)));
+  });
+}
 function resolverIP(value: string) {
   const ip = canonicalIP(value);
   // Go's resolver unmaps IPv4-mapped IPv6 before comparing destinations.
@@ -158,6 +165,10 @@ function checkNodeDNS(network: NodeNetworkConfig) {
 export function buildNetwork(form: NetworkDraft, original?: NodeNetworkConfig): NodeNetworkConfig {
   const gateway_ipv4 = form.gateway_ipv4.trim() || null;
   const gateway_ipv6 = form.gateway_ipv6.trim() || null;
+  if (original?.gateway_ipv4 && !gateway_ipv4)
+    throw new Error('已配置的 IPv4 网关不能直接清空，请填写新的 IPv4 网关地址进行迁移');
+  if (original?.gateway_ipv6 && !gateway_ipv6)
+    throw new Error('已配置的 IPv6 网关不能直接清空，请填写新的 IPv6 网关地址进行迁移');
   if (
     gateway_ipv4 &&
     (!validCIDR(gateway_ipv4, 4) ||

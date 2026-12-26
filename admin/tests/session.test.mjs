@@ -311,3 +311,21 @@ test('local logout completes before a failed remote revocation and cannot log ou
   assert.equal(auth.authenticated, true);
   assert.equal(auth.notice, '');
 });
+
+test('a device confirmation is bound to its public key and configuration generation', async () => {
+  const device = {
+    device_id: randomUUID(),
+    config_version: 43,
+    public_key: 'synthetic-public-key',
+  };
+  adapter = async (config) => {
+    assert.equal(config.method, 'post');
+    assert.equal(config.url, '/admin/devices/' + device.device_id + '/revoke');
+    assert.equal(
+      config.headers.get('X-Pmman-Expected-Device-Generation'),
+      '43:synthetic-public-key',
+    );
+    return { data: '', status: 204, headers: {}, config };
+  };
+  await api.revoke(device);
+});

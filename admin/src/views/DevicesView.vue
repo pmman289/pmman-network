@@ -48,7 +48,7 @@ async function revoke(device: Device) {
     ))
   )
     return;
-  await run(() => api.revoke(device.device_id), '连接已撤销，客户端将自动清理隧道');
+  await run(() => api.revoke(device), '连接已撤销，客户端将自动清理隧道');
 }
 function showDetail(device: Device) {
   detailId.value = device.device_id;

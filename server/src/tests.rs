@@ -30,6 +30,8 @@ fn bird_test_node(route_table: Option<&str>, interface: Option<&str>) -> Node {
         probe_endpoint: "node.example.com:51840".into(),
         network: NodeNetworkConfig::default(),
         network_override: None,
+        gateway_protocol: 0,
+        gateway_transition: None,
         applied: Vec::new(),
         sync_errors: Vec::new(),
         applied_route_table: None,

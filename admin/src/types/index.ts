@@ -60,6 +60,8 @@ export interface Node {
   resourceVersion: string | null;
   desiredResourceVersion: string | null;
   network: NodeNetworkConfig;
+  pendingGatewayAddresses?: string[];
+  gatewayUpgradeRequired?: boolean;
 }
 export interface NodeAccessEntry {
   entryId: string;

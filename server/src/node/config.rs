@@ -15,9 +15,21 @@ pub(super) fn env_list(name: &str) -> Vec<String> {
         .collect()
 }
 
+fn read_policy_file(path: &str) -> Result<String, String> {
+    use std::io::Read;
+    let max = pmman_protocol::control::MAX_NODE_CONFIG_BYTES;
+    let mut text = String::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(max as u64 + 1).read_to_string(&mut text))
+        .map_err(|error| format!("cannot read policy file {path}: {error}"))?;
+    if text.len() > max {
+        return Err(format!("policy file {path} exceeds {max} bytes"));
+    }
+    Ok(text)
+}
+
 pub(super) fn read_domain_rules(path: &str) -> Result<Vec<String>, String> {
-    let text = fs::read_to_string(path)
-        .map_err(|error| format!("无法读取 pmmandns 域名规则文件 {path}: {error}"))?;
+    let text = read_policy_file(path)?;
     Ok(text
         .lines()
         .map(str::trim)
@@ -80,8 +92,7 @@ pub(super) fn host_route(value: &str, prefix: u8) -> Result<String, String> {
 }
 
 pub(super) fn split_routes_from_file(path: &str, ipv6: bool) -> Result<Vec<String>, String> {
-    let content = fs::read_to_string(path)
-        .map_err(|error| format!("cannot read split route file {path}: {error}"))?;
+    let content = read_policy_file(path)?;
     let mut routes = Vec::new();
     let mut seen = HashSet::new();
     for line in content.lines() {
@@ -122,9 +133,10 @@ pub(super) fn split_routes_from_file(path: &str, ipv6: bool) -> Result<Vec<Strin
         if seen.insert(normalized.clone()) {
             routes.push(normalized);
         }
-        if routes.len() > 4096 {
+        let maximum = pmman_protocol::control::MAX_SPLIT_ROUTES_PER_FAMILY;
+        if routes.len() > maximum {
             return Err(format!(
-                "split route file {path} contains more than 4096 prefixes"
+                "split route file {path} contains more than {maximum} prefixes"
             ));
         }
     }
@@ -315,6 +327,7 @@ pub(super) fn config_from_environment() -> NodeConfig {
         probe_listen,
         interface,
         private_key_path,
+        bootstrap_addresses: Vec::new(),
         ipv4_address: env::var("PMMAN_WG_IPV4_ADDRESS")
             .ok()
             .filter(|value| !value.trim().is_empty()),
@@ -363,5 +376,47 @@ pub(super) fn config_from_environment() -> NodeConfig {
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from(&version_path).with_file_name("geosite.dat")),
         service_name,
+    }
+}
+
+#[cfg(test)]
+mod policy_capacity_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn file_and_api_split_routes_share_the_same_per_family_limit() {
+        let root = env::temp_dir().join(format!("pmman-routes-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("routes");
+        let maximum = pmman_protocol::control::MAX_SPLIT_ROUTES_PER_FAMILY;
+        let mut writer = std::io::BufWriter::new(fs::File::create(&path).unwrap());
+        for i in 0..maximum {
+            writeln!(
+                writer,
+                "route {}/32 via test;",
+                Ipv4Addr::from(0x08000000 + i as u32)
+            )
+            .unwrap();
+        }
+        writeln!(writer, "8.0.0.0/32").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(
+            split_routes_from_file(path.to_str().unwrap(), false)
+                .unwrap()
+                .len(),
+            maximum
+        );
+        writeln!(writer, "192.0.2.33/32").unwrap();
+        writer.flush().unwrap();
+        assert!(split_routes_from_file(path.to_str().unwrap(), false).is_err());
+        drop(writer);
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(pmman_protocol::control::MAX_NODE_CONFIG_BYTES as u64 + 1)
+            .unwrap();
+        drop(file);
+        assert!(read_policy_file(path.to_str().unwrap()).is_err());
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 }

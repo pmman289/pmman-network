@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 import secrets
+import signal
 import subprocess
 import tempfile
 
@@ -65,6 +66,167 @@ with socket.create_connection((sys.argv[1],50510),timeout=2) as s:
   s.sendall(line.encode());assert s.recv(128)==line.encode();print('PASS',flush=True)
 '''
 
+def verify_peer_recovery(ns, namespace, binary, check, temp):
+    """Kill only the current isolated test binary at the post-WG boundary."""
+    def run(*args, **kwargs):
+        return ns(namespace, *args, **kwargs)
+
+    def ip(*args):
+        return run('ip', *args).stdout
+
+    state = os.path.join(temp, 'peer-version')
+    key = run('wg', 'pubkey', input=run('wg', 'genkey').stdout).stdout.strip()
+    wg = os.path.join(temp, 'wg-breakpoint')
+    ip_fail = os.path.join(temp, 'ip-fail')
+    with open(wg, 'w', encoding='utf-8') as script:
+        script.write('''#!/bin/sh
+set -eu
+wg "$@"
+if [ "$1" = set ] && [ "$2" = pmman-test ] && [ "$3" = peer ] && [ "$5" = remove ]; then
+    test "$(readlink /proc/$PPID/exe)" = "$PMMAN_PEER_BINARY"
+    kill -KILL "$PPID"
+fi
+''')
+    with open(ip_fail, 'w', encoding='utf-8') as script:
+        script.write('''#!/bin/sh
+if [ "$1" = -6 ] && [ "$2" = rule ] && [ "$3" = add ] && [ "$5" = 10000 ]; then exit 98; fi
+exec ip "$@"
+''')
+    os.chmod(wg, 0o700)
+    os.chmod(ip_fail, 0o700)
+
+    def stage(name):
+        env = os.environ.copy()
+        env.update(PMMAN_PF_KERNEL_FIXTURE='1', PMMAN_PF_KERNEL_STATE=state,
+                   PMMAN_PEER_PUBLIC_KEY=key, PMMAN_PEER_STAGE=name, TMPDIR=temp)
+        for var in ('PMMAN_PEER_WG', 'PMMAN_PEER_IP'):
+            env.pop(var, None)
+        crash = name in ('revoke', 'compensate')
+        if crash:
+            env.update(PMMAN_PEER_WG=wg, PMMAN_PEER_BINARY=binary)
+        if name == 'compensate':
+            env.update(PMMAN_PEER_IP=ip_fail)
+        result = run(binary, 'tests::route_recovery::real_peer_recovery',
+                     '--exact', '--ignored', '--nocapture', env=env, check=False)
+        if result.returncode != (-signal.SIGKILL if crash else 0):
+            raise RuntimeError(f'peer recovery {name} failed\n{result.stdout}{result.stderr}')
+        if not crash and '1 passed' not in result.stdout:
+            raise RuntimeError(f'peer recovery {name} did not run')
+
+    hosts = [('-4', '10.88.0.10'), ('-6', 'fd88:1000::a')]
+
+    def items(family, obj):
+        args = ['table', 'all'] if obj == 'route' else ['pref', '10000']
+        return json.loads(ip('-N', '-j', family, obj, 'show', *args))
+
+    def owned(family, host, table, obj, protocol='243'):
+        return [item for item in items(family, obj)
+                if item.get('dst') == host and str(item.get('table')) == table
+                and str(item.get('protocol', '')) == protocol]
+
+    def returns(table, enabled, protocol='243'):
+        return all(len(owned(family, host, table, obj, protocol)) == int(enabled)
+                   for family, host in hosts for obj in ('rule', 'route'))
+
+    def peers():
+        return run('wg', 'show', 'pmman-test', 'peers').stdout.split()
+
+    def journal():
+        with open(state + '.peer-routes.json', encoding='utf-8') as saved:
+            return json.load(saved)['paths']
+
+    def add_legacy(entries):
+        for family, host in entries:
+            ip(family, 'route', 'add', host, 'dev', 'pmman-test', 'table', '51821', 'scope', 'global')
+            ip(family, 'rule', 'add', 'priority', '10000', 'to', host, 'table', '51821')
+
+    # Begin with an older node's exact, untagged paths in a table different
+    # from the next process's bootstrap. DOWN discards the device routes.
+    stage('offline')
+    ip('link', 'set', 'pmman-test', 'up')
+    run('wg', 'set', 'pmman-test', 'peer', key, 'allowed-ips', '10.88.0.10/32,fd88:1000::a/128')
+    orphaned = [('-4', '10.88.0.11'), ('-6', 'fd88:1000::b')]
+    add_legacy(hosts + orphaned)
+    check(returns('51821', True, ''), 'legacy dual-stack return paths exist before upgrade')
+    stage('offline')
+    check(not peers() and returns('51821', False, ''),
+          'legacy paths recovered before link quarantine despite a different bootstrap table')
+    check(all(not owned(family, host, '51821', obj, '') for family, host in orphaned
+              for obj in ('route', 'rule')),
+          'legacy peerless host and matching rule recovered from verified device')
+
+    # An older binary does not remove or update a newer binary's empty
+    # ownership file. Reproduce its kernel writes without altering the file.
+    stage('migrate')
+    stage('offline')
+    check(not journal() and not peers(), 'clean shutdown retained an empty ownership journal')
+    ip('link', 'set', 'pmman-test', 'up')
+    run('wg', 'set', 'pmman-test', 'peer', key, 'allowed-ips', '10.88.0.10/32,fd88:1000::a/128')
+    add_legacy(hosts)
+    check(not journal() and returns('51821', True, ''), 'rollback installed untagged paths beside empty journal')
+    stage('offline')
+    check(not journal() and not peers() and returns('51821', False, ''),
+          'second upgrade removed untagged paths left by rollback')
+
+    # The test build resolves aliases only under its private state directory.
+    # Never install an alias in the shared operating system's rt_tables.
+    mapping = os.path.join(temp, 'table-fixture', 'etc', 'iproute2', 'rt_tables')
+    os.makedirs(os.path.dirname(mapping))
+    with open(mapping, 'w', encoding='utf-8') as aliases:
+        aliases.write('51821 ospf_return\n')
+    stage('named')
+    check(returns('51821', True) and len(journal()) == 2
+          and all(path['table'] == '51821' for path in journal()),
+          'named table is pinned to its numeric ID at installation')
+    with open(mapping, 'w', encoding='utf-8') as aliases:
+        aliases.write('51820 ospf_return\n')
+    stage('offline')
+    check(not journal() and returns('51821', False) and returns('51820', False),
+          'alias remapping cannot redirect cleanup away from the original table')
+
+    # Concurrent tables, a second gateway, and source-restricted policies
+    # deliberately reuse our priority and client destinations.
+    ip('link', 'add', 'other-wg', 'type', 'wireguard')
+    ip('link', 'set', 'other-wg', 'up')
+    for family, host in hosts:
+        ip(family, 'route', 'add', host, 'dev', 'other-wg', 'table', '51999', 'scope', 'global', 'proto', '243')
+        ip(family, 'rule', 'add', 'priority', '10000', 'to', host, 'table', '51999', 'protocol', '243')
+        ip(family, 'rule', 'add', 'priority', '10000', 'to', host, 'fwmark', '0x71', 'table', '51821', 'protocol', '12')
+        ip(family, 'route', 'add', 'default', 'dev', 'other-wg', 'table', '51821', 'proto', '12')
+    stage('migrate')
+    check(peers() == [key] and returns('51820', False) and returns('51821', True),
+          'live table migration leaves one tagged route and rule per family')
+    # A journaled host with no device route still has a tagged rule. It
+    # must not be interpreted as an untagged host in the bootstrap table.
+    recorded = journal()
+    for family, host in hosts:
+        ip(family, 'route', 'del', host, 'dev', 'pmman-test', 'table', '51821', 'proto', '243')
+    add_legacy(orphaned)
+    stage('capture')
+    combined = journal()
+    check(len(recorded) == 2 and len(combined) == 4 and all(path in combined for path in recorded)
+          and all({'table': '51821', 'host': host, 'legacy': True} in combined for _, host in orphaned),
+          'startup merged legacy paths without relabeling existing tagged policies')
+    stage('offline')
+    check(not peers() and not journal() and returns('51821', False)
+          and all(not owned(family, host, '51821', obj, '') for family, host in orphaned
+                  for obj in ('route', 'rule')),
+          'mixed tagged and legacy cleanup leaves no return policies')
+    stage('migrate')
+    for operation in ('revoke', 'compensate'):
+        stage(operation)
+        check(not peers() and all(owned(family, host, '51821', 'route') for family, host in hosts)
+              and bool(owned('-4', '10.88.0.10', '51821', 'rule')),
+              f'{operation} SIGKILL reached peerless kernel residue')
+        stage('offline')
+        check(not peers() and returns('51821', False) and not journal(),
+              f'{operation} offline restart clears both families in the recorded runtime table')
+        check(returns('51999', True) and all(
+            any(r.get('fwmark') == '0x71' for r in owned(family, host, '51821', 'rule', '12'))
+            and any(r.get('dev') == 'other-wg' and str(r.get('protocol')) == '12'
+                    and str(r.get('table')) == '51821' for r in items(family, 'route'))
+            for family, host in hosts), f'{operation} preserves other gateway and BIRD policies')
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -72,8 +234,8 @@ def main():
     args = parser.parse_args()
     binary = os.path.realpath(args.test_binary)
     prefix = 'pmman-pfr-' + secrets.token_hex(4)
-    namespaces = [prefix + suffix for suffix in ('-gw', '-pub', '-cli')]
-    gateway, public, client = namespaces
+    namespaces = [prefix + suffix for suffix in ('-gw', '-pub', '-cli', '-wg')]
+    gateway, public, client, peer = namespaces
     created, children, passed = [], [], []
 
     def run(*command, check=True, **kwargs):
@@ -107,6 +269,8 @@ def main():
             run('ip', 'netns', 'add', namespace)
             created.append(namespace)
             ns(namespace, 'ip', 'link', 'set', 'lo', 'up')
+        with tempfile.TemporaryDirectory(prefix=prefix + '-') as temp:
+            verify_peer_recovery(ns, peer, binary, check, temp)
         link(gateway, 'wan0', public, 'pub0')
         link(gateway, 'wan1', public, 'pub1')
         link(gateway, 'client0', client, 'tun0')

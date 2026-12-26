@@ -9,6 +9,7 @@ Use --rejoin for master loss, offline disablement and node recovery. Use
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
 import contextlib
 import hashlib
@@ -227,6 +228,52 @@ def benchmark_policies(token, rounds, members):
                                   "requests": len(missing) + 1, "elapsed_ms": round(elapsed, 3)}), flush=True)
 
 
+def benchmark_directory(admin, rounds, routes):
+    """Exercise negotiated directory size with one real master and two entries.
+
+    A synthetic node speaks the actual registration and heartbeat protocol.
+    This measures list retrieval and decoding, not WireGuard transport.
+    """
+    node_id = "bench-gateway"
+    details = {"node_id": node_id, "name": "QA", "route_table": "58380", "wireguard_interface": "pmman-qa"}
+    node = request("/v1/admin/nodes", details, admin)
+    auth = {"x-pmman-node-token": node["node_token"]}
+    config = {
+        "dns_servers": ["192.0.2.53"],
+        "ipv4_split_routes": [str(ipaddress.IPv4Address(0x08000000 + i)) + "/32" for i in range(routes)],
+        "ipv6_split_routes": [f"2001:0db8:1111:2222:3333:4444:{i >> 16:04x}:{i & 65535:04x}/128"
+                              for i in range(routes)],
+    }
+    request("/v1/nodes/register",
+            {**details, "server_public_key": base64.b64encode(secrets.token_bytes(32)).decode(),
+             "wireguard_endpoint": "192.0.2.10:51910", "probe_endpoint": "192.0.2.10:51911", "network": config},
+            headers=auth)
+    request(f"/v1/admin/nodes/{node_id}/entries", {
+        "name": "other", "wireguard_endpoint": "192.0.2.11:51920", "probe_endpoint": "192.0.2.11:51921",
+        "probe_mode": "icmp", "enabled": True, "sort_order": 10,
+    }, admin)
+    request(f"/v1/nodes/{node_id}/heartbeat", {"route_table": "58380", "cleanup_ok": True}, headers=auth)
+    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", 18787, timeout=15)) as client:
+        for iteration in range(rounds + 1):
+            started = time.monotonic()
+            client.request("GET", "/v1/client/nodes", headers={
+                "Authorization": "Bearer " + admin, "x-pmman-network-view": "compact-v1",
+            })
+            response = client.getresponse()
+            payload = response.read()
+            entries = json.loads(payload)
+            elapsed = (time.monotonic() - started) * 1000
+            if response.status != 200 or len(entries) != 2 or len({e["entryId"] for e in entries}) != 2:
+                raise AssertionError("directory did not return both test entries")
+            if any(e["physicalNodeId"] != node_id or not e["healthy"] for e in entries):
+                raise AssertionError("directory entry identity or health changed")
+            if iteration:
+                print(json.dumps({"path": "accessDirectory", "run": iteration, "routes_per_family": routes,
+                                  "entries": len(entries), "response_bytes": len(payload),
+                                  "elapsed_ms": round(elapsed, 3)}), flush=True)
+            del entries, payload
+
+
 def dns_backend(sock, address="192.0.2.123"):
     """Answer a reserved test name as the only upstream in this network."""
     while True:
@@ -429,6 +476,99 @@ def create_forward(admin, user, auth, config):
     return forward
 
 
+def gateway_inventory():
+    interface, = json.loads(run("ip", "-j", "address", "show", "dev", "pmman-wg"))
+    return {address["local"] for address in interface["addr_info"] if address["scope"] == "global"}
+
+
+def verify_stable_session(root, admin, guest, public, gateways):
+    """Span several actual polls. Re-creating the WG peer resets its counters."""
+    def traffic():
+        row = run("wg", "show", "pmman-wg", "transfer").decode().split()
+        if len(row) != 3 or row[0] != public:
+            raise AssertionError("unexpected gateway peer while checking continuity")
+        return int(row[1]), int(row[2])
+
+    def last_poll():
+        summary, = request("/v1/admin/nodes", token=admin)
+        return summary["lastSeenAt"]
+
+    journal = root / "version.peer-routes.json"
+    initial = journal.stat()
+    previous = traffic()
+    for _ in range(3):
+        before = last_poll()
+        wait_for(lambda: last_poll() != before, "missing node poll", 6)
+        for family, gateway in zip(("-4", "-6"), gateways):
+            guest("ping", family, "-c", "1", "-W", "2", gateway)
+        current = traffic()
+        if not all(after > prior for prior, after in zip(previous, current)):
+            raise AssertionError("live WireGuard traffic was reset on an unchanged node poll")
+        previous = current
+    final = journal.stat()
+    check(os.path.samestat(initial, final) and initial.st_mtime_ns == final.st_mtime_ns,
+          "three real polls preserve the same WireGuard session, counters and route journal")
+
+
+def verify_gateway_handoff(node, admin, path, original):
+    """No old address is allocatable until the real gateway has removed it."""
+    def status():
+        summary, = request("/v1/admin/nodes", token=admin)
+        return summary
+
+    previous = set(original["dns_servers"])
+    wait_for(lambda: not status().get("pendingGatewayAddresses"), "initial gateway transition ACK")
+    check(gateway_inventory() == previous, "initial address change left exactly the requested pair in Linux")
+    without_v4 = {**original, "gateway_ipv4": None, "dns_servers": [original["dns_servers"][1]]}
+    request(path, {"enabled": True, "network": without_v4}, admin, expected=409)
+    check(status()["network"]["gateway_ipv4"] == original["gateway_ipv4"] and gateway_inventory() == previous,
+          "clearing a configured address family is rejected without changing the live node")
+    request("/v1/admin/users", {"username": "qa-pool-owner", "password": secrets.token_hex(24)}, admin)
+    policy_path = "/v1/admin/users/qa-pool-owner/address-policy"
+
+    def assign(families, expected):
+        payload = {"revision": request("/v1/admin/address-pools", token=admin)["revision"]}
+        for key, gateway in zip(["ipv4", "ipv6"], original["dns_servers"]):
+            payload[key] = {"mode": "manual", "address": gateway} if key in families else {"mode": "automatic"}
+        request(policy_path, payload, admin, expected=expected)
+
+    target = {**original, "gateway_ipv4": "10.90.0.1/24", "gateway_ipv6": "fd90:1000::1/64",
+              "dns_servers": ["10.90.0.1", "fd90:1000::1"]}
+    secondary = "10.89.0.99"
+    if os.getpid() != 1 or node.pid <= 1 or node.poll() is not None:
+        raise RuntimeError("expected the running child node in a private PID namespace")
+    fd = os.pidfd_open(node.pid)
+    try:
+        signal.pidfd_send_signal(fd, signal.SIGSTOP)
+        try:
+            # A primary deletion can also remove an unrelated secondary on
+            # Linux. The node must refuse this operation before it changes any addresses.
+            run("ip", "-4", "addr", "add", secondary + "/24", "dev", "pmman-wg")
+            changed = request(path, {"enabled": True, "network": target}, admin)
+            check(set(changed["pendingGatewayAddresses"]) == previous and gateway_inventory() == previous | {secondary},
+                  "the old pair remains reserved while the actual node has not applied the change")
+            assign({"ipv4"}, 409)
+            assign({"ipv6"}, 409)
+            request(path, {"enabled": True, "connectable": True}, admin, expected=409)
+            check(set(status()["pendingGatewayAddresses"]) == previous,
+                  "neither address is available before the node acknowledges cleanup")
+        finally:
+            signal.pidfd_send_signal(fd, signal.SIGCONT)
+    finally:
+        os.close(fd)
+    wait_for(lambda: "UP" not in json.loads(run("ip", "-j", "link", "show", "pmman-wg"))[0]["flags"],
+             "unsafe IPv4 primary change did not quarantine the gateway")
+    check({secondary, original["dns_servers"][0]} <= gateway_inventory()
+          and set(status()["pendingGatewayAddresses"]) == previous,
+          "gateway refuses a change that could silently remove an unrelated secondary")
+    run("ip", "-4", "addr", "del", secondary + "/24", "dev", "pmman-wg")
+    wait_for(lambda: not status().get("pendingGatewayAddresses"), "gateway switch ACK")
+    check(gateway_inventory() == set(target["dns_servers"]), "both superseded interface addresses were removed")
+    assign({"ipv4", "ipv6"}, 200)
+    check(True, "both retired gateways are allocatable after the matching node ACK")
+    return target, changed["network"]
+
+
 def verify_rejoin(restart, master, node, env, admin, user_password, guest, auth, config):
     node_path = "/v1/admin/nodes/" + auth["node_id"]
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as dns:
@@ -440,8 +580,31 @@ def verify_rejoin(restart, master, node, env, admin, user_password, guest, auth,
             "dns_servers": ["10.89.0.1", "fd89:1000::1"],
             "pmmandns_upstreams": [f"127.0.0.1:{dns.getsockname()[1]}"],
         }
+        # A deployed Windows client holds its gateway routes and DNS for the
+        # life of a tunnel. Never repair an old session by reconfiguring it in
+        # the test. Drain it and require an actual new master generation.
+        original = config
+        request(node_path, {"enabled": True, "network": policy}, admin, expected=409)
+        check(gateway_inventory() == set(original["dns_servers"]) and
+              peer_state(auth, original, installed=True, up=True), "live devices prevent a gateway address change")
+        verify_tunnel(guest, original, original, "192.0.2.123", reconfigure=False)
+        closed = request(node_path, {"enabled": True, "connectable": False}, admin)
+        check(not closed["connectable"], "operator disabled new connections before address migration")
+        generation = {"public_key": auth["public_key"], "config_version": original["config_version"]}
+        old_heartbeat = "/v1/devices/" + original["device_id"] + "/heartbeat"
+        request(old_heartbeat, generation, user, expected=404)
+        wait_for(lambda: peer_state(auth, original, installed=False, up=True), "withdraw old network before migration")
         saved = request(node_path, {"enabled": True, "network": policy}, admin)["network"]
         check(all(saved[k] == v for k, v in policy.items()), "master accepted the new dual-stack DNS policy")
+        policy, saved = verify_gateway_handoff(node, admin, node_path, policy)
+        request(old_heartbeat, generation, user, expected=404)
+        request(node_path, {"enabled": True, "connectable": True}, admin)
+        wait_for(lambda: request("/v1/client/nodes", token=user), "available only after gateway ACK")
+        config = request("/v1/client/connections", auth, user)
+        check(config["device_id"] == original["device_id"] and config["config_version"] > generation["config_version"]
+              and all(config[k] == policy[k] for k in ("gateway_ipv4", "gateway_ipv6", "dns_servers")),
+              "only a new connection receives the new gateways and resolvers")
+        request(old_heartbeat, generation, user, expected=409)
         verify_tunnel(guest, config, policy, answer)
         check(peer_state(auth, config, installed=True, up=True), "live peer and both return paths before master loss")
         stop(master)
@@ -454,7 +617,7 @@ def verify_rejoin(restart, master, node, env, admin, user_password, guest, auth,
             user = login("qa-user", user_password)
 
             def reconnect(previous, process):
-                registration(200)
+                registration(204)
                 entries = wait_for(lambda: request("/v1/client/nodes", token=user), "node heartbeat after registration")
                 check(process.poll() is None and len(entries) == 1 and entries[0]["network"] == saved
                       and entries[0]["entryId"] == auth["entry_id"], "registration preserved the operator network")
@@ -466,6 +629,8 @@ def verify_rejoin(restart, master, node, env, admin, user_password, guest, auth,
                       and peer_state(auth, current, installed=True, up=True),
                       "new authorization restores the exact peer and routes with updated gateways and DNS")
                 verify_tunnel(guest, current, policy, answer)
+                check(gateway_inventory() == set(policy["dns_servers"]),
+                      "re-registration never reinstalls a retired bootstrap address")
                 return current
 
             current = reconnect(config, node)
@@ -489,6 +654,12 @@ def verify_rejoin(restart, master, node, env, admin, user_password, guest, auth,
             check(node.returncode == -signal.SIGKILL and peer_state(auth, current, installed=True, up=True)
                   and "tcp dport 42100" in rules and f"dnat to {forward['target_address']}:8443" in rules,
                   "node crash leaves kernel peer, both return paths and DNAT installed")
+            # Legacy releases installed the old bootstrap before registering.
+            # Reproduce those exact residual addresses inside this namespace.
+            for family, key in [("-4", "PMMAN_WG_IPV4_ADDRESS"), ("-6", "PMMAN_WG_IPV6_ADDRESS")]:
+                run("ip", family, "address", "replace", env[key], "dev", "pmman-wg", "nodad")
+            check(set(original["dns_servers"]).issubset(gateway_inventory()),
+                  "the old bootstrap addresses are present before the compatibility restart")
             disabled = request(node_path, {"enabled": False}, new_admin)
             check(not disabled["enabled"] and not disabled["healthy"] and allocation_state() == "releasing"
                   and request("/v1/client/nodes", token=user) == [], "offline disablement awaits cleanup ACK")
@@ -566,6 +737,12 @@ def wireguard(root, master, args, admin, restart=None):
                 return request("/v1/client/nodes", token=user)
             nodes = wait_for(available, "registration or node heartbeat")
             check(len(nodes) == 1, "registered one healthy access entry")
+            minimal = request("/v1/client/nodes", token=user, headers={"x-pmman-network-view": "compact-v1"})
+            # lastSeenAt may advance between these two independent requests.
+            def stable(row):
+                return {key: value for key, value in row.items() if key not in ("lastSeenAt", "network")}
+            check(len(minimal) == 1 and stable(minimal[0]) == stable(nodes[0]) and "network" not in minimal[0]
+                  and "network" in nodes[0], "compact and legacy node entries agree")
             check((root / "private.key").stat().st_mode & 0o777 == 0o600, "owner-only key")
             nonce = b"PMMPING1" + secrets.token_bytes(16)
             reply = guest(sys.executable, "-c", "import socket,sys; s=socket.socket(2,2); s.settimeout(2); "
@@ -612,6 +789,7 @@ def wireguard(root, master, args, admin, restart=None):
             request(device + "/heartbeat", {**generation, "config_version": 0}, user, expected=409)
             request(device + "/heartbeat", generation, user, expected=204)
             check(True, "stale heartbeat rejected and current generation renewed")
+            verify_stable_session(root, admin, guest, public, [gateway4, gateway6])
             if restart:
                 verify_rejoin(restart, master, node, env, admin, user_password, guest, auth, config)
             elif args.expire:
@@ -663,6 +841,8 @@ def execute(args):
                 benchmark(admin, args.rounds, args.count, args.workers)
                 if args.policy_users:
                     benchmark_policies(admin, args.rounds, args.policy_users)
+                if args.directory_routes:
+                    benchmark_directory(admin, args.rounds, args.directory_routes)
             else:
                 restart = (env, admin_password) if args.rejoin else None
                 wireguard(root, master, args, admin, restart)
@@ -682,6 +862,8 @@ def main():
     parser.add_argument("--count", type=int, default=24)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--policy-users", type=int, default=0, help="also time policy collection for N new members")
+    parser.add_argument("--directory-routes", type=int, default=0,
+                        help="also time two access entries with N legacy routes per family")
     parser.add_argument("--isolated-net", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--host-net", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -689,6 +871,8 @@ def main():
         parser.error("supply release binaries, or --bench with --master")
     if not 0 <= args.policy_users <= 128 or (args.policy_users and not args.bench):
         parser.error("--policy-users requires --bench and a value from 0 to 128")
+    if not 0 <= args.directory_routes <= 100_000 or (args.directory_routes and not args.bench):
+        parser.error("--directory-routes requires --bench and a value from 0 to 100000")
     if args.isolated_net:
         def interrupted(_signum, _frame):
             raise RuntimeError("isolated test interrupted or timed out")

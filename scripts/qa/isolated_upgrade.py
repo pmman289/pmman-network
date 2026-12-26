@@ -96,6 +96,13 @@ def verify_migration(old, new, scenario):
             device = expected["devices"][scenario.device["device_id"]]
             device["status"] = "revoked"
             actual = documents(new)
+            # Older nodes have not advertised the gateway retirement
+            # protocol. An explicit default is acceptable, a grant is not.
+            migrated_node = actual["nodes"][scenario.node]
+            if "gateway_protocol" in migrated_node:
+                check(type(migrated_node["gateway_protocol"]) is int and migrated_node["gateway_protocol"] == 0,
+                      "old nodes do not gain the ability to confirm gateway migrations")
+                node["gateway_protocol"] = 0
             current = actual["devices"][scenario.device["device_id"]]
             # v6 did not store the remote client's split route source.
             if current.get("split_route_source") is None:

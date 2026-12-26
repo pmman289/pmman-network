@@ -110,55 +110,9 @@ fn checked_address(value: &str, v6: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate both families before touching Linux. Publish a new configuration
-/// only after all commands succeed, so interrupted changes will be retried.
-pub(super) fn apply_master_gateway_addresses(
-    config: &mut NodeConfig,
-    network: &NodeNetworkConfig,
-) -> Result<(), String> {
-    let mut changes = Vec::new();
-    for (family, previous, next) in [
-        ("-4", &config.ipv4_address, &network.gateway_ipv4),
-        ("-6", &config.ipv6_address, &network.gateway_ipv6),
-    ] {
-        if let Some(next) = next {
-            checked_address(next, family == "-6")?;
-            if previous.as_ref() != Some(next) {
-                changes.push((family, previous.clone(), next.clone()));
-            }
-        }
-    }
-    for (i, (family, old, next)) in changes.iter().enumerate() {
-        let result = change_address(config, family, "replace", next).and_then(|_| {
-            if let Some(old) = old {
-                if host_address(old) != host_address(next) {
-                    change_address(config, family, "del", old)?;
-                }
-            }
-            Ok(())
-        });
-        if let Err(error) = result {
-            for (rollback_family, old, new) in changes[..=i].iter().rev() {
-                if let Err(e) = change_address(config, rollback_family, "del", new) {
-                    eprintln!("gateway cleanup pending: {e}")
-                }
-                if let Some(old) = old {
-                    if let Err(e) = change_address(config, rollback_family, "replace", old) {
-                        eprintln!("gateway restoration pending: {e}")
-                    }
-                }
-            }
-            return Err(error);
-        }
-    }
-    if let Some(address) = &network.gateway_ipv4 {
-        config.ipv4_address = Some(address.clone())
-    }
-    if let Some(address) = &network.gateway_ipv6 {
-        config.ipv6_address = Some(address.clone())
-    }
-    Ok(())
-}
+#[path = "gateway_addresses.rs"]
+mod addresses;
+pub(crate) use addresses::apply_master_gateway_addresses;
 
 pub(super) fn ensure_wireguard_interface(config: &NodeConfig) -> Result<(), String> {
     for (address, v6) in [(&config.ipv4_address, false), (&config.ipv6_address, true)] {
@@ -195,6 +149,14 @@ pub(super) fn ensure_wireguard_interface(config: &NodeConfig) -> Result<(), Stri
         .success()
     {
         return Err("cannot create WireGuard interface".into());
+    }
+    // Capture pre-journal table ownership before DOWN discards device
+    // routes. A failed capture must still fence this verified interface.
+    if existing {
+        if let Err(error) = inventory::RouteJournal::before_quarantine(config) {
+            set_gateway_up(config, false)?;
+            return Err(error);
+        }
     }
     let result = configure_wireguard_interface(config);
     if !existing
@@ -282,12 +244,12 @@ pub(super) fn remove_gateway_peer(config: &NodeConfig, public_key: &str) -> Resu
     }
 }
 
-pub(super) fn run_route_command(
+fn run_route_command(
     config: &NodeConfig,
     family: &str,
     operation: &str,
     route: &str,
-    tolerate_missing: bool,
+    legacy: bool,
 ) -> Result<(), String> {
     let Some(table) = &config.route_table else {
         return Ok(());
@@ -309,17 +271,25 @@ pub(super) fn run_route_command(
     if operation == "replace" {
         command.args(["scope", "global"]);
     }
+    command.args([
+        "proto",
+        if legacy {
+            "boot"
+        } else {
+            inventory::RETURN_PROTOCOL
+        },
+    ]);
     let output = kernel_output(&mut command, config.command_deadline)
         .map_err(|error| format!("cannot execute ip route command: {error}"))?;
     if output.status.success() {
         return Ok(());
     }
     let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    if tolerate_missing {
+    if operation == "del" {
         let lower = detail.to_ascii_lowercase();
         if lower.contains("no such file")
             || lower.contains("no such process")
-            || lower.contains("not found")
+            || lower.contains("fib table does not exist")
         {
             return Ok(());
         }
@@ -331,30 +301,32 @@ pub(super) fn run_route_command(
     })
 }
 
-pub(super) fn run_return_rule_command(
+fn run_return_rule_command(
     config: &NodeConfig,
     family: &str,
     operation: &str,
     route: &str,
-    tolerate_missing: bool,
+    legacy: bool,
 ) -> Result<(), String> {
     let Some(table) = &config.route_table else {
         return Ok(());
     };
-    let output = kernel_output(
-        Command::new(&config.ip_binary).args([
-            family,
-            "rule",
-            operation,
-            "priority",
-            PMMAN_RETURN_RULE_PRIORITY,
-            "to",
-            route,
-            "table",
-            table,
-        ]),
-        config.command_deadline,
-    )?;
+    let mut command = Command::new(&config.ip_binary);
+    command.args([
+        family,
+        "rule",
+        operation,
+        "priority",
+        PMMAN_RETURN_RULE_PRIORITY,
+        "to",
+        route,
+        "table",
+        table,
+    ]);
+    if !legacy {
+        command.args(["protocol", inventory::RETURN_PROTOCOL]);
+    }
+    let output = kernel_output(&mut command, config.command_deadline)?;
     if output.status.success() {
         return Ok(());
     }
@@ -363,11 +335,7 @@ pub(super) fn run_return_rule_command(
     if operation == "add" && lower.contains("file exists") {
         return Ok(());
     }
-    if tolerate_missing
-        && (lower.contains("no such file")
-            || lower.contains("no such process")
-            || lower.contains("not found"))
-    {
+    if operation == "del" && (lower.contains("no such file") || lower.contains("no such process")) {
         return Ok(());
     }
     Err(if detail.is_empty() {
@@ -405,94 +373,59 @@ pub(super) fn sync_routes(config: &NodeConfig, peer: &PeerState) -> Result<(), S
             Err(error) => Err(error),
         }
     };
-    if let Err(error) = install_route("-4", &ipv4) {
-        if raised_for_recovery {
-            let _ = set_gateway_up(config, false);
-        }
-        return Err(format!(
-            "failed to install IPv4 return route {ipv4}: {error}"
-        ));
-    }
-    if let Err(error) = install_route("-6", &ipv6) {
-        let _ = run_route_command(config, "-4", "del", &ipv4, true);
-        if raised_for_recovery {
-            let _ = set_gateway_up(config, false);
-        }
-        return Err(format!(
-            "failed to install IPv6 return route {ipv6}: {error}"
-        ));
-    }
-    if let Err(error) = run_return_rule_command(config, "-4", "add", &ipv4, false) {
-        let _ = run_route_command(config, "-6", "del", &ipv6, true);
-        let _ = run_route_command(config, "-4", "del", &ipv4, true);
-        return Err(format!(
-            "failed to install IPv4 return policy for {ipv4}: {error}"
-        ));
-    }
-    if let Err(error) = run_return_rule_command(config, "-6", "add", &ipv6, false) {
-        let _ = run_return_rule_command(config, "-4", "del", &ipv4, true);
-        let _ = run_route_command(config, "-6", "del", &ipv6, true);
-        let _ = run_route_command(config, "-4", "del", &ipv4, true);
-        return Err(format!(
-            "failed to install IPv6 return policy for {ipv6}: {error}"
-        ));
-    }
-    Ok(())
+    install_route("-4", &ipv4)
+        .map_err(|e| format!("failed to install IPv4 return route {ipv4}: {e}"))?;
+    install_route("-6", &ipv6)
+        .map_err(|e| format!("failed to install IPv6 return route {ipv6}: {e}"))?;
+    run_return_rule_command(config, "-4", "add", &ipv4, false)
+        .map_err(|e| format!("failed to install IPv4 return policy for {ipv4}: {e}"))?;
+    run_return_rule_command(config, "-6", "add", &ipv6, false)
+        .map_err(|e| format!("failed to install IPv6 return policy for {ipv6}: {e}"))
 }
 
-pub(super) fn remove_routes(config: &NodeConfig, peer: &PeerState) -> Result<(), String> {
-    if config.route_table.is_none() {
-        return Ok(());
-    }
-    let mut errors = Vec::new();
-    if !peer.ipv4.is_empty() {
-        let ipv4 = host_route(&peer.ipv4, 32)?;
-        if let Err(error) = run_return_rule_command(config, "-4", "del", &ipv4, true) {
-            errors.push(format!("IPv4 policy {ipv4}: {error}"));
-        }
-        if let Err(error) = run_route_command(config, "-4", "del", &ipv4, true) {
-            errors.push(format!("IPv4 {ipv4}: {error}"));
-        }
-    }
-    if !peer.ipv6.is_empty() {
-        let ipv6 = host_route(&peer.ipv6, 128)?;
-        if let Err(error) = run_return_rule_command(config, "-6", "del", &ipv6, true) {
-            errors.push(format!("IPv6 policy {ipv6}: {error}"));
-        }
-        if let Err(error) = run_route_command(config, "-6", "del", &ipv6, true) {
-            errors.push(format!("IPv6 {ipv6}: {error}"));
-        }
-    }
-    if errors.is_empty() {
-        Ok(())
+pub(super) fn remove_return_host(
+    config: &NodeConfig,
+    host: std::net::IpAddr,
+    legacy: bool,
+    policy: bool,
+) -> Result<(), String> {
+    let (family, prefix) = if host.is_ipv4() {
+        ("-4", 32)
     } else {
-        Err(errors.join("; "))
+        ("-6", 128)
+    };
+    let route = format!("{host}/{prefix}");
+    let policy_result = if policy {
+        run_return_rule_command(config, family, "del", &route, legacy)
+    } else {
+        Ok(())
+    };
+    // Withdraw the advertisement even if the rule still needs a retry.
+    let route_result = run_route_command(config, family, "del", &route, legacy);
+    match (policy_result, route_result) {
+        (Err(policy), Err(route)) => Err(format!("policy {host}: {policy}; route {host}: {route}")),
+        (policy, route) => policy.and(route),
     }
 }
 
 pub(super) fn install_peer(config: &NodeConfig, peer: &PeerState) -> Result<(), String> {
     add_gateway_peer(config, &peer.public_key, &peer.ipv4, &peer.ipv6)?;
-    if let Err(error) = sync_routes(config, peer) {
-        let _ = remove_gateway_peer(config, &peer.public_key);
-        let _ = remove_routes(config, peer);
+    if let Err(mut error) = sync_routes(config, peer) {
+        // The journal was committed before installing this peer. Even if
+        // rollback is interrupted, a fresh process can finish the exact work.
+        if let Err(e) = remove_gateway_peer(config, &peer.public_key) {
+            error.push_str(&format!("; WireGuard rollback: {e}"));
+        }
+        for address in [&peer.ipv4, &peer.ipv6] {
+            if let Some(host) = host_address(address) {
+                if let Err(e) = remove_return_host(config, host, false, true) {
+                    error.push_str(&format!("; return path rollback: {e}"));
+                }
+            }
+        }
         return Err(error);
     }
     Ok(())
-}
-
-pub(super) fn remove_peer(config: &NodeConfig, peer: &PeerState) -> Result<(), String> {
-    let mut errors = Vec::new();
-    if let Err(error) = remove_gateway_peer(config, &peer.public_key) {
-        errors.push(format!("WireGuard peer {}: {error}", peer.public_key));
-    }
-    if let Err(error) = remove_routes(config, peer) {
-        errors.push(format!("return routes: {error}"));
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors.join("; "))
-    }
 }
 
 pub(super) fn set_gateway_up(config: &NodeConfig, up: bool) -> Result<(), String> {

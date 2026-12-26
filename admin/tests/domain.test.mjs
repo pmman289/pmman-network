@@ -70,6 +70,38 @@ test('gateway defaults require the Geosite notice even when DNS is left blank', 
   for (const gateway_ipv6 of ['0:0::/128', 'ff02::1/128', 'fd00::1/0'])
     assert.throws(() => network.buildNetwork({ ...draft, gateway_ipv6 }));
 });
+test('gateway edits preserve configured families and allow single-stack migration', () => {
+  const empty = network.networkDraft();
+  const v4 = { ...empty, gateway_ipv4: '192.0.2.1/24' };
+  const v6 = { ...empty, gateway_ipv6: 'fd88::1/64' };
+  const dual = { ...v4, gateway_ipv6: v6.gateway_ipv6 };
+  const original = network.buildNetwork(dual);
+  assert.throws(() => network.buildNetwork(v4, original), /IPv6 网关不能直接清空/);
+  assert.throws(() => network.buildNetwork(v6, original), /IPv4 网关不能直接清空/);
+  assert.throws(() => network.buildNetwork(empty, network.buildNetwork(v6)), /迁移/);
+  assert.throws(
+    () => network.buildNetwork({ ...v4, gateway_ipv4: ' ' }, network.buildNetwork(v4)),
+    /迁移/,
+  );
+  assert.deepEqual(network.buildNetwork(dual, network.buildNetwork(v4)), original);
+  const moved = network.buildNetwork(
+    { ...v6, gateway_ipv6: 'fd88::2/64' },
+    network.buildNetwork(v6),
+  );
+  assert.equal(moved.gateway_ipv4, null);
+  assert.equal(moved.gateway_ipv6, 'fd88::2/64');
+  assert.ok(network.replacesGateway(network.buildNetwork(v6), moved));
+  assert.equal(network.replacesGateway(network.buildNetwork(v4), original), false);
+  assert.equal(
+    network.replacesGateway(original, {
+      ...original,
+      gateway_ipv4: '192.0.2.1/32',
+      gateway_ipv6: 'fd88:0:0:0:0:0:0:1/96',
+      dns_servers: ['192.0.2.53'],
+    }),
+    false,
+  );
+});
 test('return table validation rejects built-in tables, aliases and non-decimal IDs', () => {
   for (const value of [
     '0',

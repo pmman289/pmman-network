@@ -1031,3 +1031,210 @@ fn postgres_only_rejects_overlapping_enabled_public_listener_ports() {
     store.save_entry(&second).unwrap();
     assert_eq!(store.entries().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn compact_poll_and_directory_preserve_large_routes_for_legacy_clients_only() {
+    use pmman_protocol::control::{COMPACT_NETWORK_VIEW, NETWORK_VIEW_HEADER};
+    let state = fixture();
+    let router = app(state.clone());
+    let routes4: Vec<_> = (0..100_000u32)
+        .map(|n| format!("{}/32", Ipv4Addr::from(0x08000000 + n)))
+        .collect();
+    let routes6: Vec<_> = (0..100_000u32)
+        .map(|n| {
+            format!(
+                "2001:0db8:1111:2222:3333:4444:{:04x}:{:04x}/128",
+                n >> 16,
+                n & 0xffff
+            )
+        })
+        .collect();
+    let mut req = request(
+        "POST",
+        "/v1/nodes/register",
+        "",
+        json!({
+            "node_id":"node-a","name":"A","wireguard_endpoint":"a.example:21001",
+            "probe_endpoint":"a.example:21002","server_public_key":STANDARD.encode([42; 32]),
+            "network":{"dns_servers":["192.0.2.53"],"ipv4_split_routes":routes4,"ipv6_split_routes":routes6}
+        }),
+    );
+    req.headers_mut()
+        .insert("x-pmman-node-token", "node-secret".parse().unwrap());
+    req.headers_mut()
+        .insert("prefer", "return=minimal".parse().unwrap());
+    let reply = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(reply.status(), StatusCode::NO_CONTENT);
+    assert_eq!(reply.headers()["preference-applied"], "return=minimal");
+    assert!(to_bytes(reply.into_body(), 1).await.unwrap().is_empty());
+
+    // A legacy consumer gets its original payload. New gateways need only
+    // live gateway settings and DNS, not a table used by old Windows clients.
+    for compact in [false, true] {
+        let mut req = request(
+            "POST",
+            "/v1/nodes/node-a/heartbeat",
+            "",
+            json!({"cleanup_ok":true}),
+        );
+        req.headers_mut()
+            .insert("x-pmman-node-token", "node-secret".parse().unwrap());
+        if compact {
+            req.headers_mut()
+                .insert(NETWORK_VIEW_HEADER, COMPACT_NETWORK_VIEW.parse().unwrap());
+        }
+        let reply = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let bytes = to_bytes(reply.into_body(), 16 * 1024 * 1024).await.unwrap();
+        if compact {
+            assert!(bytes.len() < 4096);
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["network"]["dns_servers"], json!(["192.0.2.53"]));
+            assert!(value["network"]["ipv4_split_routes"].is_null());
+            assert!(value["network"]["ipv6_split_routes"].is_null());
+        } else {
+            assert!(bytes.len() > 5 * 1024 * 1024);
+        }
+    }
+
+    {
+        let mut entries = state.node_access_entries.write().unwrap();
+        let mut other = entries.values().next().unwrap().clone();
+        other.entry_id = "second".into();
+        other.is_default = false;
+        other.wireguard_endpoint = "b.example:21001".into();
+        entries.insert(other.entry_id.clone(), other);
+    }
+    for compact in [false, true] {
+        let mut req = request("GET", "/v1/client/nodes", "u1", Value::Null);
+        if compact {
+            req.headers_mut()
+                .insert(NETWORK_VIEW_HEADER, COMPACT_NETWORK_VIEW.parse().unwrap());
+        }
+        let reply = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let bytes = to_bytes(reply.into_body(), 16 * 1024 * 1024).await.unwrap();
+        if compact {
+            assert!(bytes.len() < 4096);
+            let entries: Vec<pmman_protocol::NodeInfo> = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(entries.len(), 2);
+            assert!(entries
+                .iter()
+                .all(|entry| entry.physical_node_id == "node-a"));
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(value[0].get("network").is_none());
+        } else {
+            assert!(bytes.len() > 10 * 1024 * 1024);
+            let entries: Vec<ClientNodeEntrySummary> = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                entries[0]
+                    .network
+                    .as_ref()
+                    .unwrap()
+                    .ipv4_split_routes
+                    .as_ref()
+                    .unwrap()
+                    .len(),
+                100_000
+            );
+            assert_eq!(
+                entries[1]
+                    .network
+                    .as_ref()
+                    .unwrap()
+                    .ipv6_split_routes
+                    .as_ref()
+                    .unwrap()
+                    .len(),
+                100_000
+            );
+        }
+    }
+    for entry in state.node_access_entries.write().unwrap().values_mut() {
+        entry.enabled = false;
+    }
+    let reply = router
+        .oneshot(request("GET", "/v1/client/nodes", "u1", Value::Null))
+        .await
+        .unwrap();
+    assert_eq!(json_body(reply).await, json!([]));
+}
+
+#[tokio::test]
+async fn conditional_revoke_cannot_disconnect_a_replacement_generation() {
+    let state = fixture();
+    let router = app(state.clone());
+    let mut device = legacy_device();
+    device.node_id = "node-a".into();
+    let id = device.device_id;
+    let path = format!("/v1/admin/devices/{id}/revoke");
+    let send = |expected: &str, duplicate: bool| {
+        let mut req = request("POST", &path, "admin", Value::Null);
+        let header = "x-pmman-expected-device-generation";
+        req.headers_mut().append(header, expected.parse().unwrap());
+        if duplicate {
+            req.headers_mut().append(header, expected.parse().unwrap());
+        }
+        router.clone().oneshot(req)
+    };
+    let first = format!("{}:{}", device.config_version, device.public_key);
+    device.config_version += 1;
+    let current = format!("{}:{}", device.config_version, device.public_key);
+    state.devices.write().unwrap().insert(id, device);
+    for (expected, duplicate) in [
+        (&first, false),
+        (&current, true),
+        (&"2:other".to_string(), false),
+    ] {
+        assert_eq!(
+            send(expected, duplicate).await.unwrap().status(),
+            StatusCode::PRECONDITION_FAILED
+        );
+        assert_eq!(state.devices.read().unwrap()[&id].status, "active");
+    }
+    assert_eq!(
+        send(&current, false).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(state.devices.read().unwrap()[&id].status, "revoked");
+}
+
+#[tokio::test]
+async fn expected_node_limit_is_checked_in_the_mutation_lock() {
+    let state = fixture();
+    let router = app(state.clone());
+    let send = |expected: &str, new: u32| {
+        let mut req = request(
+            "POST",
+            "/v1/admin/nodes/node-a",
+            "admin",
+            json!({
+                "enabled":true,"rate_limit":{"uploadMbps":new,"downloadMbps":3}
+            }),
+        );
+        req.headers_mut()
+            .insert("x-pmman-expected-node-rate", expected.parse().unwrap());
+        router.clone().oneshot(req)
+    };
+    let (one, two) = tokio::join!(send("0:0", 2), send("0:0", 5));
+    let mut outcomes = [
+        one.unwrap().status().as_u16(),
+        two.unwrap().status().as_u16(),
+    ];
+    outcomes.sort();
+    assert_eq!(outcomes, [200, 412]);
+    let rate = {
+        let mut nodes = state.nodes.write().unwrap();
+        let node = nodes.get_mut("node-a").unwrap();
+        node.enabled = false;
+        node.rate_limit
+    };
+    let expected = format!("{}:{}", rate.upload_mbps, rate.download_mbps);
+    assert_eq!(
+        send(&expected, 7).await.unwrap().status(),
+        StatusCode::PRECONDITION_FAILED
+    );
+    let nodes = state.nodes.read().unwrap();
+    assert!(!nodes["node-a"].enabled);
+    assert_eq!(nodes["node-a"].rate_limit, rate);
+}

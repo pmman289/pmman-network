@@ -29,6 +29,9 @@ use config::*;
 #[path = "../node/gateway.rs"]
 mod gateway;
 use gateway::*;
+#[path = "../gateway_transition.rs"]
+mod gateway_transition;
+use gateway_transition::{GatewayTransition, GATEWAY_PROTOCOL};
 #[path = "../node/forward.rs"]
 mod forward;
 use forward::*;
@@ -83,6 +86,10 @@ struct NodeConfig {
     private_key_path: String,
     ipv4_address: Option<String>,
     ipv6_address: Option<String>,
+    // A pre-upgrade process may have installed these even when registration
+    // failed. They may be retired on the first confirmed gateway snapshot,
+    // but must never be reinstalled from a stale environment.
+    bootstrap_addresses: Vec<std::net::IpAddr>,
     listen_port: u16,
     server_public_key: String,
     wg_binary: String,
@@ -135,6 +142,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 #[derive(Serialize)]
 struct NodeRegistration<'a> {
+    gateway_protocol: u8,
     node_id: &'a str,
     name: &'a str,
     probe_endpoint: &'a str,
@@ -168,6 +176,8 @@ struct UpdateRetryState {
 #[derive(Deserialize)]
 struct NodeHeartbeatResponse {
     #[serde(default)]
+    gateway_transition: Option<GatewayTransition>,
+    #[serde(default)]
     cleanup_only: bool,
     #[serde(default)]
     relay_peers: Vec<RelayPeer>,
@@ -196,6 +206,8 @@ struct ActiveNodePeer {
 }
 #[derive(Clone, Serialize, Default)]
 struct NodeHeartbeatRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    applied_gateway_transition: Option<Uuid>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     cleanup_only: bool,
     applied: Vec<AppliedPeer>,
@@ -242,15 +254,31 @@ fn initialize_network(
     Ok(probe)
 }
 
+/// A registration may describe an old bootstrap long after an operator moved
+/// a gateway. Never install it at startup or during offline quarantine.
+fn initial_runtime_config(bootstrap: &NodeConfig) -> NodeConfig {
+    NodeConfig {
+        bootstrap_addresses: [&bootstrap.ipv4_address, &bootstrap.ipv6_address]
+            .into_iter()
+            .flatten()
+            .filter_map(|address| host_address(address))
+            .collect(),
+        ipv4_address: None,
+        ipv6_address: None,
+        ..bootstrap.clone()
+    }
+}
+
 fn main() -> Result<(), String> {
     let config = config_from_environment();
     let mut master = MasterSync::new(&config)?;
     let shutdown = shutdown_receiver()?;
     let relay = Arc::new(RwLock::new(RelayRegistry::default()));
-    let _probe = initialize_network(&config, Arc::clone(&relay))?;
+    let runtime_config = initial_runtime_config(&config);
+    let _probe = initialize_network(&runtime_config, Arc::clone(&relay))?;
     let state = NodeState {
         pmmandns: Arc::new(PmmanDnsRuntime::default()),
-        config: Arc::new(RwLock::new(config.clone())),
+        config: Arc::new(RwLock::new(runtime_config)),
         peers: Arc::new(RwLock::new(HashMap::new())),
         authorization: Arc::new(Mutex::new(AuthorizationState::default())),
     };
