@@ -269,6 +269,7 @@ pub(super) async fn get_client_forward_quota(
         limit: policy.max_active_forwards,
         used,
         available: policy.max_active_forwards.saturating_sub(used),
+        allowed_target_ports: policy.allowed_target_ports,
     }))
 }
 

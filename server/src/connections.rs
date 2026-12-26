@@ -8,6 +8,8 @@ pub(super) struct Device {
     pub(super) username: String,
     pub(super) public_key: String,
     pub(super) node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) legacy_peer: Option<LegacyPeer>,
     #[serde(default)]
     pub(super) entry_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -31,6 +33,15 @@ impl Device {
     }
     pub(super) fn belongs_to_node(&self, node_id: &str) -> bool {
         self.node_id == node_id && !self.local_gateway()
+    }
+    pub(super) fn gateway_cleanup_pending(&self, gateway: &GatewayConfig) -> bool {
+        self.local_gateway()
+            && self.status == "revoked"
+            && match &self.legacy_peer {
+                Some(LegacyPeer::Installed(_)) => true,
+                Some(LegacyPeer::Removed) => false,
+                None => gateway.interface.is_some(),
+            }
     }
 }
 
@@ -159,7 +170,10 @@ pub(super) fn load_device_registry(state: &AppState) -> Result<(), String> {
             return Err("设备 ID 与记录索引不一致".into());
         }
         // Very old physical-node records may predate the access directory.
-        if device.local_gateway() && state.gateway.interface.is_none() {
+        if device.local_gateway()
+            && device.legacy_peer.is_none()
+            && state.gateway.interface.is_none()
+        {
             if let Some(default) = state
                 .node_access_entries
                 .read()
@@ -170,11 +184,20 @@ pub(super) fn load_device_registry(state: &AppState) -> Result<(), String> {
                 device.entry_id = Some(default.entry_id.clone());
             }
         }
+        // Older local records carry a key but predate interface tracking.
+        // Bind once, before the recovery transaction, never to a replacement
+        // interface on subsequent restarts.
+        if device.local_gateway() && device.status != "released" && device.legacy_peer.is_none() {
+            device.legacy_peer = state.gateway.interface.clone().map(LegacyPeer::Installed);
+        }
     }
     revoke_restored_devices(&mut devices);
     // A pre-PostgreSQL database can contain mappings without a device file.
     // Reconcile even an empty device set before authorizing the first node.
     lifecycle::recover(database, state, &devices, payload.is_some())?;
+    if lifecycle::reconcile_gateway(state, &mut devices, None).is_err() {
+        eprintln!("{}", serde_json::json!({"event":"gateway_cleanup_pending"}));
+    }
     *state.devices.write().expect("device registry poisoned") = devices;
     Ok(())
 }
@@ -322,7 +345,7 @@ fn register_selected_device(
     }
     let fixed_pair = user_fixed_pair(&account).map_err(server_error)?;
     let (used4, used6) = address_occupancy(&users, &devices, Some(&principal.user_id));
-    let existing = devices
+    let mut existing = devices
         .values()
         .find(|d| d.user_id == principal.user_id)
         .cloned();
@@ -353,6 +376,29 @@ fn register_selected_device(
             server_error(format!("地址池已耗尽（{}，可用地址：0）", pool.ipv4_cidr()))
         })?
     };
+    if let Some(old) = existing
+        .as_mut()
+        .filter(|d| d.gateway_cleanup_pending(&state.gateway))
+    {
+        // Overwriting the only copy of an unremoved key would make future
+        // retries impossible. Reinstalling that same key/address on its own
+        // interface instead supersedes the old generation under this lock.
+        let replacing_same_peer = apply_gateway_peer
+            && old.public_key == input.public_key
+            && old.ipv4 == pair.0
+            && old.ipv6 == pair.1
+            && match &old.legacy_peer {
+                Some(LegacyPeer::Installed(interface)) => {
+                    state.gateway.interface.as_ref() == Some(interface)
+                }
+                _ => state.gateway.interface.is_some(),
+            };
+        if !replacing_same_peer {
+            lifecycle::reconcile_gateway(state, &mut devices, Some(&[old.device_id]))
+                .map_err(|error| release_error(StatusCode::CONFLICT, error))?;
+            *old = devices[&old.device_id].clone();
+        }
+    }
     if let Some(existing) = &existing {
         if address_registry.is_some() && (existing.ipv4 != pair.0 || existing.ipv6 != pair.1) {
             let forwards: Vec<_> = state
@@ -442,6 +488,12 @@ fn register_selected_device(
         username: principal.username.clone(),
         public_key: input.public_key,
         node_id: node_id.into(),
+        legacy_peer: state
+            .gateway
+            .interface
+            .clone()
+            .filter(|_| apply_gateway_peer)
+            .map(LegacyPeer::Installed),
         entry_id: entry.map(|e| e.entry_id.clone()),
         split_route_source: input.split_route_source,
         ipv4: pair.0.clone(),
@@ -1048,6 +1100,9 @@ pub(super) async fn revoke(
         if existing.user_id != principal.user_id || existing.public_key != input.public_key {
             return StatusCode::FORBIDDEN;
         }
+        if existing.status == "released" {
+            return StatusCode::NO_CONTENT;
+        }
         let mut next = devices.clone();
         let device = next.get_mut(&id).expect("device disappeared");
         device.status = "revoked".into();
@@ -1063,7 +1118,7 @@ pub(super) async fn revoke(
         (existing, node_id)
     };
     if device.local_gateway() {
-        return lifecycle::cleanup_gateway(&state, vec![device.public_key]);
+        return lifecycle::cleanup_gateway(&state, &[id]);
     }
     let requested_at = Utc::now();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -1131,7 +1186,7 @@ pub(super) async fn admin_revoke(
         existing
     };
     if device.local_gateway() {
-        return lifecycle::cleanup_gateway(&state, vec![device.public_key]);
+        return lifecycle::cleanup_gateway(&state, &[id]);
     }
     StatusCode::NO_CONTENT
 }

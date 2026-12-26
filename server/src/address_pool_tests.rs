@@ -828,6 +828,7 @@ fn cleanup_device() -> Device {
         username: "u1".into(),
         public_key: "cleanup-key".into(),
         node_id: "node-a".into(),
+        legacy_peer: None,
         entry_id: None,
         split_route_source: None,
         ipv4: "10.88.0.10".into(),

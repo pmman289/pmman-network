@@ -10,6 +10,7 @@ Neither Windows package is executed. All test data is disposable.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 from pathlib import Path
@@ -119,6 +120,13 @@ def inside(args):
         directory = REPO / "artifacts" / kind
         directory.mkdir()
         env[f"PMMAN_{kind}_DIR"] = str(directory)
+    # A bad key must be rejected before a fresh master mutates the database.
+    bad = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+    probe = subprocess.run([master], env={**env, "PMMAN_CLIENT_RELEASE_PRIVATE_KEY": bad},
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+    check(probe.returncode != 0 and b"does not match the embedded" in probe.stderr
+          and all(v.encode() not in probe.stderr + probe.stdout for v in (seed, bad, password, database_password)),
+          "unmatched signer refused at startup without logging credentials")
     with launch(master, env=env):
         wait_for(lambda: request("/healthz") == b"ok", "master startup", 45)
         request(ADMIN, expected=401)

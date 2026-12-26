@@ -1,6 +1,9 @@
 //! Node binaries and managed DNS assets. Downloads require a bound identity.
 use super::*;
 
+#[path = "release_version.rs"]
+mod release_version;
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct NodeRelease {
@@ -31,9 +34,7 @@ pub(super) fn current_node_release(state: &AppState) -> Result<Option<NodeReleas
         &fs::read(&manifest_path).map_err(|error| format!("无法读取节点资源清单：{error}"))?,
     )
     .map_err(|error| format!("节点资源清单格式错误：{error}"))?;
-    if release.version.is_empty()
-        || release.version.len() > 128
-        || release.version.chars().any(char::is_control)
+    if !release_version::valid(&release.version)
         || release.size == 0
         || release.size > 256 * 1024 * 1024
         || release.sha256.len() != 64

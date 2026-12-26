@@ -677,7 +677,7 @@ pub(super) async fn set_user_status(
         .enabled = input.enabled;
     let mut next_devices = devices.clone();
     let mut ids = Vec::new();
-    let mut keys = Vec::new();
+    let mut local_ids = Vec::new();
     if !input.enabled {
         for device in next_devices
             .values_mut()
@@ -687,7 +687,7 @@ pub(super) async fn set_user_status(
             device.last_seen_at = Utc::now();
             ids.push(device.device_id);
             if device.local_gateway() {
-                keys.push(device.public_key.clone());
+                local_ids.push(device.device_id);
             }
         }
     }
@@ -703,7 +703,7 @@ pub(super) async fn set_user_status(
     }
     drop(users);
     drop(devices);
-    lifecycle::cleanup_gateway(&state, keys)
+    lifecycle::cleanup_gateway(&state, &local_ids)
 }
 
 pub(super) async fn reset_password(
@@ -801,16 +801,11 @@ pub(super) async fn set_user_capabilities(
         }) {
             device.status = "revoked".into();
             device.last_seen_at = Utc::now();
-            revoked.push((
-                device.device_id,
-                device.local_gateway().then(|| device.public_key.clone()),
-            ));
+            revoked.push(device.device_id);
         }
         (next, revoked)
     };
-    let (ids, keys): (Vec<_>, Vec<_>) = revoked.into_iter().unzip();
-    let keys = keys.into_iter().flatten().collect();
-    let mut change = lifecycle::Revocation::new(&next_devices, ids);
+    let mut change = lifecycle::Revocation::new(&next_devices, revoked.clone());
     change.users = Some(&next);
     if change.commit(&state).is_err() {
         return StatusCode::SERVICE_UNAVAILABLE;
@@ -819,7 +814,7 @@ pub(super) async fn set_user_capabilities(
     *users = next;
     drop(users);
     drop(devices);
-    lifecycle::cleanup_gateway(&state, keys)
+    lifecycle::cleanup_gateway(&state, &revoked)
 }
 
 pub(super) fn load_user_registry(state: &AppState) -> Result<(), String> {

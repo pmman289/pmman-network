@@ -107,7 +107,7 @@ struct AppState {
     orphan_targets: Arc<RwLock<lifecycle::OrphanTargets>>,
     geosite_dir: Option<PathBuf>,
     client_release_dir: Option<PathBuf>,
-    client_release_private_key: Option<String>,
+    client_release_private_key: Option<Arc<SigningKey>>,
     diagnostic_dir: Option<PathBuf>,
     gateway: GatewayConfig,
 }
@@ -123,6 +123,8 @@ fn server_error(error: String) -> (StatusCode, Json<ErrorResponse>) {
 
 fn main() {
     validate_production_storage_configuration();
+    // Refuse a misconfigured signer before connecting to (and migrating) PostgreSQL.
+    let release_key = release_signing_key().expect("invalid client release signing configuration");
     // Refuse a duplicate local process before touching durable state.
     let addr: SocketAddr = env::var("PMMAN_MASTER_LISTEN")
         .unwrap_or_else(|_| "127.0.0.1:8080".into())
@@ -146,14 +148,19 @@ fn main() {
     } else {
         HashMap::new()
     };
-    let state =
-        new_state_with_database(GatewayConfig::from_environment(), bootstrap, Some(database));
+    let state = new_state_with_database(
+        GatewayConfig::from_environment(),
+        bootstrap,
+        Some(database),
+        release_key,
+    );
     load_network_settings(&state).expect("invalid network settings storage");
     load_user_registry(&state).expect("invalid user storage");
-    load_node_registry(&state).expect("invalid node enrollment storage/bootstrap");
+    load_node_registry(&state).expect("invalid node enrollment storage");
     load_node_access_entries(&state).expect("invalid node access entry storage/bootstrap");
     load_device_registry(&state).expect("invalid device storage");
     address_pools::initialize(&state).expect("invalid address pool storage/migration");
+    load_node_bootstrap(&state).expect("invalid node enrollment bootstrap");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

@@ -106,84 +106,18 @@ impl PmmanDnsRuntime {
         network: &NodeNetworkConfig,
         _peers: &[ActiveNodePeer],
     ) -> Result<(), String> {
-        network.validate_managed_dns()?;
-        if !network.managed_dns_enabled() {
+        let Some(pmman_protocol::dns::NodePolicy {
+            listen,
+            domestic_upstreams,
+            foreign_upstreams,
+            domestic_rules,
+            foreign_rules,
+            default_group,
+        }) = pmman_protocol::dns::node_policy(network)?
+        else {
             self.stop();
             return Ok(());
-        }
-        let gateway_ips: HashSet<_> = [
-            config.ipv4_address.as_deref(),
-            config.ipv6_address.as_deref(),
-        ]
-        .into_iter()
-        .filter_map(|v| v.and_then(host_address))
-        .collect();
-        let mut listen = Vec::new();
-        for value in &network.dns_servers {
-            let ip = value
-                .parse::<std::net::IpAddr>()
-                .map_err(|_| "pmmandns 监听地址无效".to_string())?;
-            if !gateway_ips.contains(&ip) {
-                return Err("pmmandns 监听地址必须是节点 WireGuard 网关地址".into());
-            }
-            let address = SocketAddr::new(ip, 53);
-            let value = if ip.is_ipv6() {
-                format!("[{ip}]:53")
-            } else {
-                address.to_string()
-            };
-            if !listen.contains(&value) {
-                listen.push(value);
-            }
-        }
-        if listen.is_empty() {
-            return Err("pmmandns 需要至少一个节点 WireGuard 网关地址".into());
-        }
-        // A WireGuard interface can lose its addresses when it is quarantined
-        // during lease reconciliation. Re-apply them before binding the Go
-        // daemon so an IPv6 listener never races the interface recovery.
-        let legacy = network.pmmandns_upstreams.clone();
-        let domestic_upstreams = if network.pmmandns_domestic_upstreams.is_empty() {
-            legacy.clone()
-        } else {
-            network.pmmandns_domestic_upstreams.clone()
         };
-        let foreign_upstreams = if network.pmmandns_foreign_upstreams.is_empty() {
-            legacy
-        } else {
-            network.pmmandns_foreign_upstreams.clone()
-        };
-        if domestic_upstreams.is_empty() || foreign_upstreams.is_empty() {
-            return Err("pmmandns 必须同时配置国内和国外 DNS 上游".into());
-        }
-        for upstream in domestic_upstreams.iter().chain(foreign_upstreams.iter()) {
-            let endpoint = pmman_protocol::dns::endpoint(upstream)
-                .map_err(|_| format!("pmmandns 上游地址无效：{upstream}"))?;
-            if gateway_ips.contains(&endpoint.ip()) {
-                return Err("pmmandns 上游不能指向节点自身监听地址".into());
-            }
-        }
-
-        let mut domestic_rules = network.pmmandns_domestic_rules.clone();
-        let mut foreign_rules = network.pmmandns_foreign_rules.clone();
-        for rule in &network.pmmandns_rules {
-            let same_as = |group: &[String]| {
-                !rule.upstreams.is_empty()
-                    && rule.upstreams.len() == group.len()
-                    && rule.upstreams.iter().all(|value| group.contains(value))
-            };
-            if same_as(&domestic_upstreams) {
-                domestic_rules.push(rule.suffix.clone());
-            } else if same_as(&foreign_upstreams) {
-                foreign_rules.push(rule.suffix.clone());
-            } else {
-                return Err(format!(
-                    "pmmandns 规则 {} 的上游必须归属国内或国外 DNS 组",
-                    rule.suffix
-                ));
-            }
-        }
-
         let (geosite_file, geosite_domestic, geosite_foreign, geosite_version) = self
             .geosite
             .lock()
@@ -208,17 +142,8 @@ impl PmmanDnsRuntime {
         }));
         let domestic_rules_path = directory.join("domestic.txt");
         let foreign_rules_path = directory.join("foreign.txt");
-        let default_group = match network
-            .pmmandns_default_group
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "domestic" => "domestic",
-            _ => "foreign",
-        };
         let payload = PmmanDnsConfig {
-            listen,
+            listen: listen.into_iter().map(|addr| addr.to_string()).collect(),
             domestic_upstreams,
             foreign_upstreams,
             domestic_rules: vec![domestic_rules_path.to_string_lossy().into_owned()],

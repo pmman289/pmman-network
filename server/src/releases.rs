@@ -267,14 +267,10 @@ fn sign_client_release(
     state: &AppState,
     mut manifest: ClientReleaseManifest,
 ) -> Result<ClientReleaseManifest, String> {
-    let encoded = state
+    let key = state
         .client_release_private_key
         .as_deref()
         .ok_or_else(|| "主控未配置客户端发布签名私钥".to_string())?;
-    let bytes = STANDARD
-        .decode(encoded.trim())
-        .map_err(|_| "发布签名私钥格式无效")?;
-    let key = SigningKey::from_bytes(&bytes.try_into().map_err(|_| "发布签名私钥长度无效")?);
     manifest.signature = STANDARD.encode(key.sign(&manifest.signing_bytes()?).to_bytes());
     manifest.verify(
         include_str!("../../config/client-update-public-key.txt"),

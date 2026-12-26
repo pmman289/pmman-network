@@ -45,10 +45,74 @@ pub(super) fn atomic_write(path: &PathBuf, bytes: &[u8], private: bool) -> Resul
     result
 }
 
+fn checked_signer(encoded: &str, public: &str) -> Result<SigningKey, &'static str> {
+    let bytes = STANDARD
+        .decode(encoded.trim())
+        .map_err(|_| "invalid signing key encoding")?;
+    let key = SigningKey::from_bytes(&bytes.try_into().map_err(|_| "invalid signing key length")?);
+    if STANDARD.encode(key.verifying_key().as_bytes()) != public.trim() {
+        return Err("configured signing key does not match the embedded client release public key");
+    }
+    Ok(key)
+}
+
+fn read_signing_key(path: &std::path::Path) -> Result<Option<String>, &'static str> {
+    use std::io::Read;
+    let error = "unable to read configured client release signing key";
+    let metadata = fs::symlink_metadata(path).map_err(|_| error)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        // Compose bind-mounts /dev/null when online signing is disabled.
+        if metadata.file_type().is_char_device()
+            && metadata.rdev() == fs::metadata("/dev/null").map_err(|_| error)?.rdev()
+        {
+            return Ok(None);
+        }
+    }
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 128 {
+        return Err(error);
+    }
+    let mut value = String::new();
+    fs::File::open(path)
+        .map_err(|_| error)?
+        .take(129)
+        .read_to_string(&mut value)
+        .map_err(|_| error)?;
+    if value.len() > 128 {
+        return Err(error);
+    }
+    Ok(Some(value))
+}
+
+pub(super) fn release_signing_key() -> Result<Option<Arc<SigningKey>>, &'static str> {
+    let encoded = match env::var("PMMAN_CLIENT_RELEASE_PRIVATE_KEY") {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotUnicode(_)) => return Err("invalid signing key encoding"),
+        Err(env::VarError::NotPresent) => {
+            match env::var_os("PMMAN_CLIENT_RELEASE_PRIVATE_KEY_FILE") {
+                Some(path) => read_signing_key(std::path::Path::new(&path))?,
+                None => None,
+            }
+        }
+    };
+    encoded
+        .as_deref()
+        .map(|key| {
+            checked_signer(
+                key,
+                include_str!("../../config/client-update-public-key.txt"),
+            )
+            .map(Arc::new)
+        })
+        .transpose()
+}
+
 pub(super) fn new_state_with_database(
     gateway: GatewayConfig,
     users: HashMap<String, UserAccount>,
     database: Option<Arc<db::PgStore>>,
+    client_release_private_key: Option<Arc<SigningKey>>,
 ) -> AppState {
     let port_forward_store = match database.as_deref() {
         Some(database) => port_forward::PortForwardStore::from_database(database),
@@ -92,13 +156,7 @@ pub(super) fn new_state_with_database(
         port_forward_store,
         geosite_dir: env::var("PMMAN_GEOSITE_DIR").ok().map(PathBuf::from),
         client_release_dir: env::var("PMMAN_CLIENT_RELEASE_DIR").ok().map(PathBuf::from),
-        client_release_private_key: env::var("PMMAN_CLIENT_RELEASE_PRIVATE_KEY").ok().or_else(
-            || {
-                env::var("PMMAN_CLIENT_RELEASE_PRIVATE_KEY_FILE")
-                    .ok()
-                    .and_then(|path| fs::read_to_string(path).ok())
-            },
-        ),
+        client_release_private_key,
         diagnostic_dir: env::var("PMMAN_DIAGNOSTIC_DIR")
             .ok()
             .filter(|value| !value.trim().is_empty())
@@ -135,5 +193,49 @@ pub(super) fn validate_production_storage_configuration() {
         if !path.is_dir() {
             panic!("{name} directory does not exist: {}", path.display());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_explicit_signer_must_match_the_pinned_public_key() {
+        let mut seed = [0; 32];
+        seed[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+        seed[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+        let public = STANDARD.encode(SigningKey::from_bytes(&seed).verifying_key().as_bytes());
+        assert!(checked_signer(&STANDARD.encode(seed), &public).is_ok());
+        seed[0] ^= 1;
+        assert!(checked_signer(&STANDARD.encode(seed), &public).is_err());
+        for invalid in ["", "invalid", &STANDARD.encode(&seed[..31])] {
+            assert!(checked_signer(invalid, &public).is_err());
+        }
+    }
+
+    #[test]
+    fn disabled_signer_is_distinct_from_missing_or_invalid_configuration() {
+        let base = env::temp_dir().join(format!("pmman-key-test-{}", Uuid::new_v4()));
+        fs::create_dir(&base).unwrap();
+        let empty = base.join("empty");
+        assert!(read_signing_key(&empty).is_err());
+        fs::write(&empty, []).unwrap();
+        assert!(read_signing_key(&empty).is_err());
+        fs::write(&empty, [0; 129]).unwrap();
+        assert!(read_signing_key(&empty).is_err());
+        assert!(read_signing_key(&base).is_err());
+        #[cfg(unix)]
+        {
+            assert!(read_signing_key(std::path::Path::new("/dev/null"))
+                .unwrap()
+                .is_none());
+            let link = base.join("symlink");
+            std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+            assert!(read_signing_key(&link).is_err());
+            fs::remove_file(link).unwrap();
+        }
+        fs::remove_file(empty).unwrap();
+        fs::remove_dir(base).unwrap();
     }
 }

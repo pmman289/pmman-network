@@ -262,12 +262,12 @@ pub(super) async fn observe(
             }
             response = replacement;
         }
-        if !route.starts_with("/v1/client/releases/") || !status.is_success() {
-            response.headers_mut().insert(
-                header::CACHE_CONTROL,
-                header::HeaderValue::from_static("no-store"),
-            );
-        }
+        // An operator can withdraw a release. An intermediate cache must
+        // never advertise a stale "latest" pointer after that transition.
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
         eprintln!(
             "{}",
             serde_json::json!({

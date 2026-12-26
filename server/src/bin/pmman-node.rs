@@ -168,6 +168,8 @@ struct UpdateRetryState {
 #[derive(Deserialize)]
 struct NodeHeartbeatResponse {
     #[serde(default)]
+    cleanup_only: bool,
+    #[serde(default)]
     relay_peers: Vec<RelayPeer>,
     active: Vec<ActiveNodePeer>,
     route_table: Option<String>,
@@ -194,6 +196,8 @@ struct ActiveNodePeer {
 }
 #[derive(Clone, Serialize, Default)]
 struct NodeHeartbeatRequest {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    cleanup_only: bool,
     applied: Vec<AppliedPeer>,
     errors: Vec<SyncError>,
     route_table: Option<String>,
@@ -240,7 +244,7 @@ fn initialize_network(
 
 fn main() -> Result<(), String> {
     let config = config_from_environment();
-    network_config(&config)?;
+    let mut master = MasterSync::new(&config)?;
     let shutdown = shutdown_receiver()?;
     let relay = Arc::new(RwLock::new(RelayRegistry::default()));
     let _probe = initialize_network(&config, Arc::clone(&relay))?;
@@ -267,43 +271,35 @@ fn main() -> Result<(), String> {
         "{}",
         serde_json::json!({"event":"node_started","node_id":config.node_id})
     );
-    let mut registered = false;
     let mut failures = 0u32;
     let mut updater = UpdateManager::default();
     loop {
-        let config = state.config.read().expect("node config poisoned").clone();
-        let result = (|| {
-            if !registered {
-                register_with_master(&config)?;
-            }
-            let mut report = state
-                .authorization
-                .lock()
-                .expect("authorization gate poisoned")
-                .report
-                .clone();
-            report.resource_version = config.release_version.clone();
-            heartbeat(&config, &report)
-        })();
-        let delay = match result {
-            Ok(snapshot) => {
-                let now = Instant::now();
-                let desired = accept_heartbeat(&state, &relay, snapshot);
+        let registered = master.registered();
+        let delay = match master.poll(&state, &relay) {
+            Ok(PollResult::Authorized { received, desired }) => {
                 if !registered || failures != 0 {
                     println!(
                         "{}",
                         serde_json::json!({"event":"node_synchronized","node_id":config.node_id,"previous_failures":failures})
                     );
                 }
-                registered = true;
                 failures = 0;
-                if now.elapsed() < MASTER_AUTH_LEASE {
+                if received.elapsed() < MASTER_AUTH_LEASE {
                     updater.observe(&config, desired);
                 }
                 Duration::from_secs(1)
             }
+            Ok(PollResult::CleanupOnly) => {
+                if registered || failures != 0 {
+                    println!(
+                        "{}",
+                        serde_json::json!({"event":"node_cleanup_confirmed","node_id":config.node_id})
+                    );
+                }
+                failures = 0;
+                Duration::from_secs(8)
+            }
             Err(error) => {
-                registered = false;
                 failures = failures.saturating_add(1);
                 if failures.is_power_of_two() || failures.is_multiple_of(30) {
                     eprintln!(

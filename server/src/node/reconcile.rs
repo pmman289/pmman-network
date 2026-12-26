@@ -401,6 +401,41 @@ pub(super) fn expire_authorization(state: &NodeState, relay: &RwLock<RelayRegist
     if !authorization.expired(now) || authorization.quarantined {
         return;
     }
+    withdraw_authorization(state, relay, &mut authorization, Vec::new());
+}
+
+/// Disable all traffic before acknowledging a disabled node. A restart has
+/// no in-memory leases, so the kernel inventory is authoritative here too.
+pub(super) fn cleanup_report(
+    state: &NodeState,
+    relay: &RwLock<RelayRegistry>,
+    revoked_forward_ids: Vec<String>,
+) -> Result<NodeHeartbeatRequest, String> {
+    let mut authorization = state
+        .authorization
+        .lock()
+        .expect("authorization gate poisoned");
+    authorization.last_heartbeat = None;
+    if !authorization.quarantined || !revoked_forward_ids.is_empty() {
+        withdraw_authorization(state, relay, &mut authorization, revoked_forward_ids);
+    }
+    if !authorization.report.cleanup_ok {
+        return Err("disabled node cleanup incomplete".into());
+    }
+    Ok(NodeHeartbeatRequest {
+        cleanup_only: true,
+        cleanup_ok: true,
+        released_forward_ids: std::mem::take(&mut authorization.report.released_forward_ids),
+        ..Default::default()
+    })
+}
+
+fn withdraw_authorization(
+    state: &NodeState,
+    relay: &RwLock<RelayRegistry>,
+    authorization: &mut AuthorizationState,
+    revoked_forward_ids: Vec<String>,
+) {
     // DNS is part of the node authorization boundary.  Do not leave the
     // resolver serving the internal interface after the master lease expires.
     state.pmmandns.stop();
@@ -424,6 +459,7 @@ pub(super) fn expire_authorization(state: &NodeState, relay: &RwLock<RelayRegist
     authorization.report = reconcile(
         state,
         NodeHeartbeatResponse {
+            cleanup_only: true,
             relay_peers: Vec::new(),
             active: Vec::new(),
             route_table,
@@ -431,7 +467,7 @@ pub(super) fn expire_authorization(state: &NodeState, relay: &RwLock<RelayRegist
             release: None,
             geosite: None,
             port_forwards: Vec::new(),
-            revoked_forward_ids: Vec::new(),
+            revoked_forward_ids,
             port_forward_snat_ipv4: None,
         },
         &mut authorization.pending_cleanup,
@@ -442,6 +478,7 @@ pub(super) fn expire_authorization(state: &NodeState, relay: &RwLock<RelayRegist
     authorization.report.cleanup_ok &= down;
     authorization.quarantined = authorization.report.cleanup_ok;
     if !authorization.report.cleanup_ok {
-        eprintln!("expired authorization cleanup incomplete; retrying");
+        authorization.report.released_forward_ids.clear();
+        eprintln!("authorization cleanup incomplete; retrying");
     }
 }

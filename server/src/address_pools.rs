@@ -340,6 +340,94 @@ fn valid_host(value: &str, family: u8) -> Result<IpAddr, String> {
     }
     Ok(ip)
 }
+
+fn gateway_addresses(network: &NodeNetworkConfig) -> impl Iterator<Item = IpAddr> + '_ {
+    [
+        network.gateway_ipv4.as_deref(),
+        network.gateway_ipv6.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|s| s.split('/').next()?.parse().ok())
+}
+
+/// The reverse of allocation_exclusions. Acquire after devices and before
+/// nodes, and retain through publication so a concurrent reservation cannot
+/// pass the allocator's gateway check while a node changes its addresses.
+pub(super) struct GatewayReservations<'a> {
+    users: std::sync::RwLockReadGuard<'a, HashMap<String, UserAccount>>,
+    registry: std::sync::RwLockReadGuard<'a, Option<Registry>>,
+    orphans: std::sync::RwLockReadGuard<'a, lifecycle::OrphanTargets>,
+}
+
+impl<'a> GatewayReservations<'a> {
+    pub fn read(state: &'a AppState) -> Self {
+        Self {
+            users: state.users.read().expect("user registry poisoned"),
+            registry: state.address_pools.read().expect("address pools poisoned"),
+            orphans: state
+                .orphan_targets
+                .read()
+                .expect("orphan targets poisoned"),
+        }
+    }
+
+    pub fn check(
+        &self,
+        devices: &HashMap<Uuid, Device>,
+        previous: Option<&Node>,
+        network: &NodeNetworkConfig,
+    ) -> Result<(), String> {
+        let old = previous.map(|node| node.network_override.as_ref().unwrap_or(&node.network));
+        for ip in gateway_addresses(network) {
+            // Prefix-only updates and equivalent IPv6 spellings must not lock
+            // operators out of fixing other settings on a historical node.
+            if old.is_some_and(|old| gateway_addresses(old).any(|addr| addr == ip)) {
+                continue;
+            }
+            let matches = |s: &str| s.parse::<IpAddr>().ok() == Some(ip);
+            if self.orphans.values().any(|(_, target)| *target == ip)
+                || self.registry.as_ref().is_some_and(|r| {
+                    r.leases
+                        .iter()
+                        .any(|lease| lease.state != "released" && lease.address == ip)
+                })
+                || devices.values().any(|device| {
+                    device.status != "released" && (matches(&device.ipv4) || matches(&device.ipv6))
+                })
+                || self.users.values().any(|user| {
+                    // A changed fixed policy can coexist with a previous lease.
+                    // Mixed-family policies are absent from legacy user fields.
+                    [
+                        user.reserved_ipv4.as_deref(),
+                        user.reserved_ipv6.as_deref(),
+                        user.leased_ipv4.as_deref(),
+                        user.leased_ipv6.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(matches)
+                        || self
+                            .registry
+                            .as_ref()
+                            .and_then(|r| r.policies.get(&user.user_id))
+                            .is_some_and(|policy| {
+                                [&policy.ipv4, &policy.ipv6].into_iter().any(|family| {
+                                    family.mode != "automatic"
+                                        && family.address.as_deref().is_some_and(matches)
+                                })
+                            })
+                })
+            {
+                return Err(format!(
+                    "网关地址 {ip} 已由用户保留、分配给设备或正在等待清理"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn gateways(state: &AppState) -> Vec<Interval> {
     let nodes = state.nodes.read().expect("nodes poisoned");
     nodes
@@ -350,9 +438,7 @@ fn gateways(state: &AppState) -> Vec<Interval> {
                 n.network_override.as_ref().unwrap_or(&n.network),
             ]
         })
-        .flat_map(|n| [n.gateway_ipv4.as_ref(), n.gateway_ipv6.as_ref()])
-        .flatten()
-        .filter_map(|s| s.split('/').next()?.parse::<IpAddr>().ok())
+        .flat_map(gateway_addresses)
         .map(|ip| {
             let (family, n) = ip_value(ip);
             Interval {

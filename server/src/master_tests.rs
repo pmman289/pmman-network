@@ -9,6 +9,9 @@ use port_forward::{EntryRecord, PolicyRecord, PortRange};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+#[path = "control_recovery_tests.rs"]
+mod recovery;
+
 fn fixture() -> AppState {
     let state = test_state();
     for username in ["admin", "u1"] {
@@ -972,4 +975,59 @@ fn conditional_entry_upsert_has_one_creator_and_does_not_reuse_archives() {
     assert!(!store.save_entry_if(&initial, Present).unwrap());
     assert!(!store.save_entry_if(&initial, Absent).unwrap());
     assert!(store.entries().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn existing_client_sessions_receive_current_traffic_grants_with_the_node_list() {
+    let state = fixture();
+    let router = app(state.clone());
+    for (v4, v6, expected) in [
+        (true, false, "internal,ipv4_global"),
+        (false, true, "internal,ipv6_split"),
+        (false, false, "internal"),
+    ] {
+        let changed=router.clone().oneshot(request("POST","/v1/admin/users/u1/capabilities","admin",json!({
+            "allow_ipv4_global":v4,"allow_ipv6_global":false,"allow_ipv4_split":false,"allow_ipv6_split":v6
+        }))).await.unwrap();
+        assert!(changed.status().is_success());
+        let response = router
+            .clone()
+            .oneshot(request("GET", "/v1/client/nodes", "u1", Value::Null))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[pmman_protocol::control::MODES_HEADER],
+            expected
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(json_body(response).await.is_array());
+    }
+}
+
+#[test]
+#[ignore = "dedicated PostgreSQL"]
+fn postgres_only_rejects_overlapping_enabled_public_listener_ports() {
+    let db = TestDatabase::new();
+    let database = db::PgStore::connect(&db.url).unwrap();
+    let store = port_forward::PortForwardStore::from_database(&database);
+    let mut first = entry("first", 30000);
+    first.protocols = vec![Tcp];
+    let mut second = entry("second", 30007);
+    second.protocols = vec![Tcp];
+    store.save_entry(&first).unwrap();
+    assert!(store.save_entry(&second).unwrap_err().contains("30008"));
+    second.protocols = vec![Udp];
+    store.save_entry(&second).unwrap();
+    second.protocols = vec![Tcp];
+    second.enabled = false;
+    store.save_entry(&second).unwrap();
+    second.enabled = true;
+    assert!(store.save_entry(&second).is_err());
+    second.reserved_ports.push(30008);
+    store.save_entry(&second).unwrap();
+    second.public_address = "203.0.113.9".into();
+    second.reserved_ports.clear();
+    store.save_entry(&second).unwrap();
+    assert_eq!(store.entries().unwrap().len(), 2);
 }

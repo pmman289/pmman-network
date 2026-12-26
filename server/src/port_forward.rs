@@ -195,6 +195,10 @@ impl PortForwardStore {
                     if !condition.permits(existing.is_some(),existing.as_ref().is_some_and(|row|row.get::<_,bool>(4))){
                         return Ok(false)
                     }
+                    if entry.enabled{
+                        let rows=tx.query(&format!("{ENTRY_SQL} WHERE archived_at IS NULL AND enabled AND e.node_id=$1 AND e.family=$2 AND e.entry_id<>$3"),&[&entry.node_id,&entry.family,&entry.entry_id]).map_err(|_|"查询同节点端口冲突失败")?;
+                        for row in &rows{check_listener_overlap(&entry,&entry_from_row(row)?)?;}
+                    }
                     if let Some(row) = existing {
                         if row.get::<_,bool>(4){return Err("该入口 ID 已归档，请使用新的 ID".into());}
                         let active = tx.query("SELECT public_port,protocols FROM port_forward_allocations WHERE entry_id=$1 AND state NOT IN ('released','expired')", &[&entry.entry_id]).map_err(|e| e.to_string())?;
@@ -251,6 +255,9 @@ impl PortForwardStore {
                 let mut state = state.lock().map_err(|_| "端口转发内存锁损坏".to_string())?;
                 if !condition.permits(state.entries.contains_key(&entry.entry_id), false) {
                     return Ok(false);
+                }
+                for other in state.entries.values() {
+                    check_listener_overlap(entry, other)?;
                 }
                 if let Some(old) = state.entries.get(&entry.entry_id) {
                     let active = state
@@ -1176,6 +1183,49 @@ fn port_in_entry(entry: &EntryRecord, port: u16) -> bool {
         .any(|r| r.start <= port && port <= r.end)
         && !entry.reserved_ports.contains(&port)
 }
+/// Different public IPs may share numbers. One physical socket cannot
+/// represent two leases even if it was entered under two catalog IDs.
+fn check_listener_overlap(entry: &EntryRecord, other: &EntryRecord) -> Result<(), String> {
+    if !entry.enabled
+        || !other.enabled
+        || entry.entry_id == other.entry_id
+        || entry.node_id != other.node_id
+        || !entry.protocols.iter().any(|p| other.protocols.contains(p))
+        || entry.public_address.parse::<std::net::IpAddr>().ok()
+            != other.public_address.parse::<std::net::IpAddr>().ok()
+    {
+        return Ok(());
+    }
+    let mut left = entry.ranges.clone();
+    let mut right = other.ranges.clone();
+    left.sort_by_key(|r| r.start);
+    right.sort_by_key(|r| r.start);
+    let blocked: HashSet<_> = entry
+        .reserved_ports
+        .iter()
+        .chain(&other.reserved_ports)
+        .copied()
+        .collect();
+    let (mut i, mut j) = (0, 0);
+    while i < left.len() && j < right.len() {
+        let a = &left[i];
+        let b = &right[j];
+        let shared = a.start.max(b.start)..=a.end.min(b.end);
+        if let Some(port) = shared.into_iter().find(|p| !blocked.contains(p)) {
+            return Err(format!(
+                "同一节点的入口 {} 已占用该公网地址上相同协议的端口 {port}",
+                other.entry_id
+            ));
+        }
+        if a.end < b.end {
+            i += 1
+        } else {
+            j += 1
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_entry(entry: &EntryRecord) -> Result<(), String> {
     if entry.entry_id.trim().is_empty()
         || matches!(entry.entry_id.as_str(), "." | "..")
@@ -1275,7 +1325,12 @@ mod tests {
             entry_id: id.into(),
             node_id: "node-a".into(),
             name: id.into(),
-            public_address: "203.0.113.10".into(),
+            public_address: if id == "entry-b" {
+                "203.0.113.11"
+            } else {
+                "203.0.113.10"
+            }
+            .into(),
             hostname: None,
             family: "ipv4".into(),
             protocols: vec![PortForwardProtocol::Tcp, PortForwardProtocol::Udp],

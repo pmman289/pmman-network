@@ -242,6 +242,36 @@ pub(super) fn reconcile_port_forwards(
             }),
         }
     }
+    // With cloud NAT, distinct advertised public addresses may map to the
+    // same interface and local address. Quarantine every ambiguous mapping,
+    // not whichever one happened to come last in the heartbeat.
+    let mut sockets = HashMap::new();
+    let mut conflicts = HashSet::new();
+    for (forward, _, path) in &prepared {
+        for protocol in &forward.protocols {
+            let selector = (
+                path.ingress.interface.clone(),
+                path.ingress.local_address.parse::<std::net::IpAddr>().ok(),
+                protocol.as_str(),
+                forward.listen_port,
+            );
+            if let Some(first) = sockets.insert(selector, forward.forward_id.clone()) {
+                conflicts.insert(first);
+                conflicts.insert(forward.forward_id.clone());
+            }
+        }
+    }
+    prepared.retain(|(forward, _, _)| {
+        if !conflicts.contains(&forward.forward_id) {
+            return true;
+        }
+        report.port_forward_errors.push(PortForwardSyncError {
+            forward_id: forward.forward_id.clone(),
+            config_version: forward.config_version,
+            error: "公网入口解析到同一物理监听地址，协议与端口冲突".into(),
+        });
+        false
+    });
     let families = [true, false];
     let mut applied = Vec::new();
     let mut cleanup_ok = true;

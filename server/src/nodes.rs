@@ -44,6 +44,8 @@ pub(super) struct Node {
     #[serde(skip)]
     pub(super) cleanup_ok: bool,
     #[serde(skip)]
+    pub(super) cleanup_only: bool,
+    #[serde(skip)]
     pub(super) port_forward_applied: Vec<pmman_protocol::AppliedPortForward>,
     #[serde(skip)]
     pub(super) port_forward_errors: Vec<pmman_protocol::PortForwardSyncError>,
@@ -186,6 +188,8 @@ pub(super) struct NodeBirdConfigResponse {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct NodeHeartbeatResponse {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) cleanup_only: bool,
     #[serde(default)]
     pub(super) relay_peers: Vec<pmman_protocol::p2p::RelayPeer>,
     pub(super) revoked: Vec<NodePeer>,
@@ -239,6 +243,8 @@ pub(super) struct NodeSyncError {
 
 #[derive(Default, Deserialize)]
 pub(super) struct NodeHeartbeatRequest {
+    #[serde(default)]
+    pub(super) cleanup_only: bool,
     #[serde(default)]
     pub(super) applied: Vec<AppliedNodePeer>,
     #[serde(default)]
@@ -314,7 +320,10 @@ pub(super) struct NodeEnrollmentResponse {
 }
 
 pub(super) fn node_is_healthy(node: &Node) -> bool {
-    node.registered && node.enabled && node.last_seen_at > Utc::now() - Duration::seconds(15)
+    node.registered
+        && node.enabled
+        && !node.cleanup_only
+        && node.last_seen_at > Utc::now() - Duration::seconds(15)
 }
 
 pub(super) fn node_is_connectable(node: &Node) -> bool {
@@ -602,7 +611,11 @@ pub(super) fn valid_node_token(node: &Node, token: &str) -> bool {
     }
 }
 
-fn require_node(state: &AppState, headers: &HeaderMap, node_id: &str) -> Result<bool, StatusCode> {
+fn require_node(
+    state: &AppState,
+    headers: &HeaderMap,
+    node_id: &str,
+) -> Result<(bool, bool), StatusCode> {
     let token = node_token_from_headers(headers).ok_or(StatusCode::UNAUTHORIZED)?;
     let nodes = state.nodes.read().expect("node registry poisoned");
     let node = nodes.get(node_id).ok_or(StatusCode::UNAUTHORIZED)?;
@@ -610,7 +623,7 @@ fn require_node(state: &AppState, headers: &HeaderMap, node_id: &str) -> Result<
     // clean local peers. It is excluded from client selection by
     // `node_is_healthy`, and registration/resource download remain blocked.
     if node.registered && valid_node_token(node, &token) {
-        Ok(node.enabled)
+        Ok((node.enabled, node.network_override.is_some()))
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
@@ -621,7 +634,6 @@ pub(super) async fn register_node(
     headers: HeaderMap,
     Json(mut input): Json<NodeRegistrationRequest>,
 ) -> Result<Json<NodeSummary>, StatusCode> {
-    input.network.apply_managed_dns_defaults();
     let token = node_token_from_headers(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
     if (input.node_id != "legacy" && !valid_node_id(&input.node_id))
         || input.name.trim().is_empty()
@@ -634,7 +646,6 @@ pub(super) async fn register_node(
         || !valid_wireguard_endpoint(&input.wireguard_endpoint)
         || !valid_wireguard_endpoint(&input.probe_endpoint)
         || !endpoints_use_distinct_ports(&input.wireguard_endpoint, &input.probe_endpoint)
-        || validate_node_network(&input.network).is_err()
         || !valid_wireguard_key(&input.server_public_key)
         || input
             .route_table
@@ -643,6 +654,8 @@ pub(super) async fn register_node(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let devices = state.devices.read().expect("device registry poisoned");
+    let reservations = address_pools::GatewayReservations::read(&state);
     let mut nodes = state.nodes.write().expect("node registry poisoned");
     let existing = nodes
         .get(&input.node_id)
@@ -655,10 +668,17 @@ pub(super) async fn register_node(
         validate_optional_linux_interface(input.wireguard_interface.as_deref())
             .map_err(|_| StatusCode::BAD_REQUEST)?
             .or(existing.wireguard_interface.clone());
-    let configured_network = existing
-        .network_override
-        .clone()
-        .unwrap_or_else(|| input.network.clone());
+    // A restarted node may still report its pre-update network. Only an
+    // unconfigured node is authoritative for its own network.
+    let configured_network = if let Some(network) = &existing.network_override {
+        network.clone()
+    } else {
+        prepare_node_network(&mut input.network).map_err(|_| StatusCode::BAD_REQUEST)?;
+        reservations
+            .check(&devices, Some(&existing), &input.network)
+            .map_err(|_| StatusCode::CONFLICT)?;
+        input.network
+    };
     let wireguard_endpoint = existing
         .wireguard_endpoint_override
         .clone()
@@ -684,6 +704,7 @@ pub(super) async fn register_node(
         sync_errors: Vec::new(),
         applied_route_table: None,
         cleanup_ok: false,
+        cleanup_only: false,
         port_forward_applied: Vec::new(),
         port_forward_errors: Vec::new(),
         region: existing.region_override.clone().or(input.region),
@@ -735,7 +756,7 @@ pub(super) fn valid_node_id(value: &str) -> bool {
 }
 
 pub(super) fn validate_node_network(network: &NodeNetworkConfig) -> Result<(), String> {
-    network.validate_managed_dns()?;
+    pmman_protocol::dns::node_policy(network)?;
     if let Some(routes) = &network.ipv4_split_routes {
         if routes.len() > 100_000 {
             return Err("IPv4 分流表过大".into());
@@ -752,33 +773,6 @@ pub(super) fn validate_node_network(network: &NodeNetworkConfig) -> Result<(), S
             parse_ipv6_cidr(route)?;
         }
     }
-    for dns in &network.dns_servers {
-        dns.parse::<std::net::IpAddr>()
-            .map_err(|_| "节点 DNS 地址无效")?;
-    }
-    for (name, upstreams) in [
-        ("默认", &network.pmmandns_upstreams),
-        ("国内", &network.pmmandns_domestic_upstreams),
-        ("国外", &network.pmmandns_foreign_upstreams),
-    ] {
-        if upstreams.len() > 4 {
-            return Err(format!("pmmandns {name} 上游 DNS 最多 4 项"));
-        }
-        for upstream in upstreams {
-            parse_dns_upstream(upstream).map_err(|_| {
-                format!("pmmandns {name} 上游 DNS 必须是 IP、IP:端口或 [IPv6]:端口")
-            })?;
-        }
-    }
-    if network.pmmandns_domestic_rules.len() + network.pmmandns_foreign_rules.len() > 50_000 {
-        return Err("pmmandns 国内外域名规则最多 50000 条".into());
-    }
-    if network.pmmandns_geosite_enabled
-        && (network.pmmandns_domestic_upstreams.is_empty()
-            || network.pmmandns_foreign_upstreams.is_empty())
-    {
-        return Err("启用 geosite 必须配置国内和国外两组上游 DNS".into());
-    }
     if let Some(geosite) = &network.pmmandns_geosite {
         if geosite.version.trim().is_empty()
             || geosite.size == 0
@@ -788,47 +782,6 @@ pub(super) fn validate_node_network(network: &NodeNetworkConfig) -> Result<(), S
             || geosite.foreign.trim().is_empty()
         {
             return Err("pmmandns geosite 配置无效".into());
-        }
-    }
-    let (primary, rules) = pmman_protocol::dns::compile_groups(
-        &network.pmmandns_upstreams,
-        &network.pmmandns_domestic_upstreams,
-        &network.pmmandns_foreign_upstreams,
-        &network.pmmandns_domestic_rules,
-        &network.pmmandns_foreign_rules,
-        &network.pmmandns_default_group,
-        &network.pmmandns_rules,
-    )?;
-    if pmmandns_enabled(network) {
-        if primary.is_empty() {
-            return Err("pmmandns 已启用，但默认分组没有配置上游 DNS".into());
-        }
-        let gateway_ips: Vec<_> = [
-            network.gateway_ipv4.as_deref(),
-            network.gateway_ipv6.as_deref(),
-        ]
-        .into_iter()
-        .filter_map(|v| v.and_then(|v| v.split('/').next()))
-        .collect();
-        if gateway_ips.is_empty()
-            || network
-                .dns_servers
-                .iter()
-                .any(|v| !gateway_ips.contains(&v.as_str()))
-        {
-            return Err("pmmandns 监听地址必须是节点 WireGuard 网关地址".into());
-        }
-        for upstream in primary
-            .into_iter()
-            .chain(rules.into_iter().flat_map(|(_, values)| values))
-        {
-            if upstream.port() == 53
-                && gateway_ips
-                    .iter()
-                    .any(|ip| ip.parse::<std::net::IpAddr>().ok() == Some(upstream.ip()))
-            {
-                return Err("pmmandns 上游不能指向自身监听地址".into());
-            }
         }
     }
     if let Some(gateway) = &network.gateway_ipv4 {
@@ -844,8 +797,11 @@ fn pmmandns_enabled(network: &NodeNetworkConfig) -> bool {
     network.managed_dns_enabled()
 }
 
-fn parse_dns_upstream(value: &str) -> Result<std::net::SocketAddr, String> {
-    pmman_protocol::dns::endpoint(value)
+fn prepare_node_network(network: &mut NodeNetworkConfig) -> Result<(), String> {
+    network.apply_managed_dns_defaults();
+    validate_node_network(network)?;
+    // Older nodes compare the textual upstream lists, including ports.
+    pmman_protocol::dns::align_node_rule_upstreams(network)
 }
 
 fn validate_interface_cidr(value: &str, ipv6: bool) -> Result<(), String> {
@@ -1092,7 +1048,6 @@ pub(super) fn pending_node(
     mut input: NodeEnrollmentRequest,
     token: String,
 ) -> Result<Node, String> {
-    input.network.apply_managed_dns_defaults();
     if !valid_node_id(&input.node_id)
         || input.name.trim().is_empty()
         || input.name.len() > 128
@@ -1106,7 +1061,7 @@ pub(super) fn pending_node(
             "节点 ID 仅允许字母、数字、短横线和下划线（1–64 位，legacy 为保留名称），名称和区域最长 128 位".into(),
         );
     }
-    validate_node_network(&input.network)?;
+    prepare_node_network(&mut input.network)?;
     let route_table = input
         .route_table
         .as_deref()
@@ -1131,6 +1086,7 @@ pub(super) fn pending_node(
         sync_errors: Vec::new(),
         applied_route_table: None,
         cleanup_ok: false,
+        cleanup_only: false,
         port_forward_applied: Vec::new(),
         port_forward_errors: Vec::new(),
         server_public_key: String::new(),
@@ -1168,6 +1124,8 @@ pub(super) async fn enroll_node(
     if node.network != NodeNetworkConfig::default() {
         node.network_override = Some(node.network.clone());
     }
+    let devices = state.devices.read().expect("device registry poisoned");
+    let reservations = address_pools::GatewayReservations::read(&state);
     let mut nodes = state.nodes.write().expect("node registry poisoned");
     if nodes.contains_key(&node.node_id)
         || nodes.contains_key(&default_access_entry_id(&node.node_id))
@@ -1184,6 +1142,9 @@ pub(super) async fn enroll_node(
             }),
         ));
     }
+    reservations
+        .check(&devices, None, &node.network)
+        .map_err(|error| release_error(StatusCode::CONFLICT, error))?;
     let response = NodeEnrollmentResponse {
         node: node_summary(&node),
         node_token: token,
@@ -1240,8 +1201,8 @@ pub(super) async fn cancel_enrollment(
 pub(super) async fn list_client_nodes(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Vec<ClientNodeEntrySummary>>, StatusCode> {
-    authenticate(&state, &headers)?;
+) -> Result<(HeaderMap, Json<Vec<ClientNodeEntrySummary>>), StatusCode> {
+    let caller = authenticate(&state, &headers)?;
     let physical_nodes: Vec<_> = state
         .nodes
         .read()
@@ -1290,7 +1251,19 @@ pub(super) async fn list_client_nodes(
             .cmp(&right.region)
             .then(left.entry_id.cmp(&right.entry_id))
     });
-    Ok(Json(result))
+    let modes = pmman_protocol::control::TrafficGrants {
+        ipv4_global: caller.allow_ipv4_global,
+        ipv6_global: caller.allow_ipv6_global,
+        ipv4_split: caller.allow_ipv4_split,
+        ipv6_split: caller.allow_ipv6_split,
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        pmman_protocol::control::MODES_HEADER,
+        header::HeaderValue::from_str(&modes.to_header())
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    );
+    Ok((headers, Json(result)))
 }
 
 pub(super) async fn node_heartbeat(
@@ -1299,15 +1272,29 @@ pub(super) async fn node_heartbeat(
     Path(node_id): Path<String>,
     body: axum::body::Bytes,
 ) -> Result<Json<NodeHeartbeatResponse>, StatusCode> {
-    let source_enabled = require_node(&state, &headers, &node_id)?;
+    let (source_enabled, managed_network) = require_node(&state, &headers, &node_id)?;
     let mut input: NodeHeartbeatRequest = if body.is_empty() {
         NodeHeartbeatRequest::default()
     } else {
         serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?
     };
-    if let Some(network) = &mut input.network {
-        network.apply_managed_dns_defaults();
-        validate_node_network(network).map_err(|_| StatusCode::BAD_REQUEST)?;
+    // A disabled node that restarted offline can still finish withdrawals.
+    // Never turn a cleanup acknowledgement into an active synchronization,
+    // even if the operator re-enables the node while it is in flight.
+    if input.cleanup_only
+        && (!input.cleanup_ok
+            || !input.applied.is_empty()
+            || !input.errors.is_empty()
+            || !input.applied_port_forwards.is_empty()
+            || !input.port_forward_errors.is_empty())
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let cleanup_only = !source_enabled || input.cleanup_only;
+    if cleanup_only || managed_network {
+        input.network = None;
+    } else if let Some(network) = &mut input.network {
+        prepare_node_network(network).map_err(|_| StatusCode::BAD_REQUEST)?;
     }
     if input
         .route_table
@@ -1329,8 +1316,7 @@ pub(super) async fn node_heartbeat(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    if !source_enabled {
-        input.network = None;
+    if cleanup_only {
         input.applied_port_forwards.clear();
         input.port_forward_errors.clear();
     }
@@ -1370,25 +1356,38 @@ pub(super) async fn node_heartbeat(
     // and connect. Never build a reply from several independently read nodes.
     let devices = state.devices.read().expect("device registry poisoned");
     let (enabled, route_table, port_forward_snat_ipv4, mut network, desired_resource_version) = {
+        let reservations = input
+            .network
+            .as_ref()
+            .map(|_| address_pools::GatewayReservations::read(&state));
         let mut nodes = state.nodes.write().expect("node registry poisoned");
-        let node = nodes.get_mut(&node_id).ok_or(StatusCode::UNAUTHORIZED)?;
+        let node = nodes.get(&node_id).ok_or(StatusCode::UNAUTHORIZED)?;
+        let enabled = node.enabled && !cleanup_only;
+        if let (Some(network), Some(reservations)) = (input.network, reservations) {
+            if enabled && node.network_override.is_none() && node.network != network {
+                reservations
+                    .check(&devices, Some(node), &network)
+                    .map_err(|_| StatusCode::CONFLICT)?;
+                // Keep a self-reported gateway reserved across restarts, even
+                // before that node is online again. Unchanged polls never write.
+                let mut next = nodes.clone();
+                next.get_mut(&node_id).expect("node disappeared").network = network;
+                persist_nodes(&state, &next).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                *nodes = next;
+            }
+        }
+        let node = nodes.get_mut(&node_id).expect("node disappeared");
         node.last_seen_at = Utc::now();
         node.applied = input.applied;
         node.sync_errors = input.errors;
         node.applied_route_table = input.route_table;
         node.cleanup_ok = input.cleanup_ok;
+        node.cleanup_only = !enabled;
         node.port_forward_applied = input.applied_port_forwards;
         node.port_forward_errors = input.port_forward_errors;
-        node.resource_version = input.resource_version;
-        if let Some(network) = input.network {
-            // An administrator override is the authoritative configuration
-            // for client delivery.  Keep accepting the node's report when no
-            // override exists so a freshly deployed node can self-register.
-            if node.enabled && node.network_override.is_none() {
-                node.network = network;
-            }
+        if enabled {
+            node.resource_version = input.resource_version;
         }
-        let enabled = node.enabled && source_enabled;
         (
             enabled,
             node.route_table.clone(),
@@ -1469,6 +1468,7 @@ pub(super) async fn node_heartbeat(
     revoked_forward_ids.sort();
     revoked_forward_ids.dedup();
     Ok(Json(NodeHeartbeatResponse {
+        cleanup_only: !enabled,
         relay_peers: if enabled {
             p2p::relay_peers(&state)
         } else {
@@ -1476,13 +1476,13 @@ pub(super) async fn node_heartbeat(
         },
         revoked,
         active,
-        route_table,
+        route_table: route_table.filter(|_| enabled),
         network,
         release,
         geosite,
         port_forwards: if enabled { port_forwards } else { vec![] },
         revoked_forward_ids,
-        port_forward_snat_ipv4,
+        port_forward_snat_ipv4: port_forward_snat_ipv4.filter(|_| enabled),
     }))
 }
 
@@ -1795,8 +1795,7 @@ pub(super) async fn update_node_settings(
         ));
     }
     if let Some(network) = &mut input.network {
-        network.apply_managed_dns_defaults();
-        validate_node_network(network)
+        prepare_node_network(network)
             .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })))?;
     }
     let snat_ipv4_update = input
@@ -1807,6 +1806,7 @@ pub(super) async fn update_node_settings(
     // Connection install checks and forwarding allocation take devices before
     // nodes. Never wait for devices while retaining a node write lock.
     let mut devices = state.devices.write().expect("device registry poisoned");
+    let reservations = address_pools::GatewayReservations::read(&state);
     let mut nodes = state.nodes.write().expect("node registry poisoned");
     let mut next = nodes.clone();
     let Some(node) = next.get_mut(&node_id) else {
@@ -1858,6 +1858,9 @@ pub(super) async fn update_node_settings(
         node.probe_endpoint = endpoint;
     }
     if let Some(network) = input.network {
+        reservations
+            .check(&devices, Some(node), &network)
+            .map_err(|error| release_error(StatusCode::CONFLICT, error))?;
         node.network = network.clone();
         node.network_override = Some(network);
     }
@@ -2000,6 +2003,14 @@ pub(super) fn load_node_registry(state: &AppState) -> Result<(), String> {
             node.desired_resource_version = None;
         }
     }
+    persist_nodes(state, &nodes)?;
+    *state.nodes.write().expect("node registry poisoned") = nodes;
+    Ok(())
+}
+
+/// Bootstrap additions must see the restored leases, mixed-family policies
+/// and outstanding withdrawals, just like an administrator enrollment.
+pub(super) fn load_node_bootstrap(state: &AppState) -> Result<(), String> {
     if let Ok(path) = env::var("PMMAN_NODE_BOOTSTRAP_FILE") {
         #[derive(Deserialize)]
         struct Seed {
@@ -2010,17 +2021,24 @@ pub(super) fn load_node_registry(state: &AppState) -> Result<(), String> {
         let seeds: Vec<Seed> =
             serde_json::from_slice(&fs::read(path).map_err(|_| "无法读取节点初始化配置")?)
                 .map_err(|_| "节点初始化配置格式错误")?;
+        let devices = state.devices.read().expect("device registry poisoned");
+        let reservations = address_pools::GatewayReservations::read(state);
+        let mut nodes = state.nodes.write().expect("node registry poisoned");
+        let mut next = nodes.clone();
         for seed in seeds {
             if seed.node_token.len() < 24 {
                 return Err("节点初始化凭据至少 24 位".into());
             }
-            if !nodes.contains_key(&seed.input.node_id) {
+            if !next.contains_key(&seed.input.node_id) {
                 let node = pending_node(seed.input, stored_node_token(state, seed.node_token))?;
-                nodes.insert(node.node_id.clone(), node);
+                reservations.check(&devices, None, &node.network)?;
+                next.insert(node.node_id.clone(), node);
             }
         }
+        if next.len() != nodes.len() {
+            persist_nodes(state, &next)?;
+            *nodes = next;
+        }
     }
-    persist_nodes(state, &nodes)?;
-    *state.nodes.write().expect("node registry poisoned") = nodes;
     Ok(())
 }

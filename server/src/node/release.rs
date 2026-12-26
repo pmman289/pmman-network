@@ -12,6 +12,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[path = "../release_version.rs"]
+mod release_version;
+
 const MAX_RESOURCE: u64 = 256 * 1024 * 1024;
 
 fn retry_path(config: &NodeConfig) -> PathBuf {
@@ -72,8 +75,7 @@ fn failed(config: &NodeConfig, version: &str, error: &str) {
 }
 
 fn validate_release(r: &NodeRelease) -> Result<(), String> {
-    if r.version.len() > 100
-        || semver::Version::parse(&r.version).is_err()
+    if !release_version::valid(&r.version)
         || !(64..=MAX_RESOURCE).contains(&r.size)
         || r.sha256.len() != 64
         || !r.sha256.bytes().all(|b| b.is_ascii_hexdigit())

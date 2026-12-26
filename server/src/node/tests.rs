@@ -1,5 +1,9 @@
 use super::*;
 
+#[cfg(unix)]
+#[path = "poll_tests.rs"]
+mod poll_tests;
+
 #[test]
 fn master_http_is_limited_to_loopback_development_addresses() {
     assert!(validate_master_url("https://network.pmman.tech").is_ok());
@@ -168,6 +172,7 @@ fi
     }
     fn heartbeat(&self, key: &str) -> NodeHeartbeatResponse {
         NodeHeartbeatResponse {
+            cleanup_only: false,
             route_table: Some("51820".into()),
             network: NodeNetworkConfig::default(),
             relay_peers: vec![RelayPeer {
@@ -912,4 +917,38 @@ fn isolated_forwarding_cannot_flush_other_nodes_or_the_legacy_table() {
     assert!(!calls.contains("pmman_network_port_forward"));
     assert!(!calls.contains(&forward_table_name("test-2", "node").unwrap()));
     assert!(forward_table_name("test", "custom").is_err());
+}
+
+#[test]
+fn translated_public_addresses_cannot_overwrite_each_others_dnat() {
+    let fixture = KernelFixture::new();
+    let config = fixture.state.config.read().unwrap().clone();
+    let first = fixture_forward(false);
+    let mut second = first.clone();
+    second.forward_id = "different-lease".into();
+    second.listen_address = "198.51.100.20".into();
+    second.target_port = 2211;
+    let mut report = NodeHeartbeatRequest::default();
+    assert!(reconcile_port_forwards(
+        &config,
+        &[first.clone(), second.clone()],
+        None,
+        &mut report
+    ));
+    assert!(report.applied_port_forwards.is_empty());
+    assert_eq!(report.port_forward_errors.len(), 2);
+    assert!(report
+        .port_forward_errors
+        .iter()
+        .all(|e| e.error.contains("冲突")));
+    assert!(!fixture.read("nft-log").contains("dnat to"));
+    let mut restored = NodeHeartbeatRequest::default();
+    second.listen_port += 1;
+    assert!(reconcile_port_forwards(
+        &config,
+        &[first, second],
+        None,
+        &mut restored
+    ));
+    assert_eq!(restored.applied_port_forwards.len(), 2);
 }

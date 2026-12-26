@@ -34,6 +34,7 @@ fn bird_test_node(route_table: Option<&str>, interface: Option<&str>) -> Node {
         sync_errors: Vec::new(),
         applied_route_table: None,
         cleanup_ok: false,
+        cleanup_only: false,
         port_forward_applied: Vec::new(),
         port_forward_errors: Vec::new(),
         region: None,
@@ -226,8 +227,8 @@ async fn node_resource_is_bound_to_node_token_and_manifest() {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     let release = NodeRelease {
-        version: sha256.clone(),
-        file_name: format!("pmman-node-{sha256}"),
+        version: "1.2.3-rc.4".into(),
+        file_name: "pmman-node-1.2.3-rc.4".into(),
         sha256,
         size: bytes.len() as u64,
         published_at: Utc::now(),
@@ -253,6 +254,7 @@ async fn node_resource_is_bound_to_node_token_and_manifest() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-pmman-node-version"], release.version);
     assert_eq!(response.headers()["x-pmman-node-sha256"], release.sha256);
     assert_eq!(
         axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -1033,6 +1035,8 @@ fn master_owns_route_and_dns_configuration_for_each_address_family() {
         gateway_ipv4: Some("10.88.0.1/24".into()),
         gateway_ipv6: Some("fd88:1000::1/64".into()),
     };
+    assert!(validate_node_network(&node.network).is_err());
+    node.network.pmmandns_rules[0].upstreams = vec!["1.1.1.1".into()];
     assert!(validate_node_network(&node.network).is_ok());
     let device = Device {
         device_id: Uuid::new_v4(),
@@ -1040,6 +1044,7 @@ fn master_owns_route_and_dns_configuration_for_each_address_family() {
         username: "u1".into(),
         public_key: "key".into(),
         node_id: "node-a".into(),
+        legacy_peer: None,
         entry_id: None,
         split_route_source: None,
         ipv4: "10.88.0.10".into(),
@@ -1077,6 +1082,7 @@ fn built_in_split_capability_does_not_require_node_split_tables() {
         username: "u1".into(),
         public_key: "key".into(),
         node_id: "node-a".into(),
+        legacy_peer: None,
         entry_id: None,
         split_route_source: None,
         ipv4: "10.88.0.10".into(),

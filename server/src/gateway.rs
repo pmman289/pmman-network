@@ -1,6 +1,15 @@
 //! Compatibility adapter for the original single-gateway deployment.
 use super::*;
 
+/// Stored with the device generation. A revoked peer keeps its interface
+/// until the kernel confirms removal, independently of address ownership.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum LegacyPeer {
+    Installed(String),
+    Removed,
+}
+
 #[derive(Clone)]
 pub(super) struct GatewayConfig {
     pub(super) interface: Option<String>,
@@ -12,7 +21,7 @@ pub(super) struct GatewayConfig {
 impl GatewayConfig {
     pub(super) fn available(&self) -> bool {
         self.interface.as_deref().is_some_and(|name| {
-            validate_optional_linux_interface(Some(name)).is_ok_and(|v| v.is_some())
+            validate_optional_linux_interface(Some(name)).is_ok_and(|v| v.as_deref() == Some(name))
         }) && valid_wireguard_key(&self.server_public_key)
             && valid_wireguard_endpoint(&self.endpoint)
             && !self.wg_binary.trim().is_empty()
@@ -79,6 +88,12 @@ pub(super) fn remove_gateway_peer(
     interface: &str,
     public_key: &str,
 ) -> Result<(), String> {
+    if gateway.interface.as_deref() != Some(interface)
+        || validate_optional_linux_interface(Some(interface))?.as_deref() != Some(interface)
+        || !valid_wireguard_key(public_key)
+    {
+        return Err("旧网关接口或设备公钥无效".into());
+    }
     run_gateway(gateway, &["set", interface, "peer", public_key, "remove"])
 }
 

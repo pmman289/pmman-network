@@ -77,18 +77,90 @@ impl<'a> Revocation<'a> {
     }
 }
 
-/// A gateway command cannot participate in the PostgreSQL transaction.
-/// Publish the durable denial first, then report any local cleanup failure.
-pub(super) fn cleanup_gateway(state: &AppState, keys: Vec<String>) -> StatusCode {
-    let mut result = StatusCode::NO_CONTENT;
-    if let Some(interface) = &state.gateway.interface {
-        for key in keys {
-            if remove_gateway_peer(&state.gateway, interface, &key).is_err() {
-                result = StatusCode::BAD_GATEWAY;
-            }
+/// Always re-read the generation under the device writer lock. A client may
+/// have reconnected after the durable revocation but before this callback.
+pub(super) fn cleanup_gateway(state: &AppState, ids: &[Uuid]) -> StatusCode {
+    if ids.is_empty() {
+        return StatusCode::NO_CONTENT;
+    }
+    let mut devices = state.devices.write().expect("device registry poisoned");
+    match reconcile_gateway(state, &mut devices, Some(ids)) {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(_) => StatusCode::BAD_GATEWAY,
+    }
+}
+
+pub(super) fn reconcile_gateway(
+    state: &AppState,
+    devices: &mut HashMap<Uuid, Device>,
+    ids: Option<&[Uuid]>,
+) -> Result<(), String> {
+    reconcile_gateway_with(state, devices, ids, |interface, key| {
+        remove_gateway_peer(&state.gateway, interface, key)
+    })
+}
+
+/// Run only during bootstrap or under the device writer lock. The persisted
+/// revoked generation doubles as the retry record. A successful kernel
+/// removal never releases a live account's lease or erases its key history.
+pub(super) fn reconcile_gateway_with(
+    state: &AppState,
+    devices: &mut HashMap<Uuid, Device>,
+    ids: Option<&[Uuid]>,
+    mut remove: impl FnMut(&str, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut pending = devices
+        .values()
+        .filter(|device| {
+            device.gateway_cleanup_pending(&state.gateway)
+                && ids.is_none_or(|ids| ids.contains(&device.device_id))
+        })
+        .peekable();
+    if pending.peek().is_none() {
+        return Ok(());
+    }
+    let active: HashSet<_> = devices
+        .values()
+        .filter(|device| device.local_gateway() && device.status == "active")
+        .map(|device| device.public_key.as_str())
+        .collect();
+    let mut attempts = HashMap::new();
+    let mut confirmed = Vec::new();
+    let mut failed = false;
+    for device in pending {
+        let Some(interface) = state.gateway.interface.as_deref() else {
+            failed = true;
+            continue;
+        };
+        if matches!(&device.legacy_peer, Some(LegacyPeer::Installed(old)) if old != interface) {
+            failed = true;
+            continue;
+        }
+        // The kernel identifies a peer by (interface, key), not device UUID.
+        // Reuse by a live generation supersedes every older withdrawal of it.
+        let key = device.public_key.as_str();
+        if active.contains(key)
+            || *attempts
+                .entry(key)
+                .or_insert_with(|| remove(interface, key).is_ok())
+        {
+            confirmed.push(device.device_id);
+        } else {
+            failed = true;
         }
     }
-    result
+    if !confirmed.is_empty() {
+        let mut next = devices.clone();
+        for id in confirmed {
+            next.get_mut(&id).expect("device disappeared").legacy_peer = Some(LegacyPeer::Removed);
+        }
+        persist_devices(state, &next)?;
+        *devices = next;
+    }
+    if failed {
+        return Err("旧网关撤权待重试，请核对原接口与网关状态".into());
+    }
+    Ok(())
 }
 
 /// A legacy forwarding rule may outlive its entire device document. While
