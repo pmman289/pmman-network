@@ -345,6 +345,7 @@ pub fn compile_groups(
         }
     };
     let mut rules = Vec::new();
+    let mut seen = HashSet::new();
     let mut add_group =
         |group: &str, lines: &[String], upstreams: &[SocketAddr]| -> Result<(), String> {
             if lines
@@ -359,7 +360,7 @@ pub fn compile_groups(
                     continue;
                 }
                 let suffix = normalize_suffix(line)?;
-                if rules.iter().any(|(current, _)| current == &suffix) {
+                if !seen.insert(suffix.clone()) {
                     return Err(format!("pmmandns 分流规则重复：{suffix}"));
                 }
                 rules.push((suffix, upstreams.to_vec()));
@@ -378,7 +379,7 @@ pub fn compile_groups(
         if upstreams.is_empty() {
             return Err(format!("DNS 分流规则 {suffix} 未配置上游 DNS"));
         }
-        if rules.iter().any(|(current, _)| current == &suffix) {
+        if !seen.insert(suffix.clone()) {
             return Err(format!("pmmandns 分流规则重复：{suffix}"));
         }
         rules.push((suffix, upstreams));
@@ -648,7 +649,7 @@ fn resolve_cached(query: &[u8], policy: &Policy, cache: &ResolverCache) -> Vec<u
     {
         return response;
     }
-    let response = resolve(query, policy);
+    let response = resolve_with_rules(query, policy, true);
     if let Some((ttl, ttl_offsets)) = cache_lifetime(&response) {
         let mut stored = response.clone();
         stored[..2].fill(0);
@@ -679,18 +680,48 @@ fn resolve_cached(query: &[u8], policy: &Policy, cache: &ResolverCache) -> Vec<u
 }
 
 pub fn resolve(query: &[u8], policy: &Policy) -> Vec<u8> {
+    resolve_with_rules(query, policy, false)
+}
+
+fn explicit_servers<'a>(
+    policy: &'a Policy,
+    name: &str,
+    sorted: bool,
+) -> Option<&'a Vec<SocketAddr>> {
+    if sorted {
+        // Listeners order rules only once. Walk complete labels from longest
+        // to shortest, without allocating a dotted suffix for every rule.
+        let mut candidate = name;
+        loop {
+            if let Ok(position) = policy
+                .rules
+                .binary_search_by(|(s, _)| s.as_str().cmp(candidate))
+            {
+                return Some(&policy.rules[position].1);
+            }
+            candidate = candidate.split_once('.')?.1;
+        }
+    }
+    // The standalone public resolver also accepts an unsorted policy.
+    policy
+        .rules
+        .iter()
+        .filter(|(suffix, _)| {
+            name.strip_suffix(suffix.as_str())
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+        })
+        .max_by_key(|(suffix, _)| suffix.len())
+        .map(|(_, servers)| servers)
+}
+
+fn resolve_with_rules(query: &[u8], policy: &Policy, sorted: bool) -> Vec<u8> {
     if question_end(query).is_none() || query[2] & 0xf8 != 0 || query.len() > 4096 {
         return failure(query);
     }
     let deadline = Instant::now() + RESOLUTION_DEADLINE;
     let selected = query_name(query).and_then(|name| {
         // Explicit rules are authoritative and use longest-suffix matching.
-        if let Some((_, upstreams)) = policy
-            .rules
-            .iter()
-            .filter(|(suffix, _)| name == *suffix || name.ends_with(&format!(".{suffix}")))
-            .max_by_key(|(suffix, _)| suffix.len())
-        {
+        if let Some(upstreams) = explicit_servers(policy, &name, sorted) {
             return Some(upstreams);
         }
         // geosite categories contain full domains, root domains, keywords and
@@ -838,7 +869,11 @@ pub struct Forwarder {
 }
 
 impl Forwarder {
-    pub fn start(addresses: &[SocketAddr], policy: Policy) -> Result<Self, String> {
+    pub fn start(addresses: &[SocketAddr], mut policy: Policy) -> Result<Self, String> {
+        policy.rules.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        if policy.rules.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err("DNS 分流规则重复".into());
+        }
         let policy = Arc::new(RwLock::new(policy));
         let stop = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
@@ -950,6 +985,36 @@ impl Drop for Forwarder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sorted_listener_and_unsorted_standalone_policy_match_whole_labels() {
+        let primary = vec!["192.0.2.1:53".parse().unwrap()];
+        let specific = vec!["192.0.2.2:53".parse().unwrap()];
+        let mut policy = Policy {
+            rules: vec![
+                ("example.test".into(), primary.clone()),
+                ("a.example.test".into(), specific.clone()),
+            ],
+            ..Default::default()
+        };
+        for sorted in [false, true] {
+            if sorted {
+                policy.rules.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            }
+            assert_eq!(
+                explicit_servers(&policy, "example.test", sorted),
+                Some(&primary)
+            );
+            assert_eq!(
+                explicit_servers(&policy, "www.a.example.test", sorted),
+                Some(&specific)
+            );
+            assert_eq!(
+                explicit_servers(&policy, "nota.example.test", sorted),
+                Some(&primary)
+            );
+            assert_eq!(explicit_servers(&policy, "notexample.test", sorted), None);
+        }
+    }
     fn query() -> Vec<u8> {
         let mut packet = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
         packet.extend_from_slice(b"\x03www\x07example\x03com\x00\x00\x01\x00\x01");

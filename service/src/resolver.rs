@@ -168,6 +168,7 @@ pub(super) fn client_dns_policy(
         .collect::<Result<Vec<_>, _>>()?;
     let mut rules = Vec::new();
     if let Some(policy) = &config.dns_policy {
+        let mut seen = std::collections::HashSet::new();
         for (suffixes, upstreams) in [
             (&policy.domestic_rules, &domestic_dns),
             (&policy.foreign_rules, &node_dns),
@@ -177,7 +178,7 @@ pub(super) fn client_dns_policy(
                     continue;
                 }
                 let suffix = pmman_protocol::dns::normalize_suffix(value)?;
-                if rules.iter().any(|(known, _)| known == &suffix) {
+                if !seen.insert(suffix.clone()) {
                     return Err(format!("主控 DNS 分流规则重复：{suffix}"));
                 }
                 if upstreams.is_empty() {

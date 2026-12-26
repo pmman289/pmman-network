@@ -305,6 +305,17 @@ fn concurrent_mutations_reject_without_corrupting_connection_state() {
     let _command = state.command_gate.lock().unwrap();
     let result = handle_request(&state, IpcRequest::new(Action::Disconnect));
     assert!(!result.ok);
+    assert!(result.status.command_busy);
+    assert_eq!(
+        serde_json::to_value(&result.status).unwrap()["commandBusy"],
+        true
+    );
+    let read = handle_request(&state, IpcRequest::new(Action::Status));
+    assert!(read.ok && !read.status.command_busy);
+    assert!(serde_json::to_value(&read.status)
+        .unwrap()
+        .get("commandBusy")
+        .is_none());
     assert_eq!(result.status.state, "connected");
     assert_eq!(state.snapshot.lock().unwrap().state, "connected");
 }

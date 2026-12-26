@@ -211,16 +211,7 @@ function Wait-P2pService {
 
 function Wait-P2pReady {
     param([Diagnostics.Process]$Service,[string]$Version)
-    $elapsed = [Diagnostics.Stopwatch]::StartNew()
-    do {
-        $state = Invoke-PmmanAcceptanceIpc $Service @{action='status'}
-        if ($state.authenticated -or $state.cleanupPending -or $state.clientUpdate.currentVersion -cne $Version) {
-            throw 'Expected a clean matching service.'
-        }
-        if (!$state.authRestorePending -and $state.state -ceq 'disconnected') { return $state }
-        Start-Sleep -Milliseconds 250
-    } while ($elapsed.Elapsed.TotalSeconds -lt 45)
-    throw 'The clean service did not finish startup.'
+    return Wait-PmmanServiceReady $Service $Version
 }
 
 function Write-P2pResult {

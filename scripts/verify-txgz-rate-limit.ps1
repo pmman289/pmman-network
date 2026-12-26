@@ -174,8 +174,26 @@ function Assert-RateTransition {
     # A timed-out POST may have committed. Roll back only a value this run
     # confirmed or attempted, never an intervening operator's new value.
     if ($Restore -and (Test-RateEqual $Current $Run.Original.Limit)) { return }
-    if (!(Test-RateEqual $Current $Run.Confirmed) -and !($Restore -and (Test-RateEqual $Current $Run.Pending))) {
+    if ($Run.Conflict -or (!(Test-RateEqual $Current $Run.Confirmed) -and
+        !($Restore -and (Test-RateEqual $Current $Run.Pending)))) {
         throw 'Unexpected node rate change.'
+    }
+}
+
+function Invoke-RateWrite {
+    param($Run, $Observed, $Requested, [scriptblock]$Write)
+    # A timeout is ambiguous. A failed precondition means the concurrent
+    # administrator owns the value, even if it equals what we tried to write.
+    $Run.Confirmed = $Observed
+    $Run.Pending = $Requested
+    $Run.Attempted = $true
+    try { return & $Write }
+    catch {
+        if ($_.Exception.Data['PmmanPreconditionFailed']) {
+            $Run.Conflict = $true
+            $Run.Pending = $null
+        }
+        throw
     }
 }
 
@@ -187,12 +205,9 @@ function Set-RateLimit {
     $before = Get-RateNode $scenario @(Invoke-PmmanMaster $master '/v1/admin/nodes' $token) $run.Original -Restore:$Restore
     Assert-RateTransition $before.Limit $run -Restore:$Restore
     if (Test-RateEqual $before.Limit $Limit) { return }
-    # Advance the confirmed value before retrying rollback of an ambiguous
-    # earlier write. A second timeout must not mask that observed value.
-    $run.Confirmed = $before.Limit
-    $run.Pending = $Limit
-    $run.Attempted = $true
-    $response = Invoke-PmmanMaster -Base $master -Path "/v1/admin/nodes/$($scenario.Node.id)" -Token $token -NodeRate $Limit
+    $response = Invoke-RateWrite $run $before.Limit $Limit {
+        Invoke-PmmanMaster -Base $master -Path "/v1/admin/nodes/$($scenario.Node.id)" -Token $token -NodeRate $Limit -ExpectedRate $before.Limit
+    }
     $posted = Get-RateNode $scenario @($response) $run.Original -Restore:$Restore
     $after = Get-RateNode $scenario @(Invoke-PmmanMaster $master '/v1/admin/nodes' $token) $run.Original -Restore:$Restore
     if (!(Test-RateEqual $posted.Limit $Limit) -or !(Test-RateEqual $after.Limit $Limit)) {
@@ -202,11 +217,45 @@ function Set-RateLimit {
     $run.Pending = $null
 }
 
+function Get-RateGatewayRow {
+    param([string]$Observation, [string]$ServerKey, [ValidateSet('endpoints','transfer')][string]$Field)
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $gateway = $null
+    # wg show prints one row per peer. Parse the entire table, including
+    # relay peers after the gateway, before accepting any observation.
+    foreach ($line in (($Observation -creplace '\r?\n\z','') -split '\r?\n')) {
+        $columns = $line -split '[ \t]+'
+        $peer = $columns[0]
+        if ($peer -cnotmatch '\A[A-Za-z0-9+/]{43}=\z' -or !$seen.Add($peer)) {
+            throw 'Invalid or duplicate WireGuard peer.'
+        }
+        if ($Field -eq 'transfer') {
+            if ($columns.Count -ne 3 -or $columns[1] -cnotmatch '\A(0|[1-9][0-9]{0,19})\z' -or
+                $columns[2] -cnotmatch '\A(0|[1-9][0-9]{0,19})\z') { throw 'Invalid WireGuard counters.' }
+            $value = @{ Rx = [uint64]::Parse($columns[1]); Tx = [uint64]::Parse($columns[2]) }
+        } else {
+            if ($columns.Count -ne 2) { throw 'Invalid WireGuard endpoint row.' }
+            $value = $columns[1]
+            if ($value -cne '(none)') {
+                if ($value -cnotmatch '\A([0-9.]+|\[[0-9a-fA-F:.]+(?:%[0-9]+)?\]):([1-9][0-9]{0,4})\z' -or
+                    [int]$Matches[2] -gt 65535) { throw 'Invalid WireGuard endpoint.' }
+                $address = $Matches[1]
+                $ip = [Net.IPAddress]::Parse($address.Trim('[',']'))
+                if (($address.StartsWith('[') -and $ip.AddressFamily -ne 'InterNetworkV6') -or
+                    (!$address.StartsWith('[') -and $ip.ToString() -cne $address)) { throw 'Invalid WireGuard address.' }
+            }
+        }
+        if ($peer -ceq $ServerKey) { $gateway = $value }
+    }
+    if ($null -eq $gateway) { throw 'The WireGuard gateway peer is missing.' }
+    return $gateway
+}
+
 function Assert-RateProxy {
     param([string]$Endpoints, [string]$ServerKey)
-    if ($Endpoints.Trim() -cnotmatch '\A([A-Za-z0-9+/]{43}=)\s+127\.0\.0\.1:([1-9][0-9]{0,4})\z' -or
-        $Matches[1] -cne $ServerKey -or [int]$Matches[2] -gt 65535) {
-        throw 'Expected the single gateway peer to use the local limiter.'
+    $gateway = Get-RateGatewayRow $Endpoints $ServerKey endpoints
+    if (!$gateway.StartsWith('127.0.0.1:', [StringComparison]::Ordinal)) {
+        throw 'Expected the gateway peer to use the local limiter.'
     }
 }
 
@@ -229,16 +278,14 @@ function Read-RateWireGuard {
             throw 'WireGuard observation timed out.'
         }
         if ($child.ExitCode -ne 0 -or $diagnostic.Result -or !$output.Result) { throw 'WireGuard observation failed.' }
-        return $output.Result.Trim()
+        if ($Field -eq 'public-key') { return $output.Result.Trim() }
+        return $output.Result
     } finally { $child.Dispose() }
 }
 
 function Get-RateTraffic {
     param([string]$Observation, [string]$ServerKey)
-    if ($Observation -cnotmatch '\A([A-Za-z0-9+/]{43}=)\s+([0-9]+)\s+([0-9]+)\z' -or $Matches[1] -cne $ServerKey) {
-        throw 'Expected the single gateway peer byte counters.'
-    }
-    return @{ Rx = [long]$Matches[2]; Tx = [long]$Matches[3] }
+    return Get-RateGatewayRow $Observation $ServerKey transfer
 }
 
 function Assert-RateRoute {
@@ -381,7 +428,7 @@ $result = [ordered]@{
 }
 $phase = 'test_profile'
 $service = $token = $lease = $connected = $null
-$run = @{ Attempted = $false; Pending = $null }
+$run = @{ Attempted = $false; Pending = $null; Conflict = $false }
 try {
     $deployment = Get-Content -LiteralPath $DeploymentPath -Encoding UTF8 -Raw | ConvertFrom-Json
     $credentials = Get-Content -LiteralPath $CredentialsPath -Encoding UTF8 -Raw | ConvertFrom-Json
@@ -486,6 +533,7 @@ try {
                 $result.restored = $true
                 break
             } catch {
+                if ($run.Conflict) { $result.cleanup_errors += 'rate_conflict'; break }
                 if ($attempt -eq 3) { $result.cleanup_errors += 'restore_limit' }
                 else { Start-Sleep -Seconds 2 }
             }

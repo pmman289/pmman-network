@@ -89,9 +89,9 @@ try {
     if ($install.ExitCode -ne 0) { throw 'Old installer failed.' }
     $clientPath = Join-Path $installDir 'pmman-client.exe'
     $servicePath = Join-Path $installDir 'pmman-network-service.exe'
-    if ((Get-Item -LiteralPath $clientPath).VersionInfo.ProductVersion -ceq $version) {
-        throw 'The installed and target versions must be different.'
-    }
+    $oldVersion = (Get-Item -LiteralPath $clientPath).VersionInfo.ProductVersion
+    if (!(Test-PmmanUpgrade $oldVersion $version)) { throw 'An older installed client is required.' }
+    $result.phases.old_product_version = $oldVersion
     $oldHash = (Get-FileHash -LiteralPath $clientPath -Algorithm SHA256).Hash
     $oldServiceHash = (Get-FileHash -LiteralPath $servicePath -Algorithm SHA256).Hash
     $configPath = Join-Path $installDir 'pmman-client.json'
@@ -102,10 +102,8 @@ try {
     $phase = 'old_client'
     $client = Start-Process -FilePath $clientPath -PassThru -WindowStyle Hidden
     $service = Wait-PmmanChild $client $servicePath
-    $before = Invoke-PmmanAcceptanceIpc $service @{ action = 'status' }
-    if ($before.state -cne 'disconnected' -or $before.authenticated -or $before.authRestorePending) {
-        throw 'The previous installation is not idle.'
-    }
+    $null = Wait-PmmanServiceReady $service $oldVersion
+    if ($client.HasExited) { throw 'The previous client exited during startup.' }
     $result.phases.old_client_ipc = $true
 
     $phase = 'stage'
@@ -166,10 +164,8 @@ try {
     $phase = 'relaunch'
     $client = Wait-PmmanChild $updater $clientPath $updaterStarted
     $service = Wait-PmmanChild $client $servicePath
-    $after = Invoke-PmmanAcceptanceIpc $service @{ action = 'status' }
-    if ($client.HasExited -or $after.state -cne 'disconnected' -or $after.clientUpdate.currentVersion -cne $version) {
-        throw 'The upgraded application did not restart with the expected service.'
-    }
+    $null = Wait-PmmanServiceReady $service $version
+    if ($client.HasExited) { throw 'The upgraded client exited during startup.' }
     $result.phases.relaunch_ipc = $true
     $result.passed = $true
 } catch {

@@ -311,8 +311,16 @@ pub(super) fn control_plane_config(
             "控制面注册失败：HTTP {status}；{detail}"
         )));
     }
-    body.read_json::<DeviceConfig>()
-        .map_err(|error| AttemptError::Failed(format!("控制面返回的 WireGuard 配置无效：{error}")))
+    read_device_config(body).map_err(AttemptError::Failed)
+}
+
+fn read_device_config(mut body: ureq::Body) -> Result<DeviceConfig, String> {
+    // A valid 50,000-suffix policy alone can exceed ureq's default limit.
+    // Bound the combined node policy and additional address-pool routes.
+    body.with_config()
+        .limit(2 * pmman_protocol::control::MAX_NODE_CONFIG_BYTES as u64)
+        .read_json::<DeviceConfig>()
+        .map_err(|error| format!("控制面返回的 WireGuard 配置无效：{error}"))
 }
 
 pub(super) fn control_agent() -> &'static ureq::Agent {
@@ -351,6 +359,10 @@ pub(super) fn fetch_nodes(token: &str) -> Result<Vec<NodeInfo>, String> {
 pub(super) fn fetch_directory(token: &str) -> Result<Directory, String> {
     let response = control_agent()
         .get(&format!("{}/v1/client/nodes", control_plane_url()?))
+        .header(
+            pmman_protocol::control::NETWORK_VIEW_HEADER,
+            pmman_protocol::control::COMPACT_NETWORK_VIEW,
+        )
         .header("Authorization", &format!("Bearer {token}"))
         .call()
         .map_err(|error| format!("节点列表获取失败：{error}"))?;
@@ -363,12 +375,12 @@ pub(super) fn fetch_directory(token: &str) -> Result<Directory, String> {
             pmman_protocol::control::TrafficGrants::parse(text)
         })
         .transpose()?;
-    let mut body = response.into_body();
-    let text = body
-        .read_to_string()
-        .map_err(|error| format!("节点列表响应读取失败：{error}"))?;
     if !(200..300).contains(&status.as_u16()) {
-        let detail = serde_json::from_str::<ControlPlaneError>(&text)
+        let detail = response
+            .into_body()
+            .with_config()
+            .limit(32 * 1024)
+            .read_json::<ControlPlaneError>()
             .ok()
             .map(|error| error.error)
             .filter(|error| !error.trim().is_empty())
@@ -380,8 +392,21 @@ pub(super) fn fetch_directory(token: &str) -> Result<Directory, String> {
             });
         return Err(format!("主控 HTTP {}；{}", status.as_u16(), detail));
     }
-    let mut nodes: Vec<NodeInfo> =
-        serde_json::from_str(&text).map_err(|error| format!("节点列表响应无效：{error}"))?;
+    Ok(Directory {
+        nodes: read_directory(response.into_body())?,
+        grants,
+    })
+}
+
+fn read_directory(mut body: ureq::Body) -> Result<Vec<NodeInfo>, String> {
+    // Previous masters repeat the whole split policy per entry. Stream the
+    // large legacy response with an explicit upper bound, discarding unused
+    // fields as we parse, instead of holding the JSON as a second String.
+    let mut nodes = body
+        .with_config()
+        .limit(64 * 1024 * 1024)
+        .read_json::<Vec<NodeInfo>>()
+        .map_err(|error| format!("节点列表响应无效：{error}"))?;
     for node in &mut nodes {
         if node.physical_node_id.is_empty() {
             node.physical_node_id = node.node_id.clone();
@@ -390,7 +415,26 @@ pub(super) fn fetch_directory(token: &str) -> Result<Directory, String> {
             node.node_healthy = node.healthy;
         }
     }
-    Ok(Directory { nodes, grants })
+    Ok(nodes)
+}
+
+#[test]
+fn legacy_directory_with_multiple_large_networks_keeps_only_entry_data() {
+    let routes = "8.0.0.0/9,".repeat(550_000);
+    let json = serde_json::json!([{
+        "nodeId":"a","name":"A","wireguardEndpoint":"a.example:1234",
+        "probeEndpoint":"a.example:1235","healthy":true,"network":{"old":routes}
+    },{
+        "nodeId":"b","name":"B","wireguardEndpoint":"b.example:1234",
+        "probeEndpoint":"b.example:1235","healthy":true,"network":{"old":routes}
+    }]);
+    let data = serde_json::to_vec(&json).unwrap();
+    assert!(data.len() > 10 * 1024 * 1024);
+    let entries = read_directory(ureq::Body::builder().data(data)).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1].physical_node_id, "b");
+    assert!(serde_json::to_vec(&entries).unwrap().len() < 2048);
+    assert!(read_directory(ureq::Body::builder().data(b"[{".to_vec())).is_err());
 }
 
 pub(super) fn control_plane_port_forward_entries(
@@ -516,4 +560,41 @@ mod tests {
         assert!(super::revoke_status(202).unwrap_err().contains("等待节点"));
         assert!(super::revoke_status(503).is_err());
     }
+}
+
+#[test]
+fn large_valid_device_policy_is_read_and_deduplicated_across_both_groups() {
+    let long = format!(
+        "{}.{}.{}.{}",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(54)
+    );
+    let suffixes: Vec<_> = (0..50_000).map(|n| format!("{n:05}.{long}")).collect();
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "device_id": "fixture", "config_version": 2,
+        "ipv4":"10.88.0.2/32", "ipv6":"fd88::2/128", "routes":[],
+        "endpoint":"node.example:51820", "server_public_key":"fixture",
+        "dns_servers":["192.0.2.53"],
+        "dns_policy": pmman_protocol::ClientDnsPolicy { foreign_rules: suffixes, ..Default::default() }
+    }))
+    .unwrap();
+    assert!(
+        payload.len() > 10 * 1024 * 1024
+            && payload.len() < pmman_protocol::control::MAX_NODE_CONFIG_BYTES
+    );
+    let mut config = read_device_config(ureq::Body::builder().data(payload)).unwrap();
+    let policy = client_dns_policy(&config, &[], None).unwrap();
+    assert_eq!(policy.rules.len(), 50_000);
+    drop(policy);
+    let dns = config.dns_policy.as_mut().unwrap();
+    dns.domestic_rules.push(format!(
+        "domain:{}",
+        dns.foreign_rules.last().unwrap().to_ascii_uppercase()
+    ));
+    let error = client_dns_policy(&config, &["192.0.2.1".into()], None)
+        .err()
+        .unwrap();
+    assert!(error.contains("重复"));
 }

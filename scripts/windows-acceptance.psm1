@@ -88,15 +88,16 @@ function Get-PmmanRequestKind {
     if ($Path -ceq '/v1/admin/devices') { return 'devices' }
     if ($Path -ceq '/v1/admin/nodes') { return 'nodes' }
     if ($isRate) { return 'rate' }
-    return 'revoke_or_logout'
+    if ($Path -ceq '/v1/auth/logout') { return 'logout' }
+    return 'revoke'
 }
 
 function Get-PmmanRatePayload {
     param([hashtable]$Limit)
     if ($Limit.Count -ne 2) { throw 'Only upload and download limits are accepted.' }
     foreach ($key in @('uploadMbps','downloadMbps')) {
-        if (!$Limit.ContainsKey($key) -or $Limit[$key] -is [bool] -or
-            [string]$Limit[$key] -cnotmatch '\A(0|[1-9][0-9]{0,5})\z' -or [int]$Limit[$key] -gt 100000) {
+        if (!$Limit.ContainsKey($key) -or ($Limit[$key] -isnot [int] -and $Limit[$key] -isnot [long]) -or
+            $Limit[$key] -lt 0 -or $Limit[$key] -gt 100000) {
             throw 'Invalid test node bandwidth.'
         }
     }
@@ -105,10 +106,52 @@ function Get-PmmanRatePayload {
     }}
 }
 
+function Get-PmmanExpectedHeaders {
+    param([string]$Kind, [string]$Path, $ExpectedDevice, [hashtable]$ExpectedRate)
+    # Require a compare-and-set on every test mutation. Never send either
+    # precondition to a login, logout, list or release endpoint.
+    if (($Kind -ceq 'revoke') -ne ($null -ne $ExpectedDevice) -or
+        ($Kind -ceq 'rate') -ne ($null -ne $ExpectedRate)) {
+        throw 'Missing or misplaced acceptance precondition.'
+    }
+    if ($Kind -ceq 'revoke') {
+        $version = $ExpectedDevice.config_version
+        $key = $ExpectedDevice.public_key
+        # Match the master's 32-byte canonical WireGuard key format.
+        if (($ExpectedDevice -isnot [hashtable] -and $ExpectedDevice -isnot [Management.Automation.PSCustomObject]) -or
+            $ExpectedDevice.device_id -isnot [string] -or
+            !$Path.Equals("/v1/admin/devices/$($ExpectedDevice.device_id)/revoke", [StringComparison]::Ordinal) -or
+            ($version -isnot [int] -and $version -isnot [long] -and $version -isnot [uint64]) -or $version -lt 1 -or
+            $key -isnot [string] -or $key -cnotmatch '\A(?!A{43}=)[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=\z') {
+            throw 'Invalid expected test device generation.'
+        }
+        return @{ 'x-pmman-expected-device-generation' = "$($version):$key" }
+    }
+    if ($Kind -ceq 'rate') {
+        $limit = (Get-PmmanRatePayload $ExpectedRate).rate_limit
+        return @{ 'x-pmman-expected-node-rate' = "$($limit.uploadMbps):$($limit.downloadMbps)" }
+    }
+    return @{}
+}
+
+function Assert-PmmanMasterStatus {
+    param([string]$Kind, [int]$Status)
+    if ($Status -eq 412 -and $Kind -in @('rate','revoke')) {
+        # A rejected precondition proves this request never committed.
+        $conflict = [InvalidOperationException]::new('The test resource changed before the operation.')
+        $conflict.Data['PmmanPreconditionFailed'] = $true
+        throw $conflict
+    }
+    $expected = if ($Kind -in @('revoke','logout')) { 204 } else { 200 }
+    if ($Status -ne $expected) { throw 'Unexpected master HTTP status.' }
+}
+
 function Invoke-PmmanMaster {
-    param([string]$Base, [string]$Path, [string]$Token, [hashtable]$Login, [switch]$Installer, [hashtable]$NodeRate)
+    param([string]$Base, [string]$Path, [string]$Token, [hashtable]$Login, [switch]$Installer,
+        [hashtable]$NodeRate, $ExpectedDevice, [hashtable]$ExpectedRate)
     $base = Get-PmmanPublicBase $Base
     $kind = Get-PmmanRequestKind $Path ([bool]$Token) ($null -ne $Login) ([bool]$Installer) ($null -ne $NodeRate)
+    $headers = Get-PmmanExpectedHeaders $kind $Path $ExpectedDevice $ExpectedRate
     if ($Token -or $Login) {
         if (([Uri]$base).DnsSafeHost.TrimEnd('.') -in @('network.pmman.tech','1.14.226.49')) {
             throw 'Production credentials are forbidden in acceptance.'
@@ -128,17 +171,15 @@ function Invoke-PmmanMaster {
         if ($Token) {
             $client.DefaultRequestHeaders.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $Token)
         }
+        foreach ($name in $headers.Keys) { $client.DefaultRequestHeaders.Add($name, $headers[$name]) }
         if ($kind -in @('login','rate')) {
             $payload = if ($kind -eq 'rate') { Get-PmmanRatePayload $NodeRate } else { $Login }
             $content = [Net.Http.StringContent]::new(($payload | ConvertTo-Json -Compress -Depth 4), [Text.Encoding]::UTF8, 'application/json')
         }
-        if ($kind -in @('login','rate','revoke_or_logout')) { $response = $client.PostAsync("$base$Path", $content).GetAwaiter().GetResult() }
+        if ($kind -in @('login','rate','revoke','logout')) { $response = $client.PostAsync("$base$Path", $content).GetAwaiter().GetResult() }
         else { $response = $client.GetAsync("$base$Path").GetAwaiter().GetResult() }
-        if ($kind -eq 'revoke_or_logout') {
-            if ([int]$response.StatusCode -ne 204) { throw 'Master operation was not confirmed.' }
-            return
-        }
-        if ([int]$response.StatusCode -ne 200) { throw 'Unexpected master HTTP status.' }
+        Assert-PmmanMasterStatus $kind ([int]$response.StatusCode)
+        if ($kind -in @('revoke','logout')) { return }
         $bytes = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
         if ($Installer) {
             $sha = [Security.Cryptography.SHA256]::Create()
@@ -177,17 +218,73 @@ function Start-PmmanAcceptanceService {
     $info.EnvironmentVariables['PMMAN_UI_PARENT_PID'] = [string]$PID
     $info.EnvironmentVariables['PMMAN_WG_TUNNEL_NAME'] = $Tunnel
     $child = [Diagnostics.Process]::Start($info)
+    $null = Wait-PmmanServiceReady $child -TimeoutSeconds 35
+    return $child
+}
+
+function Wait-PmmanReadyStatus {
+    param([scriptblock]$ReadStatus, [string]$Version, [int]$TimeoutSeconds)
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
-        $status = Invoke-PmmanAcceptanceIpc $child @{ action = 'status' }
-        if ($status.cleanupPending -or $status.authenticated) { throw 'Unexpected initial network state.' }
-        if (!$status.authRestorePending -and $status.state -ceq 'disconnected') { return $child }
-        Start-Sleep -Milliseconds 200
-    } while ($timer.Elapsed.TotalSeconds -lt 35)
+        $status = & $ReadStatus
+        if ($status.state -isnot [string] -or $status.authRestorePending -isnot [bool] -or
+            $status.authenticated -isnot [bool] -or $status.authenticated -or
+            $status.cleanupPending -isnot [bool] -or $status.cleanupPending -or $status.connectionWaitingCleanup -or
+            $status.serviceUnavailable -or $null -ne $status.tunnelMode -or $null -ne $status.deviceId -or
+            $null -ne $status.userId -or $null -ne $status.username -or $null -ne $status.role -or
+            ($Version -and ($status.clientUpdate.currentVersion -isnot [string] -or
+                $status.clientUpdate.currentVersion -cne $Version))) {
+            throw 'Expected a clean matching service.'
+        }
+        if (!$status.authRestorePending -and $status.state -ceq 'disconnected') { return $status }
+        if ($timer.Elapsed.TotalSeconds -ge $TimeoutSeconds) { break }
+        Start-Sleep -Milliseconds 250
+    } while ($timer.Elapsed.TotalSeconds -lt $TimeoutSeconds)
     throw 'The isolated service did not finish startup.'
 }
 
+function Wait-PmmanServiceReady {
+    param([Diagnostics.Process]$Service, [string]$Version, [int]$TimeoutSeconds = 45)
+    return Wait-PmmanReadyStatus { Invoke-PmmanAcceptanceIpc $Service @{ action = 'status' } } $Version $TimeoutSeconds
+}
+
 function Invoke-PmmanAcceptanceIpc {
+    param([Diagnostics.Process]$Service, [hashtable]$Request)
+    return Invoke-PmmanIpcCommand { Invoke-PmmanPipeExchange $Service $Request }
+}
+
+function Invoke-PmmanIpcCommand {
+    param([scriptblock]$Exchange)
+    # Only a command-gate refusal proves a mutation has not started. Any
+    # transport error, invalid reply or other failure escapes immediately.
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    $maxAttempts = 6
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        $json = & $Exchange
+        if ($json -isnot [string] -or !$json.TrimStart().StartsWith('{')) { throw 'Invalid IPC reply.' }
+        $response = $json | ConvertFrom-Json
+        if ($response.ok -isnot [bool] -or $response.status -isnot [Management.Automation.PSCustomObject]) {
+            throw 'Invalid IPC reply.'
+        }
+        $busy = $response.status.commandBusy
+        if ($response.ok) {
+            if ($busy) { throw 'Conflicting IPC reply.' }
+            return $response.status
+        }
+        # PowerShell property access alone is case insensitive.
+        if ($busy -isnot [bool] -or !$busy -or $response.PSObject.Properties['ok'].Name -cne 'ok' -or
+            $response.PSObject.Properties['status'].Name -cne 'status' -or
+            $response.status.PSObject.Properties['commandBusy'].Name -cne 'commandBusy') {
+            throw 'IPC request failed.'
+        }
+        $delay = 200 * $attempt
+        if ($attempt -eq $maxAttempts -or $elapsed.ElapsedMilliseconds + $delay -ge 5000) { break }
+        Start-Sleep -Milliseconds $delay
+    }
+    throw 'The service command gate remained busy.'
+}
+
+function Invoke-PmmanPipeExchange {
     param([Diagnostics.Process]$Service, [hashtable]$Request)
     if (!$Service -or $Service.HasExited) { throw 'The test service is unavailable.' }
     if (!('PmmanAcceptance.Pipe' -as [type])) {
@@ -229,9 +326,7 @@ function Invoke-PmmanAcceptanceIpc {
             }
             $body.Write($buffer, 0, $read.Result)
         } until ($buffer[$read.Result - 1] -eq 10)
-        $response = $utf8.GetString($body.ToArray()) | ConvertFrom-Json
-        if ($response.ok -isnot [bool] -or !$response.ok -or !$response.status) { throw 'IPC request failed.' }
-        return $response.status
+        return $utf8.GetString($body.ToArray())
     } finally {
         $pipe.Dispose()
         $body.Dispose()
@@ -251,13 +346,48 @@ function Stop-PmmanAcceptanceProcess {
     } finally { $Process.Dispose() }
 }
 
-function Get-PmmanReleaseIdentity {
-    param($Manifest, [string]$Version, [string]$Channel)
-    $target = [string]$Manifest.version
+function ConvertTo-PmmanReleaseVersion {
+    param([string]$Value)
     $number = '(?:0|[1-9][0-9]*)'
     $identifier = "(?:$number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
-    $semver = "\A$number\.$number\.$number(?:-$identifier(?:\.$identifier)*)?(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?\z"
-    if ($target.Length -gt 120 -or $target -cnotmatch $semver -or
+    $semver = "\A($number\.$number\.$number)(?:-($identifier(?:\.$identifier)*))?(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?\z"
+    if ($Value.Length -gt 120 -or $Value -cnotmatch $semver) { throw 'Invalid release version.' }
+    # Match Rust semver's u64 core components. Build metadata does not
+    # participate in cmp_precedence, including for prerelease builds.
+    return @{
+        Core = [uint64[]]$Matches[1].Split('.')
+        Pre = @(if ($Matches[2]) { $Matches[2].Split('.') })
+    }
+}
+
+function Test-PmmanUpgrade {
+    param([string]$Installed, [string]$Target)
+    $old = ConvertTo-PmmanReleaseVersion $Installed
+    $new = ConvertTo-PmmanReleaseVersion $Target
+    for ($i = 0; $i -lt 3; $i++) {
+        if ($old.Core[$i] -ne $new.Core[$i]) { return $old.Core[$i] -lt $new.Core[$i] }
+    }
+    if (!$old.Pre.Count -or !$new.Pre.Count) { return $old.Pre.Count -gt 0 }
+    for ($i = 0; $i -lt [Math]::Min($old.Pre.Count, $new.Pre.Count); $i++) {
+        $left = $old.Pre[$i]
+        $right = $new.Pre[$i]
+        $comparison = [string]::CompareOrdinal($left, $right)
+        if (!$comparison) { continue }
+        $numericLeft = $left -cmatch '\A[0-9]+\z'
+        $numericRight = $right -cmatch '\A[0-9]+\z'
+        if ($numericLeft -ne $numericRight) { return $numericLeft }
+        # Numeric prerelease identifiers have no fixed integer size.
+        if ($numericLeft -and $left.Length -ne $right.Length) { return $left.Length -lt $right.Length }
+        return $comparison -lt 0
+    }
+    return $old.Pre.Count -lt $new.Pre.Count
+}
+
+function Get-PmmanReleaseIdentity {
+    param($Manifest, [string]$Version, [string]$Channel)
+    $target = $Manifest.version
+    $null = ConvertTo-PmmanReleaseVersion $target
+    if ($target -isnot [string] -or
         ($Version -and $target -cne $Version) -or ($Channel -and $Manifest.channel -cne $Channel) -or
         $Manifest.channel -cnotin @('stable','beta') -or $Manifest.product -cne 'pmman-network-client' -or
         $Manifest.platform -cne 'windows' -or $Manifest.arch -cne 'x64' -or
@@ -290,5 +420,5 @@ function Write-PmmanAcceptanceResult {
 }
 
 Export-ModuleMember -Function Assert-PmmanAcceptanceGuest,Assert-PmmanPublicHost,Assert-PmmanTestProfile,Get-PmmanPublicBase,Invoke-PmmanMaster,
-    Start-PmmanAcceptanceService,Invoke-PmmanAcceptanceIpc,Stop-PmmanAcceptanceProcess,
-    Get-PmmanReleaseIdentity,Write-PmmanAcceptanceResult
+    Start-PmmanAcceptanceService,Wait-PmmanServiceReady,Invoke-PmmanAcceptanceIpc,Stop-PmmanAcceptanceProcess,
+    Get-PmmanReleaseIdentity,Test-PmmanUpgrade,Write-PmmanAcceptanceResult

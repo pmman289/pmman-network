@@ -67,6 +67,7 @@ pub(super) fn handle_request(state: &ServiceState, request: IpcRequest) -> IpcRe
             .expect("service state poisoned")
             .clone();
         status.message = "正在处理其他操作，请稍后重试".into();
+        status.command_busy = true;
         return IpcResponse { ok: false, status };
     };
     if state.tunnel.cleanup_pending.load(Ordering::Acquire)

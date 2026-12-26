@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $allow = @(
     'Assert-PmmanPublicHost','Get-PmmanPublicBase','Assert-PmmanTestProfile','Get-PmmanRatePayload',
+    'Get-PmmanExpectedHeaders','Assert-PmmanMasterStatus','Invoke-RateWrite','Get-RateGatewayRow',
     'Get-RateAddress','Get-RateScenario','Get-RateLimit','Test-RateEqual','Get-RateNode','Assert-RateEntry',
     'Get-RateLease','Assert-RateTransition','Assert-RateProxy','Get-RateTraffic','Assert-RateRoute','Read-RateResponse','Assert-Limited'
 )
@@ -42,6 +43,7 @@ Check ($source -notmatch 'Start-Transcript|Start-Process|Stop-Process|Invoke-Res
 Check ($source.Contains('Set-RateLimit $run.Original.Limit -Restore') -and $source.Contains('$result.cleanup_errors') -and
        $source.IndexOf('txgz_rate_limit_verification=passed') -gt $source.IndexOf("action = 'logout'")) 'cleanup before success'
 Check (@($calls -eq 'Measure-RatePair').Count -eq 2) 'repeat both transfers on heartbeat'
+Check ($source.Contains('-NodeRate $Limit -ExpectedRate $before.Limit') -and @($calls -eq 'Invoke-RateWrite').Count -eq 1) 'conditional write and restore'
 
 $serverKey = ('A' * 43) + '='
 $clientKey = ('B' * 43) + '='
@@ -84,6 +86,19 @@ foreach ($patch in @(@{exclusive = $false}, @{exclusive = 'true'}, @{client_user
 $zero = @{ uploadMbps = 0; downloadMbps = 0 }
 $initial = @{ uploadMbps = 2; downloadMbps = 3 }
 $online = @{ uploadMbps = 1; downloadMbps = 1 }
+$nodePath = '/v1/admin/nodes/test'
+$headers = Get-PmmanExpectedHeaders rate $nodePath -ExpectedRate $initial
+Check ($headers.Count -eq 1 -and $headers['x-pmman-expected-node-rate'] -ceq '2:3') 'expected upload then download'
+$headers = Get-PmmanExpectedHeaders rate $nodePath -ExpectedRate @{ uploadMbps = 0; downloadMbps = [long]100000 }
+Check ($headers['x-pmman-expected-node-rate'] -ceq '0:100000') 'unlimited and maximum expected rates'
+Reject { Get-PmmanExpectedHeaders rate $nodePath } 'missing rate condition'
+Reject { Get-PmmanExpectedHeaders nodes '/v1/admin/nodes' -ExpectedRate $zero } 'no rate condition on node list'
+Reject { Get-PmmanExpectedHeaders rate $nodePath -ExpectedDevice @{} -ExpectedRate $zero } 'mixed preconditions'
+foreach ($bad in @(@{uploadMbps=0},@{uploadMbps=0;downloadMbps=1;enabled=$true},@{uploadMbps=100001;downloadMbps=1},
+    @{uploadMbps=0;downloadMbps=-1},@{uploadMbps=1;downloadMbps=$false},@{uploadMbps='0';downloadMbps=0},
+    @{uploadMbps=1;downloadMbps=@(0)},@{uploadMbps=1;downloadMbps=1.5})) {
+    Reject { Get-PmmanExpectedHeaders rate $nodePath -ExpectedRate $bad } 'invalid rate precondition'
+}
 $row = [pscustomobject]@{ nodeId = 'test'; serverPublicKey = $serverKey; rateLimit = $zero; wireguardInterface = 'pmman1'
     routeTable = '123'; enabled = $true; connectable = $true; healthy = $true; registered = $true
     network = @{ gateway_ipv4 = '172.22.1.1/24'; gateway_ipv6 = 'fd88::1/64'; dns_servers = @('fd88::1') } }
@@ -108,6 +123,9 @@ Reject { Get-RateNode $scenario @($row) $baseline -Restore } 'reject changed adm
 $row.network.dns_servers = @('fd88::1')
 $row.healthy = $false
 Check (Test-RateEqual (Get-RateNode $scenario @($row) $baseline -Restore).Limit $online) 'rollback tolerates stale health'
+$row.enabled = $false
+Reject { Get-RateNode $scenario @($row) $baseline -Restore } 'rollback cannot re-enable a disabled node'
+$row.enabled = $true
 foreach ($bad in @($null, @{ uploadMbps = 1 }, @{ uploadMbps = -1; downloadMbps = 1 },
         @{ uploadMbps = 100001; downloadMbps = 1 }, @{ uploadMbps = 1.5; downloadMbps = 1 })) {
     Reject { Get-RateLimit $bad } 'malformed node limit'
@@ -119,6 +137,24 @@ Assert-RateTransition $online $run -Restore
 Assert-RateTransition $zero $run -Restore
 Reject { Assert-RateTransition $online $run } 'unconfirmed update cannot proceed'
 Reject { Assert-RateTransition @{uploadMbps=2; downloadMbps=8} $run -Restore } 'do not overwrite third-party settings'
+$write = @{ Original = $baseline; Confirmed = $initial }
+Reject { Invoke-RateWrite $write $initial $online { throw [TimeoutException]::new() } } 'ambiguous write'
+Check ($write.Attempted -and !$write.Conflict -and (Test-RateEqual $write.Pending $online)) 'timeout preserves possible committed value'
+Assert-RateTransition $online $write -Restore
+Reject { Invoke-RateWrite $write $online $zero { throw [TimeoutException]::new() } } 'ambiguous restore'
+Check ((Test-RateEqual $write.Confirmed $online) -and (Test-RateEqual $write.Pending $zero)) 'remember observed limit during restore'
+Assert-RateTransition $online $write -Restore
+foreach ($restore in @($true,$false)) {
+    $write = @{ Original = $baseline; Confirmed = $initial }
+    $destination = if ($restore) { $zero } else { $online }
+    Reject { Invoke-RateWrite $write $initial $destination { Assert-PmmanMasterStatus rate 412 } } 'concurrent change during POST'
+    Check ($write.Attempted -and $write.Conflict -and $null -eq $write.Pending) 'conflict is a definite refusal'
+    Reject { Assert-RateTransition $initial $write -Restore } 'do not overwrite an intervening matching value'
+    Reject { Assert-RateTransition $online $write -Restore } 'do not restore a rejected mutation'
+    Assert-RateTransition $zero $write -Restore
+}
+Assert-PmmanMasterStatus rate 200
+Reject { Assert-PmmanMasterStatus rate 204 } 'write response must include node settings'
 $body = Get-PmmanRatePayload $baseline.Limit
 Check ($body.Count -eq 2 -and $body.enabled -and (Test-RateEqual $body.rate_limit $zero)) 'minimal restore payload'
 $directoryEntry = @{ entryId = 'test-default'; nodeId = 'test-default'; physicalNodeId = 'test'; healthy = $true
@@ -166,12 +202,38 @@ $traffic = Get-RateTraffic "$serverKey 12345678901 6789" $serverKey
 Check ($traffic.Rx -eq 12345678901 -and $traffic.Tx -eq 6789) 'dual-direction gateway counters'
 Reject { Get-RateTraffic "$clientKey 0 0" $serverKey } 'wrong traffic peer'
 Reject { Get-RateTraffic "$serverKey 123 456 $clientKey 0 0" $serverKey } 'unexpected peer'
+$otherKey = $serverKey.ToLowerInvariant()
+$line = [string][char]10
+$tab = [string][char]9
+$crlf = [string][char]13 + $line
+$proxy = "$serverKey$($tab)127.0.0.1:33000"
+$relay = "$clientKey$($tab)127.0.0.1:11000"
+$gatewayCounters = "$serverKey$($tab)17$($tab)23"
+$relayCounters = "$clientKey 9999999999 8888888888"
+Assert-RateProxy (@($relay,$proxy,"$otherKey [2001:db8::1]:65535",'') -join $crlf) $serverKey
+Assert-RateProxy (@("$otherKey (none)",$proxy,"$clientKey 192.0.2.2:87") -join $line) $serverKey
+$mixed = Get-RateTraffic (@($relayCounters,$gatewayCounters,"$otherKey 77 66",'') -join $crlf) $serverKey
+Check ($mixed.Rx -eq 17 -and $mixed.Tx -eq 23) 'gateway only, case sensitive and independent of row order'
+$mixed = Get-RateTraffic (@("$serverKey 0 0","$clientKey 18446744073709551615 0") -join $line) $serverKey
+Check ($mixed.Rx -eq 0 -and $mixed.Tx -eq 0) 'relay counters do not establish gateway traffic'
+foreach ($bad in @("$serverKey 127.0.0.1:65536","$serverKey 127.0.0.1:01","$serverKey 127.0.0.2:80",
+    "$serverKey (none)","$serverKey [::1]:99","$serverKey 192.0.2.1:33000","$otherKey 127.0.0.1:33000",
+    "$proxy$line$proxy","$proxy$line$relay","$proxy$line$line$otherKey (none)","$proxy$line$otherKey 10.1:2",
+    "$proxy$line$otherKey [::fffg]:100","$proxy$line$otherKey 127.0.0.1:0","$proxy$line$otherKey 1 2",
+    "$serverKey$($line)127.0.0.1:33000","$proxy$line$otherKey 127.0.0.1:24 extra")) {
+    Reject { Assert-RateProxy "$relay$line$bad" $serverKey } 'ambiguous endpoint, gateway bypass or malformed row'
+}
+foreach ($bad in @("$otherKey 1 2","$gatewayCounters$line$gatewayCounters","$gatewayCounters$line$relayCounters",
+    "$gatewayCounters$line$otherKey 0 -1","$gatewayCounters$line$otherKey 1 18446744073709551616",
+    "$gatewayCounters$line$otherKey 0 1 tail","$gatewayCounters$line$line$otherKey 0 1","$gatewayCounters$line$otherKey 0",
+    "$gatewayCounters$line$otherKey 1.5 4","$serverKey 1$($line)2","$gatewayCounters$line! 0 0")) {
+    Reject { Get-RateTraffic "$relayCounters$line$bad" $serverKey } 'missing, duplicate, truncated or malformed counter row'
+}
 $routes = @(@{ InterfaceAlias='pmman'; IPAddress='fd88::7' }, @{ InterfaceAlias='pmman'; DestinationPrefix='fd88::/64' })
 Assert-RateRoute $routes 'pmman' 'fd88::7'
 $routes[1].InterfaceAlias = 'Ethernet'
 Reject { Assert-RateRoute $routes 'pmman' 'fd88::7' } 'unrelated route'
 $nonce = '1' * 32
-$crlf = [string][char]13 + [char]10
 $headers = "HTTP/1.0 200 OK$($crlf)X-Pmman-Request: $nonce$($crlf)X-Pmman-Bytes: 128$($crlf)Content-Length: 128$crlf$crlf"
 function Check-Reply([string]$Text, [switch]$Upload) {
     $stream = [IO.MemoryStream]::new([Text.Encoding]::ASCII.GetBytes($Text))

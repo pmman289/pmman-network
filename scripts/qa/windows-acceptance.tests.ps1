@@ -13,7 +13,9 @@ Write-Output "powershell_parse=passed files=$($sources.Count)"
 $pure = @(
     'Assert-PmmanPublicHost', 'Get-PmmanPublicBase', 'Get-PmmanRequestKind', 'Get-PmmanReleaseIdentity', 'Wait-PmmanUpdate',
     'Assert-PmmanInstallerPath', 'Assert-PmmanUpdateHealth', 'Assert-PmmanTestProfile', 'Get-PmmanRatePayload',
-    'Assert-TxgzTrafficMode',
+    'ConvertTo-PmmanReleaseVersion', 'Test-PmmanUpgrade', 'Wait-PmmanReadyStatus', 'Invoke-PmmanIpcCommand',
+    'Get-PmmanExpectedHeaders', 'Assert-PmmanMasterStatus',
+    'Assert-TxgzTrafficMode', 'Test-TxgzRouteReply',
     'Assert-TxgzNode', 'Get-TxgzEntries', 'Get-TxgzFastest', 'Get-TxgzAddress',
     'Get-TxgzLease', 'Assert-TxgzGeneration', 'Get-TxgzHandshake', 'Test-TxgzHostRoute', 'Get-TxgzGateway'
 )
@@ -36,6 +38,15 @@ foreach ($name in @('windows-acceptance.psm1','verify-txgz.ps1','verify-client-u
         }
         if ($name -like 'verify-*' -and !$source.Contains('if (!$PublicAcceptance)')) {
             throw "Missing public-network opt-in in $name"
+        }
+        if ($name -eq 'verify-txgz.ps1' -and !$source.Contains('/revoke" $token -ExpectedDevice $device')) {
+            throw 'Missing conditional administrator revocation.'
+        }
+        if ($name -like '*hyperv-update-acceptance.ps1' -and
+            (!$source.Contains('Test-PmmanUpgrade $oldVersion $version') -or
+             !$source.Contains('Wait-PmmanServiceReady $service $oldVersion') -or
+             !$source.Contains('Wait-PmmanServiceReady $service $version'))) {
+            throw 'Both installed releases must pass the shared startup check.'
         }
     }
     foreach ($fn in $ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
@@ -87,7 +98,8 @@ foreach ($endpoint in @('/v1/admin/nodes','/v1/admin/nodes/legacy','/v1/admin/no
 $limit = Get-PmmanRatePayload @{uploadMbps=0;downloadMbps=100000}
 Assert-Contract ($limit.enabled -and $limit.rate_limit.uploadMbps -eq 0 -and $limit.rate_limit.downloadMbps -eq 100000) 'restore unlimited'
 foreach ($bad in @(@{uploadMbps=10},@{uploadMbps=2;downloadMbps=1;route_table=0},
-    @{uploadMbps=100001;downloadMbps=1},@{uploadMbps=-1;downloadMbps=0},@{uploadMbps=1;downloadMbps=$true})) {
+    @{uploadMbps=100001;downloadMbps=1},@{uploadMbps=-1;downloadMbps=0},@{uploadMbps=1;downloadMbps=$true},
+    @{uploadMbps='8';downloadMbps=0},@{uploadMbps=2.0;downloadMbps=1},@{uploadMbps=0;downloadMbps=@(1)})) {
     Assert-Rejected { Get-PmmanRatePayload $bad } 'only legal isolated rate updates'
 }
 $modes = @{allowedIps=@('0.0.0.0/1','128.0.0.0/1','::/1','8000::/1');dnsSplitEnabled=$true
@@ -109,14 +121,75 @@ Assert-Contract ((Get-PmmanRequestKind $manifestApi $false $false $false) -ceq '
 Assert-Contract ((Get-PmmanRequestKind $packageApi $false $false $true) -ceq 'installer') 'public download scope'
 Assert-Contract ((Get-PmmanRequestKind '/v1/auth/login' $false $true $false) -ceq 'login') 'password scope'
 Assert-Contract ((Get-PmmanRequestKind '/v1/admin/devices' $true $false $false) -ceq 'devices') 'list admin devices'
-Assert-Contract ((Get-PmmanRequestKind $revokeApi $true $false $false) -ceq 'revoke_or_logout') 'revoke test device'
-Assert-Contract ((Get-PmmanRequestKind '/v1/auth/logout' $true $false $false) -ceq 'revoke_or_logout') 'end session'
+Assert-Contract ((Get-PmmanRequestKind $revokeApi $true $false $false) -ceq 'revoke') 'revoke test device'
+Assert-Contract ((Get-PmmanRequestKind '/v1/auth/logout' $true $false $false) -ceq 'logout') 'end session'
 Assert-Rejected { Get-PmmanRequestKind $manifestApi $true $false $false } 'no bearer on public metadata'
 Assert-Rejected { Get-PmmanRequestKind $packageApi $true $false $true } 'no bearer on public download'
 Assert-Rejected { Get-PmmanRequestKind $packageApi $false $true $true } 'no password on public download'
 Assert-Rejected { Get-PmmanRequestKind '/v1/admin/devices' $false $false $false } 'do not omit administrator'
 Assert-Rejected { Get-PmmanRequestKind '//node.example/v1/admin/devices' $true $false $false } 'no other authority'
 Assert-Rejected { Get-PmmanRequestKind '/v1/admin/devices/../revoke' $true $false $false } 'invalid device identity'
+
+$expected = @{ device_id = '031e1f1e-3ebc-4419-9dd9-6630af1d90de'; config_version = 4294967301; public_key = ('B' * 42) + '8=' }
+$headers = Get-PmmanExpectedHeaders revoke $revokeApi ([pscustomobject]$expected)
+Assert-Contract ($headers.Count -eq 1 -and $headers['x-pmman-expected-device-generation'] -ceq
+    "4294967301:$($expected.public_key)") 'revoke only the observed device generation'
+Assert-Contract ((Get-PmmanExpectedHeaders logout '/v1/auth/logout').Count -eq 0) 'no preconditions on logout'
+Assert-Rejected { Get-PmmanExpectedHeaders revoke $revokeApi } 'unconditional revoke'
+Assert-Rejected { Get-PmmanExpectedHeaders revoke $revokeApi @([pscustomobject]$expected) } 'expected exactly one device record'
+Assert-Rejected { Get-PmmanExpectedHeaders logout '/v1/auth/logout' $expected } 'generation on logout'
+Assert-Rejected { Get-PmmanExpectedHeaders revoke $revokeApi $expected $limit.rate_limit } 'mixed conditions'
+foreach ($patch in @(@{device_id='other'},@{config_version=0},@{config_version=-1},@{config_version=2.0},
+    @{config_version='2'},@{config_version=$true},@{config_version=@(2)},@{public_key=@($expected.public_key)},
+    @{public_key=('A'*43)+'='},@{public_key=('B'*43)+'='},@{public_key=$expected.public_key+[char]10})) {
+    $stale = $expected.Clone()
+    foreach ($field in $patch.Keys) { $stale[$field] = $patch[$field] }
+    Assert-Rejected { Get-PmmanExpectedHeaders revoke $revokeApi $stale } 'invalid generation or stale device'
+}
+Assert-PmmanMasterStatus revoke 204
+Assert-Rejected { Assert-PmmanMasterStatus revoke 200 } 'unexpected revoke response'
+Assert-Rejected { Assert-PmmanMasterStatus revoke 412 } 'concurrent device generation'
+
+# The exchange callback supplies only in-memory bytes decoded as UTF-8.
+$busyReply = '{"ok":false,"status":{"commandBusy":true}}'
+$okReply = '{"ok":true,"status":{"state":"connected"}}'
+$counter = @{ sent = 0 }
+$ipc = Invoke-PmmanIpcCommand {
+    $counter.sent++
+    if ($counter.sent -eq 1) { return $busyReply }
+    return $okReply
+}
+Assert-Contract ($counter.sent -eq 2 -and $ipc.state -ceq 'connected') 'gate rejection then success'
+$counter.sent = 0
+Assert-Rejected { Invoke-PmmanIpcCommand { $counter.sent++; return $busyReply } } 'gate retries bounded'
+Assert-Contract ($counter.sent -gt 1 -and $counter.sent -le 6) 'bounded command attempts'
+$counter.sent = 0
+Assert-Rejected {
+    Invoke-PmmanIpcCommand {
+        $counter.sent++
+        if ($counter.sent -eq 1) { return $busyReply }
+        throw [TimeoutException]::new()
+    }
+} 'timeout following a refusal'
+Assert-Contract ($counter.sent -eq 2) 'no replay after a retry timed out'
+foreach ($failure in @('{"ok":false,"status":{"message":"busy"}}','{"ok":false,"status":{"commandBusy":false}}',
+    '{"ok":false,"status":{"commandBusy":"true"}}','{"ok":false,"status":{"commandBusy":1}}',
+    '{"ok":false,"status":{"CommandBusy":true}}','{"OK":false,"status":{"commandBusy":true}}',
+    '{"ok":false,"Status":{"commandBusy":true}}',
+    '{"ok":0,"status":{"commandBusy":true}}','{"status":{"commandBusy":true}}',
+    '{"ok":true,"status":{"commandBusy":true}}','{"ok":false,"status":[{"commandBusy":true}]}',
+    "[$busyReply]",'{"ok":false','timeout','network')) {
+    $counter.sent = 0
+    Assert-Rejected {
+        Invoke-PmmanIpcCommand {
+            $counter.sent++
+            if ($failure -eq 'timeout') { throw [TimeoutException]::new() }
+            if ($failure -eq 'network') { throw [IO.IOException]::new() }
+            return $failure
+        }
+    } 'invalid, failed or ambiguous IPC operation'
+    Assert-Contract ($counter.sent -eq 1) 'never replay a potentially executed command'
+}
 
 $serverKey = ('A' * 43) + '='
 $key = ('B' * 43) + '='
@@ -211,6 +284,11 @@ $otherRoutes = @(@{ dev = 'pmman0'; dst = '10.99.0.10' }, @{ dev = 'pmman0'; dst
 Assert-Contract (!(Test-TxgzHostRoute $otherRoutes 'pmman0' '10.99.0.1' 32)) 'no substring, aggregate or unrelated route'
 Assert-Contract (Test-TxgzHostRoute @(@{ dev = 'pmman0'; dst = 'fd99::1/128' }) 'pmman0' 'fd99:0:0:0::1' 128) 'exact v6 host'
 Assert-Contract (Test-TxgzHostRoute @(@{ dev = 'pmman0'; dst = '10.99.0.1' }) 'pmman0' '10.99.0.1/32' 32) 'exact v4 host'
+$mixedRoutes = '[{"dst":"default","dev":"pmman0"},{"dst":"10.99.0.1","dev":"other"},{"dst":"10.99.0.1","dev":"pmman0"}]'
+Assert-Contract (Test-TxgzRouteReply $mixedRoutes 'pmman0' '10.99.0.1' 32) 'match one row of a mixed table on both shells'
+Assert-Contract (!(Test-TxgzRouteReply $mixedRoutes 'pmman0' '10.99.0.2' 32)) 'do not match missing host'
+Assert-Contract (!(Test-TxgzRouteReply '[]' 'pmman0' '10.99.0.1' 32)) 'empty route evidence'
+Assert-Rejected { Test-TxgzRouteReply 'null' 'pmman0' '10.99.0.1' 32 } 'null is not cleanup evidence'
 
 $metadata = @{ product = 'pmman-network-client'; channel = 'beta'; platform = 'windows'; arch = 'x64'
     size = 647; version = '2.9.0-rc.4'; signature = ('A' * 86) + '=='; sha256 = 'a' * 64 }
@@ -218,10 +296,44 @@ $release = Get-PmmanReleaseIdentity $metadata
 Assert-Contract ($release.Version -ceq $metadata.version -and $release.Channel -ceq 'beta') 'manifest version and channel'
 Assert-Rejected { Get-PmmanReleaseIdentity $metadata '2.9.0' } 'target mismatch'
 Assert-Rejected { Get-PmmanReleaseIdentity $metadata '' 'stable' } 'wrong channel'
-foreach ($badVersion in @('2.0','..','../2.0.1','02.3.1','1.2.3-01','2.3.4-rc.','1.2.3/ready.exe')) {
+foreach ($badVersion in @('2.0','..','../2.0.1','02.3.1','1.2.3-01','2.3.4-rc.','1.2.3/ready.exe','18446744073709551616.0.0')) {
     $bad = $metadata.Clone()
     $bad.version = $badVersion
     Assert-Rejected { Get-PmmanReleaseIdentity $bad } 'invalid release version'
+    Assert-Rejected { Test-PmmanUpgrade $badVersion '3.0.0' } 'invalid old installed version'
+}
+$orderedVersions = @('1.0.0-0','1.0.0-Z','1.0.0-alpha','1.0.0-alpha.1','1.0.0-alpha.beta','1.0.0-beta',
+    '1.0.0-beta.2','1.0.0-beta.11','1.0.0-beta.18446744073709551616','1.0.0-rc.1+old','1.0.0+new','1.0.1',
+    '1.0.10','1.9.0','1.10.0','2.0.0-alpha')
+for ($i = 1; $i -lt $orderedVersions.Count; $i++) {
+    $older = $orderedVersions[$i-1]
+    $newer = $orderedVersions[$i]
+    Assert-Contract (Test-PmmanUpgrade $older $newer) 'SemVer upgrade'
+    Assert-Contract (!(Test-PmmanUpgrade $newer $older)) 'SemVer downgrade'
+    Assert-Contract (!(Test-PmmanUpgrade $older $older)) 'same version'
+}
+Assert-Contract (!(Test-PmmanUpgrade '1.1.0' '1.1.0+build.2')) 'metadata does not establish an upgrade'
+Assert-Contract (!(Test-PmmanUpgrade '1.1.0-rc.1+old' '1.1.0-rc.1+new')) 'prerelease metadata does not establish an upgrade'
+$idle = @{ state = 'disconnected'; clientUpdate = @{ currentVersion = $release.Version }
+    authenticated = $false; authRestorePending = $false; cleanupPending = $false }
+$starting = $idle.Clone()
+$starting.authRestorePending = $true
+$counter.reads = 0
+$observed = Wait-PmmanReadyStatus {
+    $counter.reads++
+    if ($counter.reads -eq 1) { return $starting }
+    return $idle
+} $release.Version 5
+Assert-Contract ($counter.reads -eq 2 -and !$observed.authRestorePending) 'wait past initial disconnected IPC state'
+Assert-Rejected { Wait-PmmanReadyStatus { $starting } $release.Version 0 } 'startup must finish'
+Assert-Rejected { Wait-PmmanReadyStatus { $idle } '9.9.9' 0 } 'wrong service version'
+foreach ($patch in @(@{authenticated=$true},@{authenticated=$null},@{cleanupPending=$true},@{cleanupPending=$null},
+    @{authRestorePending='false'},@{authRestorePending=$null},@{state='connected'},@{username='unexpected'},
+    @{userId='unexpected'},@{username=''},@{role='user'},@{connectionWaitingCleanup=$true},@{serviceUnavailable=$true},
+    @{tunnelMode='wireguard'},@{deviceId='unexpected'},@{clientUpdate=$null})) {
+    $unsafe = $idle.Clone()
+    foreach ($field in $patch.Keys) { $unsafe[$field] = $patch[$field] }
+    Assert-Rejected { Wait-PmmanReadyStatus { $unsafe } $release.Version 0 } 'unclean or incomplete service startup'
 }
 $stage = 'C:\ProgramData\PMMan\updates\2.9.0-rc.4'
 $generation = '031e1f1e-3ebc-4419-9dd9-6630af1d90de'

@@ -492,6 +492,9 @@ fn default_probe_mode() -> String {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientSnapshot {
+    /// This command was rejected before dispatch. Set only on that IPC reply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command_busy: bool,
     /// Set by the desktop bridge only when IPC failed and this is the last
     /// known snapshot. Connection state alone cannot indicate its freshness.
     #[serde(default)]

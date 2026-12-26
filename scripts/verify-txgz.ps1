@@ -199,13 +199,20 @@ function Read-TxgzObservation {
     }
 }
 
+function Test-TxgzRouteReply {
+    param([string]$Json, [string]$Interface, [string]$Address, [int]$Bits)
+    if (!$Json.TrimStart().StartsWith('[')) { throw 'Missing JSON route evidence.' }
+    # PowerShell 5.1 sends a JSON array down the pipeline as one object.
+    # Materialize the result first so the route checker sees individual rows.
+    $rows = $Json | ConvertFrom-Json
+    return Test-TxgzHostRoute @($rows) $Interface $Address $Bits
+}
+
 function Test-TxgzRoute {
     param($Node, $Device, [int]$Bits, [switch]$Cleanup)
     $family = if ($Bits -eq 32) { 'ipv4' } else { 'ipv6' }
     $json = Read-TxgzObservation $family $Node -AllowMissingTable:$Cleanup
-    if (!$json.StartsWith('[')) { throw 'Missing JSON route evidence.' }
-    $routes = @($json | ConvertFrom-Json)
-    return Test-TxgzHostRoute $routes $Node.interface $Device.$family $Bits
+    return Test-TxgzRouteReply $json $Node.interface $Device.$family $Bits
 }
 
 function Get-TxgzGateway {
@@ -370,7 +377,7 @@ function Invoke-TxgzCase {
         # account, key, addresses and generation immediately before revocation.
         $current = Get-TxgzLease $status $selected $key @(Invoke-PmmanMaster $master '/v1/admin/devices' $token)
         $null = Assert-TxgzGeneration $device @($current)
-        Invoke-PmmanMaster $master "/v1/admin/devices/$($device.device_id)/revoke" $token
+        Invoke-PmmanMaster $master "/v1/admin/devices/$($device.device_id)/revoke" $token -ExpectedDevice $device
     } else {
         $script:phase = 'disconnect'
         $null = Invoke-PmmanAcceptanceIpc $service @{ action = 'disconnect' }

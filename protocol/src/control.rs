@@ -89,6 +89,17 @@ pub fn validate_return_table(value: &str) -> Result<(), &'static str> {
 /// array for older clients, including when the last entry has gone offline.
 pub const MODES_HEADER: &str = "x-pmman-traffic-modes";
 
+/// A directory needs only access entries. A current gateway needs DNS and
+/// gateway settings, but never the legacy client's large per-family IP sets.
+/// Old peers omit this header and keep their original JSON representation.
+pub const NETWORK_VIEW_HEADER: &str = "x-pmman-network-view";
+pub const COMPACT_NETWORK_VIEW: &str = "compact-v1";
+
+/// Legacy IP lists are bounded per address family. Their combined encoded
+/// node registration (including DNS) remains subject to the HTTP body limit.
+pub const MAX_SPLIT_ROUTES_PER_FAMILY: usize = 100_000;
+pub const MAX_NODE_CONFIG_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TrafficGrants {
     pub ipv4_global: bool,
