@@ -1,0 +1,345 @@
+.client {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  height: 100dvh;
+  overflow-wrap: anywhere;
+}
+.skip-link {
+  position: absolute;
+  left: 8px;
+  top: 8px;
+  z-index: 3;
+  background: var(--paper);
+  color: var(--accent);
+  padding: 8px;
+  transform: translateY(-150%);
+}
+.skip-link:focus {
+  transform: none;
+}
+.workspace aside {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 205px;
+  padding: 0 14px 18px;
+  color: var(--rail-text);
+  background: var(--rail);
+  overflow-y: auto;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 80px;
+  font-weight: 650;
+  font-size: 16px;
+  letter-spacing: -0.035em;
+  white-space: nowrap;
+}
+aside .brand {
+  margin-left: 6px;
+}
+aside nav {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 19px;
+}
+nav button,
+.account-switch {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  padding: 12px 14px;
+  color: var(--rail-muted);
+  border-radius: 7px;
+}
+aside button:focus-visible {
+  outline-color: #aac9ff;
+}
+nav button:hover,
+.account-switch:hover {
+  color: var(--rail-text);
+  background: var(--rail-hover);
+}
+nav [aria-current="page"] {
+  color: var(--rail-text);
+  background: var(--rail-active);
+  font-weight: 600;
+}
+nav [aria-current="page"] svg {
+  color: #a9c6ff;
+}
+.rail-status {
+  margin-top: auto;
+  padding: 25px 13px 18px;
+  display: grid;
+  gap: 4px;
+}
+.rail-status > span {
+  font-size: 12px;
+  color: var(--rail-muted);
+}
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--rail-muted);
+}
+.dot.positive {
+  background: #55d5ad;
+}
+.dot.pending {
+  background: #ffcd79;
+}
+.account-switch {
+  gap: 10px;
+  padding: 14px 10px 10px;
+  color: var(--rail-text);
+  border-top: 1px solid #ffffff29;
+  border-radius: 0;
+}
+.account-switch span:nth-child(2) {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  flex: 1;
+}
+.avatar,
+.field-icon {
+  display: grid;
+  place-items: center;
+  width: 33px;
+  height: 33px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--rail-active);
+  color: var(--rail-text);
+}
+.client .mobile-account {
+  display: none;
+}
+.surface {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+.page-bar,
+.version-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 0 var(--gutter);
+  min-height: 80px;
+  flex: none;
+}
+.page-bar .actions {
+  flex-wrap: nowrap;
+}
+.page-bar .link {
+  font-size: 13px;
+}
+.page-bar .details-link {
+  color: var(--muted);
+  margin-right: 6px;
+}
+.page-bar .update-shortcut {
+  margin-right: 6px;
+}
+.workspace .page-bar,
+.page-body {
+  max-width: calc(var(--content-width) + var(--gutter) * 2);
+  margin: 0 auto;
+}
+.surface main {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.page-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+  padding: 12px var(--gutter) 36px;
+}
+.page-body > * {
+  flex-shrink: 0;
+  min-width: 0;
+}
+.auth-shell {
+  display: flex;
+  flex-direction: column;
+  padding: 25px var(--gutter);
+}
+.auth-view,
+.loading {
+  margin: auto;
+  max-width: 368px;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+.auth-view h1 {
+  font-size: 29px;
+  letter-spacing: -0.025em;
+}
+.auth-view .section-heading p {
+  font-size: 14px;
+}
+.auth-form input:not([type="checkbox"]) {
+  min-height: 44px;
+}
+.auth-form .button.large {
+  margin-top: 6px;
+}
+.auth-links .link,
+.auth-links small {
+  font-size: 13px;
+}
+.secret-input,
+.search-box {
+  position: relative;
+}
+.secret-input input:not([type="checkbox"]),
+.search-box input[type="search"] {
+  padding-right: 42px;
+}
+.secret-input .icon-button,
+.search-box .icon-button {
+  position: absolute;
+  right: 5px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+.loading {
+  text-align: center;
+  align-items: center;
+  color: var(--muted);
+}
+.loading svg {
+  color: var(--accent);
+}
+.loading h1 {
+  font-size: 17px;
+}
+.version-line {
+  min-height: 62px;
+  font-size: 13px;
+  color: var(--quiet);
+}
+.version-line .link {
+  font-size: 13px;
+}
+@media (max-width: 900px) and (min-width: 701px) {
+  .workspace aside {
+    flex-basis: 172px;
+    padding: 0 10px 12px;
+  }
+  aside .brand {
+    font-size: 14px;
+    margin-left: 3px;
+    gap: 7px;
+  }
+  aside .brand img {
+    width: 25px;
+    height: 25px;
+  }
+}
+@media (max-height: 680px), (max-width: 700px) {
+  .workspace .page-bar,
+  .page-bar,
+  .brand {
+    min-height: 64px;
+  }
+  aside nav {
+    margin-top: 10px;
+  }
+  .page-body {
+    padding-top: 7px;
+  }
+  .auth-shell {
+    padding-block: 16px;
+  }
+  .version-line {
+    min-height: 48px;
+  }
+}
+@media (max-width: 700px) {
+  :root {
+    --gutter: 18px;
+    --gap: 18px;
+  }
+  .workspace {
+    flex-direction: column-reverse;
+  }
+  .workspace aside {
+    flex: 0 0 auto;
+    padding: 6px 5px calc(6px + env(safe-area-inset-bottom));
+    border-top: 1px solid var(--border);
+    background: var(--paper);
+    overflow: visible;
+  }
+  aside .brand,
+  .rail-status,
+  .account-switch {
+    display: none;
+  }
+  aside nav {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 2px;
+    margin: 0;
+  }
+  aside nav button {
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px 1px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  aside nav button:hover,
+  aside nav [aria-current="page"] {
+    background: var(--accent-tint);
+    color: var(--accent);
+  }
+  aside nav [aria-current="page"] svg {
+    color: currentColor;
+  }
+  .client .mobile-account {
+    display: flex;
+  }
+  .workspace .surface {
+    flex: 1;
+  }
+  .page-bar h1 {
+    font-size: 21px;
+  }
+  .page-bar .actions {
+    gap: 2px;
+  }
+  .update-shortcut span {
+    display: none;
+  }
+  .page-bar .details-link {
+    margin-right: 4px;
+  }
+}
+@media (max-width: 365px) {
+  .page-bar .details-link svg {
+    display: none;
+  }
+  aside nav button {
+    font-size: 11px;
+  }
+  :root {
+    --gutter: 13px;
+  }
+}

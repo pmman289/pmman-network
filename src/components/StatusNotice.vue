@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { CircleHelp, TriangleAlert, X } from "@lucide/vue";
-import { messageSummary } from "../utils/presentation";
+import { messageSummary, redact } from "../utils/presentation";
 const props = withDefaults(
   defineProps<{
     text: string;
@@ -9,15 +9,20 @@ const props = withDefaults(
     summaryText?: string;
     closable?: boolean;
   }>(),
-  { kind: "error", closable: false },
+  { kind: "error", closable: false, summaryText: undefined },
 );
 defineEmits<{ close: [] }>();
+const detail = computed(() => redact(props.text));
 const summary = computed(
   () =>
     props.summaryText ??
     messageSummary(
-      props.text,
-      props.kind === "error" ? "操作失败，请重试。" : "操作已完成。",
+      detail.value,
+      props.kind === "error"
+        ? "操作失败，请重试。"
+        : props.kind === "warning"
+          ? "请查看服务提示。"
+          : "操作已完成。",
     ),
 );
 </script>
@@ -31,9 +36,9 @@ const summary = computed(
     <CircleHelp v-else :size="18" />
     <div class="notice-content">
       <p>{{ summary }}</p>
-      <details v-if="summary !== text" class="diagnostic-disclosure">
+      <details v-if="summary !== detail" class="diagnostic-disclosure">
         <summary>查看详情</summary>
-        <pre>{{ text }}</pre>
+        <pre>{{ detail }}</pre>
       </details>
     </div>
     <button

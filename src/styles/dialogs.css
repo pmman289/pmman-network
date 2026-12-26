@@ -1,0 +1,249 @@
+.inline-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 6px;
+  background: var(--accent-tint);
+  color: var(--accent);
+}
+.inline-notice.warning {
+  background: var(--caution-tint);
+  color: var(--caution);
+}
+.inline-notice.error {
+  background: var(--critical-tint);
+  color: var(--critical);
+}
+.inline-notice > svg {
+  margin-top: 2px;
+}
+.inline-notice p,
+.inline-notice .icon-button {
+  color: inherit;
+}
+.inline-notice .icon-button {
+  margin: -6px -7px -6px 0;
+}
+.notice-content {
+  flex: 1;
+  min-width: 0;
+}
+.notice-content details {
+  margin-top: 5px;
+  font-size: 13px;
+}
+.notice-content pre {
+  max-height: 130px;
+  overflow: auto;
+  margin-top: 7px;
+}
+.service-warning {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.service-warning .inline-notice {
+  flex: 1;
+  min-width: 0;
+}
+dialog {
+  color: var(--text);
+  background-color: var(--paper);
+  width: min(456px, calc(100vw - 32px));
+  max-width: 100%;
+  max-height: none;
+  border: 1px solid var(--border);
+  padding: 0;
+  border-radius: 11px;
+  box-shadow: 0 16px 60px #07122938;
+  overflow-wrap: anywhere;
+}
+dialog.wide {
+  width: min(665px, calc(100vw - 32px));
+}
+dialog::backdrop {
+  background: #07112575;
+}
+.modal-layout {
+  display: flex;
+  flex-direction: column;
+  max-height: min(90dvh, 850px);
+  --space: 23px;
+}
+.modal-header,
+.modal-footer {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 15px var(--space);
+  flex: none;
+}
+.modal-header {
+  justify-content: space-between;
+  border-bottom: 1px solid var(--border);
+}
+.modal-header h2 {
+  font-size: 18px;
+}
+.modal-header .icon-button {
+  margin-right: -6px;
+}
+.modal-footer {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--border);
+}
+.modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 20px var(--space);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.modal-body > * {
+  flex-shrink: 0;
+}
+.modal-body p {
+  font-size: 13px;
+}
+.identity {
+  gap: 12px;
+  font-size: 16px;
+}
+.identity .avatar {
+  width: 40px;
+  height: 40px;
+  color: var(--accent);
+  background: var(--accent-tint);
+}
+.account-actions {
+  margin: 0;
+}
+.account-actions button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 17px 3px;
+}
+.account-actions button svg:last-child {
+  margin-left: auto;
+  color: var(--muted);
+}
+.account-actions button:hover:enabled {
+  color: var(--accent);
+}
+.confirm-revoke {
+  padding-top: 12px;
+}
+.created {
+  background: var(--panel);
+  border-radius: var(--radius);
+  padding: 16px;
+}
+.info-list {
+  display: grid;
+  gap: 10px;
+  font-size: 13px;
+}
+.info-list > div {
+  display: grid;
+  grid-template-columns: 115px minmax(0, 1fr);
+  gap: 14px;
+}
+.info-list dt {
+  color: var(--muted);
+}
+.info-list dd {
+  text-align: right;
+}
+.usage {
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.usage caption,
+.diagnostics > summary {
+  font-size: 15px;
+  font-weight: 600;
+  text-align: left;
+}
+.usage caption {
+  margin-bottom: 8px;
+}
+.usage th,
+.usage td {
+  border-bottom: 1px solid var(--border);
+  text-align: right;
+  padding: 7px 2px;
+}
+.usage th:first-child {
+  text-align: left;
+}
+.usage thead th {
+  font-weight: 400;
+  color: var(--muted);
+}
+.diagnostics > summary,
+.raw summary {
+  color: var(--accent);
+}
+.diagnostics h3 {
+  font-size: 14px;
+  margin: 18px 0 5px;
+}
+.diagnostics pre {
+  max-height: 200px;
+  overflow: auto;
+  padding: 12px;
+  font-size: 13px;
+  background-color: var(--panel);
+  margin-top: 8px;
+}
+.diagnostics .button,
+.diagnostics .inline-notice,
+.diagnostics .raw {
+  margin-top: 12px;
+}
+.diagnostics .button + p {
+  margin-top: 10px;
+}
+.notes {
+  padding-left: 20px;
+  line-height: 1.8;
+}
+@media (max-width: 560px) {
+  .modal-layout {
+    --space: 15px;
+  }
+  .modal-header,
+  .modal-footer {
+    padding-block: 11px;
+  }
+  .modal-footer .button,
+  .pagination .button,
+  .created .button {
+    padding-inline: 10px;
+  }
+  .modal-footer .feedback {
+    flex-basis: 100%;
+  }
+  .info-list > div {
+    grid-template-columns: 84px minmax(0, 1fr);
+    gap: 8px;
+  }
+  .usage {
+    font-size: 12px;
+  }
+  .usage th,
+  .usage td {
+    max-width: 22vw;
+  }
+  .created {
+    padding: 9px;
+  }
+  .service-warning {
+    flex-wrap: wrap;
+  }
+}
