@@ -2,6 +2,10 @@
 # Build and test a clean Windows checkout. Never start the UAC client or service.
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+foreach ($runner in 'pwsh', 'powershell') {
+    & $runner -NoProfile -NonInteractive -File ./scripts/qa/windows-acceptance.tests.ps1
+    & $runner -NoProfile -NonInteractive -File ./scripts/txgz/test-release-version.ps1
+}
 $target = 'x86_64-pc-windows-msvc'
 $sidecar = "src-tauri/binaries/pmman-network-service-$target.exe"
 if (Test-Path -LiteralPath $sidecar) {
@@ -33,8 +37,8 @@ Copy-Item -LiteralPath "service/target/$target/debug/pmman-network-service.exe" 
 $previousConfig = $env:TAURI_CONFIG
 try {
     $env:TAURI_CONFIG = Get-Content -Raw -LiteralPath src-tauri/tauri-update.conf.json
-    cargo clippy --locked --manifest-path src-tauri/Cargo.toml --target $target --all-targets -- -D warnings
-    cargo test --locked --manifest-path src-tauri/Cargo.toml --target $target --lib
+    cargo clippy --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol --target $target --all-targets -- -D warnings
+    cargo test --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol --target $target --lib
 } finally {
     $env:TAURI_CONFIG = $previousConfig
     Remove-Item -LiteralPath $sidecar

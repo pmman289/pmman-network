@@ -3,12 +3,12 @@
 set -euo pipefail
 version=${1:?missing server version}
 run_tests=${2:-yes}
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[[:alnum:].-]+)?$ ]] || { echo 'Invalid release version' >&2; exit 2; }
 [[ $run_tests == yes || $run_tests == no ]] || exit 2
-if [[ -r "$HOME/.cargo/env" ]]; then . "$HOME/.cargo/env"; fi
 target=x86_64-unknown-linux-musl
 root="$(cd "$(dirname "$0")/../.." && pwd -P)"
 cd "$root"
+python3 -B scripts/txgz/activate-server-release.py --check-version "$version" || exit 2
+if [[ -r "$HOME/.cargo/env" ]]; then . "$HOME/.cargo/env"; fi
 test -s server/admin-dist/index.html && test -s server/admin-dist/register.html || {
     echo 'Build the master admin and registration bundles first' >&2
     exit 1

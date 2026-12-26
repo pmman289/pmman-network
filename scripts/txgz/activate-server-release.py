@@ -20,6 +20,7 @@ import tempfile
 import time
 import urllib.request
 import uuid
+from typing import NamedTuple
 from urllib.parse import quote
 
 
@@ -31,7 +32,6 @@ COMPOSE_ENV = ROOT / '.env'
 COMPOSE_PROJECT = 'pmman-network'
 LEGACY_SERVICE = 'pmman-dev-master.service'
 HELPERS = ('provision.py', 'probe.py', 'docker-compose.yml')
-VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?')
 
 
 class ActivationError(RuntimeError):
@@ -116,8 +116,22 @@ def verify_payload(stage, entry, expected=None):
     return path
 
 
+def valid_release_version(value):
+    """The master, node and Docker tag share SemVer without build metadata."""
+    if not isinstance(value, str) or len(value) > 100:
+        return False
+    core, separator, prerelease = value.partition('-')
+    numbers = core.split('.')
+    if len(numbers) != 3 or any(not re.fullmatch(r'0|[1-9][0-9]*', n) or int(n) >= 2**64
+                                for n in numbers):
+        return False
+    return not separator or all(re.fullmatch(r'[0-9A-Za-z-]+', part)
+                                and not (len(part) > 1 and part[0] == '0' and part.isdigit())
+                                for part in prerelease.split('.'))
+
+
 def validate_release(stage, version):
-    if not VERSION.fullmatch(version) or len(version) > 120:
+    if not valid_release_version(version):
         fail('Invalid release version')
     manifest_path = stage / 'release.json'
     if manifest_path.is_symlink() or not manifest_path.is_file():
@@ -314,12 +328,14 @@ def backup_postgres(previous, user, database):
 
 def restore_postgres(previous, user, database):
     dump = previous / 'postgres.sql'
-    if not dump.is_file():
-        return
     inventory = previous / 'postgres-tables.json'
-    integrity = json.loads((previous / 'postgres-sha256.json').read_text(encoding='utf-8'))
+    checksums = previous / 'postgres-sha256.json'
+    for path in (dump, inventory, checksums):
+        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+            fail('Required PostgreSQL backup is missing or invalid; no SQL was executed')
+    integrity = json.loads(checksums.read_text(encoding='utf-8'))
     for path in (dump, inventory):
-        if path.is_symlink() or not secrets.compare_digest(integrity[path.name], digest(path)):
+        if not secrets.compare_digest(integrity[path.name], digest(path)):
             fail('Backup integrity check failed; no SQL was executed')
     compose('stop', 'master')
     baseline = set(json.loads(inventory.read_text(encoding='utf-8')))
@@ -343,6 +359,35 @@ def database_identity(settings):
     if not all(re.fullmatch(r'[A-Za-z_][A-Za-z_0-9.-]{0,62}', v) for v in (user, database)):
         fail('Invalid PostgreSQL user or database')
     return user, database
+
+
+def require_upgrade_volume(settings):
+    # Compose up would create a missing volume and initdb an empty one. Inspect
+    # first, then read only the PG16 markers without running the entrypoint.
+    volume = settings.get('PMMAN_POSTGRES_VOLUME_NAME', 'pmman-network-postgres-data')
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', volume):
+        fail('Invalid existing PostgreSQL volume name')
+    found = run('docker', 'volume', 'inspect', '--format', '{{.Name}}', volume, check=False)
+    if found.returncode or found.stdout.strip() != volume:
+        fail('Missing previous PostgreSQL volume; restore the deployment before upgrading')
+    probe = run('docker', 'run', '--rm', '--pull', 'never', '--network', 'none', '--read-only',
+                '--mount', f'type=volume,source={volume},target=/var/lib/postgresql/data,readonly,volume-nocopy',
+                '--entrypoint', 'sh', 'postgres:16-alpine', '-ec',
+                'cd /var/lib/postgresql/data; test "$(cat PG_VERSION)" = 16 && test -s global/pg_control',
+                check=False)
+    if probe.returncode:
+        fail('Cannot confirm an initialized PostgreSQL 16 volume; refusing to start it')
+
+
+def require_upgrade_schema(user, database):
+    # All PMMan PostgreSQL releases have migration 1 and its two base tables.
+    # An empty or unrelated database must never trigger automatic legacy import.
+    result = postgres('psql', user, database, '-c',
+                      "SELECT EXISTS (SELECT 1 FROM public.schema_migrations WHERE version=1) "
+                      "AND to_regclass('public.pmman_documents') IS NOT NULL "
+                      "AND to_regclass('public.pmman_audit_events') IS NOT NULL", check=False)
+    if result.returncode or result.stdout.strip() != 't':
+        fail('Cannot confirm the previous PMMan database schema; automatic upgrade blocked')
 
 
 def migrate_legacy(settings, previous):
@@ -436,6 +481,76 @@ def restart_units():
     compose('up', '-d', 'postgres', 'master', timeout=300)
 
 
+class MasterState(NamedTuple):
+    image_id: str
+    running: bool
+
+
+def master_state():
+    """Capture stopped containers too. The mutable image tag is insufficient."""
+    ident = compose('ps', '--all', '--quiet', '--no-trunc', 'master').stdout.strip()
+    if not ident:
+        return None
+    if not re.fullmatch('[a-f0-9]{64}', ident):
+        fail('Cannot identify a single Compose master')
+    status = run('docker', 'container', 'inspect', '--format',
+                 '{{.State.Status}} {{.Image}} {{index .Config.Labels "com.docker.compose.oneoff"}}',
+                 ident).stdout.strip()
+    match = re.fullmatch(r'(created|exited|running) (sha256:[a-f0-9]{64}) [Ff]alse', status)
+    if not match:
+        fail('Cannot safely determine the previous Compose master state')
+    return MasterState(match[2], match[1] == 'running')
+
+
+def restore_stopped_master(before):
+    # The public Compose up may have replaced even a stopped master. Recreate
+    # it from the restored template without ever starting a writer, then check
+    # the immutable image ID before allowing a subsequent start.
+    if before is None:
+        compose('rm', '-f', 'master')
+        expected = None
+    else:
+        compose('up', '--no-start', '--no-deps', '--force-recreate', '--no-build',
+                '--pull', 'never', 'master', timeout=300)
+        expected = MasterState(before.image_id, False)
+    if master_state() != expected:
+        fail('Restored master image or stopped state does not match the previous deployment')
+
+
+def deployment_settings(bootstrap):
+    from provision import parse_env, port
+
+    for path in (COMPOSE_FILE, COMPOSE_ENV):
+        if path.is_symlink() or (path.exists() and (not path.is_file() or not path.stat().st_size)):
+            fail('Invalid previous Compose configuration')
+    if COMPOSE_FILE.is_file() != COMPOSE_ENV.is_file():
+        fail('Incomplete previous Compose configuration; restore it before publishing')
+    if COMPOSE_FILE.is_file():
+        settings = parse_env(COMPOSE_ENV)
+        if not settings.get('PMMAN_POSTGRES_PASSWORD'):
+            fail('Existing PostgreSQL password is missing')
+        return True, settings
+    if not bootstrap:
+        fail('No previous Compose deployment; use --bootstrap only for initial installation')
+    retry = ROOT / '.bootstrap-retry.env'
+    if retry.is_symlink() or (retry.exists() and not retry.is_file()):
+        fail('Invalid bootstrap retry settings')
+    if not retry.is_file():
+        return False, {}
+    settings = parse_env(retry)
+    # A real retry file is an exact private copy of the generated .env. Do
+    # not generate new credentials or silently switch to a different volume.
+    required = ('PMMAN_POSTGRES_USER', 'PMMAN_POSTGRES_DB', 'PMMAN_POSTGRES_PASSWORD',
+                'PMMAN_POSTGRES_VOLUME_NAME', 'PMMAN_POSTGRES_PORT', 'PMMAN_MASTER_PORT',
+                'PMMAN_ADMIN_PASSWORD', 'PMMAN_DATA_ROOT', 'PMMAN_COMPOSE_NETWORK_NAME')
+    if retry.stat().st_mode & 0o077 or not all(settings.get(key) for key in required):
+        fail('Incomplete or non-private bootstrap retry settings')
+    database_identity(settings)
+    if port(settings['PMMAN_POSTGRES_PORT']) == port(settings['PMMAN_MASTER_PORT']):
+        fail('Invalid bootstrap retry ports')
+    return False, settings
+
+
 def install_payload(stage, manifest, resources, bootstrap):
     for name in ('pmman-control-plane', 'pmman-migrate', 'pmman-node'):
         copy_atomic(stage / name, BIN_DIR / name, 0o755)
@@ -468,14 +583,11 @@ def publish(stage, manifest, bootstrap):
 
     version = manifest['releaseVersion']
     image = f'pmman-network/master:{version}'
-    if COMPOSE_FILE.is_file() != COMPOSE_ENV.is_file():
-        fail('Incomplete previous Compose configuration; restore it before publishing')
-    existing = COMPOSE_FILE.is_file()
-    old_settings = parse_env(COMPOSE_ENV)
+    existing, old_settings = deployment_settings(bootstrap)
     old_port = port(old_settings.get('PMMAN_MASTER_PORT', '8787'))
     resources = resource_root(old_settings)
     files = managed_files(resources, manifest['nodeResource']['fileName'])
-    if old_settings.get('PMMAN_MASTER_IMAGE') == image:
+    if existing and old_settings.get('PMMAN_MASTER_IMAGE') == image:
         previous_release = ROOT / 'server-release.json'
         if (previous_release.is_file() and json.loads(previous_release.read_text(encoding='utf-8')) == manifest
                 and healthy(version, old_port)):
@@ -485,8 +597,18 @@ def publish(stage, manifest, bootstrap):
     legacy_active = run('systemctl', 'is-active', '--quiet', LEGACY_SERVICE, check=False).returncode == 0
     legacy_enabled = run('systemctl', 'is-enabled', '--quiet', LEGACY_SERVICE, check=False).returncode == 0
     running = set(compose('ps', '--services', '--status', 'running').stdout.split()) if existing else set()
-    if existing and 'master' in running and legacy_active:
+    before = master_state() if existing else None
+    if ('master' in running) != bool(before and before.running):
+        fail('Compose master state changed during release preparation')
+    if 'master' in running and legacy_active:
         fail('Both the legacy and Compose masters are active')
+    if existing and not bootstrap:
+        if 'postgres' in running:
+            require_upgrade_schema(*database_identity(old_settings))
+        else:
+            if 'master' in running:
+                fail('Cannot safely upgrade a running master with PostgreSQL stopped')
+            require_upgrade_volume(old_settings)
     now = time.strftime('%Y%m%d-%H%M%S', time.gmtime())
     previous = BACKUP_ROOT / f'{now}-{version}-{uuid.uuid4().hex[:8]}'
     run('docker', 'load', '--input', str(stage / manifest['masterImage']['fileName']), timeout=900)
@@ -514,6 +636,8 @@ def publish(stage, manifest, bootstrap):
             if 'postgres' not in running:
                 compose('up', '-d', 'postgres')
             wait_for_postgres(user, database)
+            if not bootstrap and 'postgres' not in running:
+                require_upgrade_schema(user, database)
             backup_postgres(previous, user, database)
         install_payload(stage, manifest, resources, bootstrap)
         helper = ROOT / 'scripts' / 'txgz' / 'provision.py'
@@ -535,6 +659,9 @@ def publish(stage, manifest, bootstrap):
         wait_for_postgres(user, database)
         if not existing:
             backup_postgres(previous, user, database)
+        elif not bootstrap:
+            # Recheck after Compose has applied the candidate template.
+            require_upgrade_schema(user, database)
         completed = legacy_migration_completed(user, database)
         database_changed = True
         if not completed:
@@ -565,11 +692,15 @@ def publish(stage, manifest, bootstrap):
             if new_stack and not existing:
                 compose('stop', 'master', 'postgres')
                 compose('rm', '-f', 'master', 'postgres')
+                if master_state() is not None:
+                    fail('Bootstrap candidate master still exists')
                 # Retain credentials privately if initdb created a new volume.
                 # The volume is never deleted during automatic rollback.
                 copy_atomic(COMPOSE_ENV, ROOT / '.bootstrap-retry.env', 0o600)
             if captured:
                 restore(previous, files)
+            if existing and serving:
+                restore_stopped_master(before)
             if paused:
                 restart_units()
                 wait_healthy(None, old_port)
@@ -578,6 +709,8 @@ def publish(stage, manifest, bootstrap):
                     compose('up', '-d', 'postgres')
                 else:
                     compose('stop', 'postgres')
+            if existing and (captured or paused) and master_state() != before:
+                fail('Rollback did not restore the original master image and state')
             if legacy_paused:
                 run('systemctl', 'start', LEGACY_SERVICE)
                 run('systemctl', 'is-active', '--quiet', LEGACY_SERVICE)
@@ -591,6 +724,10 @@ def publish(stage, manifest, bootstrap):
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == '--check-version':
+        if not valid_release_version(sys.argv[2]):
+            fail('Invalid release version')
+        return 0
     os.umask(0o077)
     if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] != '--bootstrap'):
         fail('Usage: activate-server-release.py STAGING_DIR RELEASE_VERSION [--bootstrap]')

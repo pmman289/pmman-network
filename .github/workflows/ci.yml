@@ -85,7 +85,7 @@ jobs:
           pnpm --dir admin build
       - name: Check release tooling and desktop browser workflows
         run: |
-          node --test scripts/qa/client-release.test.mjs
+          node --test scripts/qa/client-release.test.mjs scripts/qa/release-keys.test.mjs
           pnpm build
           node scripts/ci/desktop-browser.mjs
       - name: Verify, test and compile the embedded DNS resolver

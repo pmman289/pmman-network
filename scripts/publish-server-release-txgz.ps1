@@ -1,6 +1,5 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidatePattern('^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$')]
     [string]$Version,
     [string]$ArtifactDir,
     [switch]$Bootstrap,
@@ -9,6 +8,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'txgz\release-version.ps1')
+Assert-ServerReleaseVersion -Version $Version
 $root = Split-Path -Parent $PSScriptRoot
 $remoteRoot = '/opt/pmman-network-dev'
 $artifact = if ($ArtifactDir) { (Resolve-Path -LiteralPath $ArtifactDir).Path } else { Join-Path $root "artifacts\server-releases\$Version" }
@@ -18,7 +19,9 @@ $manifestPath = Join-Path $artifact 'release.json'
 if (!(Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw "Missing server release manifest: $manifestPath" }
 $manifest = Get-Content -Raw -LiteralPath $manifestPath -Encoding UTF8 | ConvertFrom-Json
 if ($manifest.schemaVersion -ne 1) { throw 'Unsupported server release manifest schema.' }
-if ($manifest.product -ne 'pmman-network-server' -or $manifest.releaseVersion -ne $Version) {
+if ($manifest.product -ne 'pmman-network-server' -or
+    $manifest.releaseVersion -isnot [string] -or
+    ![string]::Equals($manifest.releaseVersion, $Version, [StringComparison]::Ordinal)) {
     throw 'Server release manifest product/version mismatch.'
 }
 if ($manifest.target -ne 'x86_64-unknown-linux-musl') { throw 'Server release target must be x86_64-unknown-linux-musl.' }
@@ -66,6 +69,17 @@ if (!(Test-Path -LiteralPath $releaseArchive -PathType Leaf)) {
     throw "Missing reproducible release archive: $releaseArchive"
 }
 
+$clientKey = Join-Path $root 'artifacts\release-keys\client.key'
+$stageKey = $Bootstrap -and (Test-Path -LiteralPath $clientKey -PathType Leaf)
+if ($stageKey) {
+    # Never transfer a private seed if it does not match the delivered master.
+    if ($manifest.clientUpdatePublicKeySha256 -cnotmatch '^[0-9a-f]{64}$') {
+        throw 'Build a new release with a public-key fingerprint before provisioning a signing key.'
+    }
+    node (Join-Path $PSScriptRoot 'release-keys.mjs') verify $manifest.clientUpdatePublicKeySha256
+    if ($LASTEXITCODE -ne 0) { throw 'Bootstrap signing key preflight failed.' }
+}
+
 if ($DryRun) {
     Write-Output "server_release_artifact=$artifact"
     Write-Output "server_release_manifest_sha256=$((Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant())"
@@ -97,8 +111,7 @@ try {
     if ($Bootstrap) {
         # Stage privately. Activation compares an existing key and never
         # replaces it merely because the bootstrap command was repeated.
-        $clientKey = Join-Path $root 'artifacts\release-keys\client.key'
-        if (Test-Path -LiteralPath $clientKey -PathType Leaf) {
+        if ($stageKey) {
             scp -4 -q -o BatchMode=yes $clientKey "txgz:$stage/bootstrap-client.key"
             if ($LASTEXITCODE -ne 0) { throw 'Bootstrap key staging failed.' }
         } else {

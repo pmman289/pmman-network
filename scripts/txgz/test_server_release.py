@@ -16,6 +16,7 @@ import tempfile
 import time
 import unittest
 import uuid
+import sys
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location(
@@ -27,7 +28,14 @@ spec.loader.exec_module(release)
 class RollbackTests(unittest.TestCase):
     def test_missing_backup_does_not_modify_database(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(release, 'run') as run:
-            release.restore_postgres(pathlib.Path(directory), 'pmman', 'pmman')
+            root = pathlib.Path(directory)
+            for missing in ('postgres.sql', 'postgres-tables.json', 'postgres-sha256.json'):
+                (root / 'postgres.sql').write_bytes(b'-- fixture dump\n')
+                (root / 'postgres-tables.json').write_text('[]')
+                seal(root)
+                (root / missing).unlink()
+                with self.subTest(missing=missing), self.assertRaises(release.ActivationError):
+                    release.restore_postgres(root, 'pmman', 'pmman')
             run.assert_not_called()
 
     def test_only_new_tables_are_removed_with_quoted_identifiers(self):
@@ -138,35 +146,103 @@ class RollbackTests(unittest.TestCase):
         self.assertNotIn('restore-db', events)
         self.assertEqual(events.count('restart'), 1)
 
-    def simulate(self, failure):
+    def test_public_failure_recreates_stopped_master_or_removes_new_container(self):
+        for prior in ('running', 'exited', 'created', None):
+            with self.subTest(prior=prior):
+                events = self.simulate('public', prior)
+                action = 'remove' if prior is None else 'recreate'
+                self.assertLess(events.index('healthy'), events.index('stop', events.index('healthy')))
+                self.assertLess(events.index('restore-db'), events.index('restore'))
+                self.assertLess(events.index('restore'), events.index(action))
+                self.assertEqual(events.count('restart'), 2 if prior == 'running' else 1)
+
+    def test_missing_sql_after_public_start_leaves_writers_stopped(self):
+        events = self.simulate('missing-sql')
+        self.assertEqual(events.count('restart'), 1)
+        self.assertEqual(events[-3:], ['stop', 'backup', 'restore-db'])
+        self.assertNotIn('restore', events)
+
+    def test_restored_image_mismatch_blocks_restart(self):
+        events = self.simulate('wrong-image')
+        self.assertIn('recreate', events)
+        self.assertEqual(events.count('restart'), 1)
+
+    def test_unknown_or_multiple_previous_masters_are_rejected(self):
+        ident = 'a' * 64
+        with patch.object(release, 'compose', return_value=subprocess.CompletedProcess([], 0, ident, '')):
+            for status in ('restarting', 'paused', 'dead', 'removing'):
+                result = subprocess.CompletedProcess([], 0, f'{status} sha256:{ident} False', '')
+                with self.subTest(status=status), patch.object(release, 'run', return_value=result), \
+                        self.assertRaises(release.ActivationError):
+                    release.master_state()
+        many = subprocess.CompletedProcess([], 0, ident + '\n' + 'b' * 64, '')
+        with patch.object(release, 'compose', return_value=many), self.assertRaises(release.ActivationError):
+            release.master_state()
+
+    def simulate(self, failure, prior='running'):
         events = []
+        old = 'sha256:' + 'a' * 64
+        candidate = 'sha256:' + 'b' * 64
+        image = old
+        status = prior
+        restore_sql = release.restore_postgres
+        errors = io.StringIO()
 
         def command(*args, **kwargs):
+            nonlocal status, image
             result = subprocess.CompletedProcess(args, 0, '', '')
             if args[0] == 'systemctl':
                 self.assertEqual(args[-1], 'pmman-dev-master.service')
                 result.returncode = 1
             if 'ps' in args:
-                result.stdout = 'master\npostgres\n'
+                if '--all' in args:
+                    result.stdout = 'f' * 64 if status else ''
+                else:
+                    result.stdout = 'postgres\n' + ('master\n' if status == 'running' else '')
+            if args[:3] == ('docker', 'container', 'inspect'):
+                result.stdout = f'{status} {image} False\n'
+            if 'psql' in args and 'schema_migrations' in args[-1]:
+                result.stdout = 't\n'
             if args[-2:] == ('stop', 'master'):
                 events.append('stop')
+                status = 'exited'
+            if '--no-start' in args:
+                self.assertIn('--no-deps', args)
+                self.assertIn('--force-recreate', args)
+                events.append('recreate')
+                status = 'created'
+                image = candidate if failure == 'wrong-image' else old
+            if args[-3:] == ('rm', '-f', 'master'):
+                events.append('remove')
+                status = None
             return result
 
         def step(name):
             def record(*args, **kwargs):
+                nonlocal status, image
                 events.append(name)
+                if name == 'snapshot':
+                    args[0].mkdir(parents=True)
+                if name == 'restart':
+                    status = 'running'
+                    if 'restore' not in events:
+                        image = candidate
+                if name == 'healthy' and args[0] and failure in ('public', 'missing-sql', 'wrong-image'):
+                    raise release.ActivationError('injected public failure')
+                if name == 'restore-db' and failure == 'missing-sql':
+                    restore_sql(*args, **kwargs)
                 if name == failure or (failure == 'rollback' and name in ('preflight', 'restore-db')):
                     raise release.ActivationError('injected failure')
             return record
 
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             root = pathlib.Path(directory)
-            old = root / 'docker-compose.yml'
-            old.write_text('test')
+            template = root / 'docker-compose.yml'
+            template.write_text('test')
             settings = root / '.env'
-            settings.write_text('PMMAN_MASTER_PORT=18787\n')
+            settings.write_text('PMMAN_MASTER_PORT=18787\nPMMAN_POSTGRES_PASSWORD=' + uuid.uuid4().hex + '\n')
             stack.enter_context(patch.multiple(release, ROOT=root, BIN_DIR=root / 'bin',
-                                BACKUP_ROOT=root / 'backups', COMPOSE_FILE=old, COMPOSE_ENV=settings))
+                                BACKUP_ROOT=root / 'backups', COMPOSE_FILE=template, COMPOSE_ENV=settings))
             stack.enter_context(patch.object(release, 'run', side_effect=command))
             stack.enter_context(patch.object(release, 'legacy_migration_completed', return_value=True))
             for function, event in (('snapshot', 'snapshot'), ('backup_postgres', 'backup'),
@@ -175,13 +251,16 @@ class RollbackTests(unittest.TestCase):
                                     ('wait_healthy', 'healthy'), ('restore', 'restore'),
                                     ('wait_for_postgres', 'ready'), ('restore_postgres', 'restore-db')):
                 stack.enter_context(patch.object(release, function, side_effect=step(event)))
-            stack.enter_context(redirect_stderr(io.StringIO()))
+            stack.enter_context(redirect_stderr(errors))
             stack.enter_context(redirect_stdout(io.StringIO()))
             payload = {'releaseVersion': '2.0.0', 'masterImage': {'fileName': 'master.tar'},
                        'nodeResource': {'fileName': 'pmman-node-2.0.0'}}
             if failure != 'ok':
                 stack.enter_context(self.assertRaises(release.ActivationError))
             release.publish(root / 'stage', payload, False)
+        if failure != 'ok':
+            self.assertEqual(json.loads(errors.getvalue())['rolledBack'],
+                             failure not in ('rollback', 'missing-sql', 'wrong-image'))
         return events
 
 
@@ -191,6 +270,145 @@ def seal(root):
 
 
 class DeploymentTests(unittest.TestCase):
+    def test_release_version_matches_node_and_build_constraints(self):
+        maximum = '18446744073709551615'
+        valid = ('0.0.0', '0.0.0-rc.0.00a.1-z.-', '.'.join([maximum] * 3), '1.2.3-' + '9' * 94)
+        invalid = ('', 'a' * 64, '1.2', '01.2.3', '1.02.3', '1.2.03', '1.2.3-rc.01',
+                   '1.2.3-rc..2', '1.2.3-rc.', '1.2.3-.a', '1.2.3-', '1.2.3+build',
+                   '1.2.3-alpha+build', '1.2.3\n', '１.２.３', '1.2.3-' + '9' * 95,
+                   '18446744073709551616.0.0', '0.18446744073709551616.0', '0.0.18446744073709551616')
+        for version in (*valid, *invalid):
+            with self.subTest(version=version):
+                self.assertEqual(release.valid_release_version(version), version in valid)
+        for version in (None, 123, [], *invalid):
+            with self.subTest(rejected=version), self.assertRaisesRegex(release.ActivationError, 'version'):
+                release.validate_release(None, version)
+        for version in (valid[-1], invalid[-1]):
+            result = subprocess.run([sys.executable, '-B', release.__file__, '--check-version', version],
+                                    capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0 if version in valid else 1)
+
+    def test_missing_or_incomplete_configuration_never_bootstraps_an_upgrade(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            root = pathlib.Path(directory)
+            template = root / 'docker-compose.yml'
+            settings = root / '.env'
+            stack.enter_context(patch.multiple(release, ROOT=root, COMPOSE_FILE=template, COMPOSE_ENV=settings))
+            run = stack.enter_context(patch.object(release, 'run'))
+            payload = {'releaseVersion': '2.0.0'}
+            with self.assertRaisesRegex(release.ActivationError, '--bootstrap'):
+                release.publish(root, payload, False)
+            self.assertEqual(release.deployment_settings(True), (False, {}))
+            for file in (template, settings):
+                file.write_text('fixture')
+                for bootstrap in (False, True):
+                    with self.subTest(file=file, bootstrap=bootstrap), self.assertRaises(release.ActivationError):
+                        release.publish(root, payload, bootstrap)
+                file.unlink()
+            template.write_text('fixture')
+            settings.write_text('PMMAN_MASTER_PORT=18787\n')
+            with self.assertRaisesRegex(release.ActivationError, 'password'):
+                release.publish(root, payload, False)
+            run.assert_not_called()
+
+    def test_bootstrap_retry_reuses_complete_private_settings(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            root = pathlib.Path(directory)
+            project = pathlib.Path(__file__).resolve().parents[2]
+            image = 'pmman-network/master:1.2.3'
+            template, settings = provision.configure(root, project, {'PMMAN_MASTER_IMAGE': image})
+            stack.enter_context(patch.multiple(release, ROOT=root, COMPOSE_FILE=template, COMPOSE_ENV=settings))
+            original = provision.parse_env(settings)
+            self.assertTrue(release.deployment_settings(False) == (True, original))
+            retry = root / '.bootstrap-retry.env'
+            settings.replace(retry)
+            template.unlink()
+            with self.assertRaisesRegex(release.ActivationError, '--bootstrap'):
+                release.deployment_settings(False)
+            self.assertTrue(release.deployment_settings(True) == (False, original))
+            provision.configure(root, project, {'PMMAN_MASTER_IMAGE': image})
+            self.assertTrue(original == provision.parse_env(settings))
+            settings.unlink()
+            template.unlink()
+            retry.chmod(0o644)
+            with self.assertRaises(release.ActivationError):
+                release.deployment_settings(True)
+            retry.chmod(0o600)
+            retry.write_text('PMMAN_MASTER_PORT=18787\n')
+            with self.assertRaises(release.ActivationError):
+                release.deployment_settings(True)
+
+    def test_explicit_first_install_and_same_version_retry_preserve_migration_inputs(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            root = pathlib.Path(directory)
+            project = pathlib.Path(__file__).resolve().parents[2]
+            settings = root / '.env'
+            template = root / 'docker-compose.yml'
+            retry = root / '.bootstrap-retry.env'
+            (root / 'user-registry.json').write_text('{}')
+            actions = []
+
+            def command(*args, **kwargs):
+                if args[0] == 'systemctl':
+                    self.assertEqual(args[-1], release.LEGACY_SERVICE)
+                    actions.append(args[1])
+                elif args[0] == 'python3':
+                    provision.configure(root, project, kwargs['extra_env'])
+                else:
+                    self.assertEqual(args[0], 'docker')
+                return subprocess.CompletedProcess(args, 0, '', '')
+
+            def migrate(values, previous):
+                self.assertEqual((previous / 'user-registry.json').read_text(), '{}')
+                actions.append('migrate')
+
+            stack.enter_context(patch.multiple(release, ROOT=root, COMPOSE_FILE=template, COMPOSE_ENV=settings,
+                                BIN_DIR=root / 'bin', BACKUP_ROOT=root / 'backups', run=command, migrate_legacy=migrate))
+            for method in ('install_payload', 'wait_for_postgres', 'backup_postgres', 'restore_postgres',
+                           'wait_healthy'):
+                stack.enter_context(patch.object(release, method))
+            stack.enter_context(patch.object(release, 'legacy_migration_completed', return_value=False))
+            stack.enter_context(patch.object(release, 'preflight', side_effect=[release.ActivationError('fail'), None]))
+            stack.enter_context(redirect_stderr(io.StringIO()))
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            payload = {'releaseVersion': '2.0.0', 'masterImage': {'fileName': 'master.tar'},
+                       'nodeResource': {'fileName': 'pmman-node-2.0.0'}}
+            with self.assertRaisesRegex(release.ActivationError, 'fail'):
+                release.publish(root, payload, True)
+            self.assertFalse(settings.exists() or template.exists())
+            self.assertIn('start', actions)
+            self.assertEqual(retry.stat().st_mode & 0o777, 0o600)
+            previous = provision.parse_env(retry)
+            release.publish(root, payload, True)
+            self.assertTrue(previous == provision.parse_env(settings))
+            self.assertFalse(retry.exists())
+            self.assertEqual(actions.count('migrate'), 2)
+            self.assertEqual(actions[-1], 'disable')
+
+    def test_upgrade_cannot_create_a_database_from_copied_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            template, settings = provision.configure(root, pathlib.Path(__file__).resolve().parents[2], {})
+            payload = {'releaseVersion': '2.0.0', 'nodeResource': {'fileName': 'pmman-node-2.0.0'}}
+            for running in ('', 'postgres\n'):
+                calls = []
+
+                def command(*args, **kwargs):
+                    calls.append(args)
+                    if args[0] == 'systemctl':
+                        return subprocess.CompletedProcess(args, 1, '', '')
+                    if 'ps' in args:
+                        return subprocess.CompletedProcess(args, 0, running if '--services' in args else '', '')
+                    if args[:3] == ('docker', 'volume', 'inspect') or 'psql' in args:
+                        return subprocess.CompletedProcess(args, 1, '', '')
+                    self.fail('unexpected operation before checking the previous database')
+
+                with self.subTest(running=running), \
+                        patch.multiple(release, ROOT=root, COMPOSE_FILE=template, COMPOSE_ENV=settings, run=command), \
+                        self.assertRaisesRegex(release.ActivationError, 'schema|volume'):
+                    release.publish(root, payload, False)
+                self.assertIn('psql' if running else 'volume', calls[-1])
+
     def test_migration_uses_bound_port_and_does_not_log_credentials(self):
         password = uuid.uuid4().hex + '#@:$/?'
         settings = {'PMMAN_POSTGRES_PASSWORD': password, 'PMMAN_POSTGRES_PORT': '53499'}
@@ -293,6 +511,150 @@ class DeploymentTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('PMMAN_RELEASE_DOCKER_TEST') == '1', 'requires local Docker')
 class DockerRollbackTests(unittest.TestCase):
+    def test_failed_public_switch_restores_exact_prior_master_or_leaves_writers_stopped(self):
+        # Two distinct images run only sleep. PostgreSQL and both masters use
+        # network_mode=none, no host paths/ports and a disposable data mount.
+        project = 'pmman-rollback-test-' + uuid.uuid4().hex[:12]
+        candidate = project + ':candidate'
+        volume = project + '-pg'
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            root = pathlib.Path(directory)
+            template = root / 'docker-compose.yml'
+            settings = root / '.env'
+            stack.enter_context(patch.multiple(release, ROOT=root, BIN_DIR=root / 'bin',
+                                BACKUP_ROOT=root / 'backups', COMPOSE_FILE=template,
+                                COMPOSE_ENV=settings, COMPOSE_PROJECT=project))
+            template.write_text("""services:
+  postgres:
+    image: postgres:16-alpine
+    pull_policy: never
+    network_mode: none
+    environment:
+      POSTGRES_USER: pmman
+      POSTGRES_DB: pmman
+      POSTGRES_PASSWORD: ${PMMAN_POSTGRES_PASSWORD}
+    volumes: [database:/var/lib/postgresql/data]
+  master:
+    image: ${PMMAN_MASTER_IMAGE}
+    pull_policy: never
+    network_mode: none
+    tmpfs: [/var/lib/postgresql/data]
+    init: true
+    stop_grace_period: 1s
+    entrypoint: ["/bin/sleep", "600"]
+volumes:
+  database:
+    name: ${PMMAN_POSTGRES_VOLUME_NAME}
+""")
+            original = ('PMMAN_MASTER_IMAGE=postgres:16-alpine\nPMMAN_MASTER_PORT=18787\n'
+                        f'PMMAN_POSTGRES_VOLUME_NAME={volume}\n'
+                        'PMMAN_POSTGRES_PASSWORD=' + uuid.uuid4().hex + '\n')
+            settings.write_text(original)
+            run = release.run
+            backup = release.backup_postgres
+
+            def sql(query):
+                return release.postgres('psql', 'pmman', 'pmman', '-c', query).stdout.strip()
+
+            def isolated_run(*args, **kwargs):
+                if args[0] == 'systemctl':
+                    self.assertIn(args[1], ('is-active', 'is-enabled'))
+                    return subprocess.CompletedProcess(args, 1, '', '')
+                if args[:2] == ('docker', 'load') or args[0] == 'python3':
+                    return subprocess.CompletedProcess(args, 0, '', '')
+                if args[:3] == ('docker', 'image', 'inspect'):
+                    return run(*args[:-1], candidate)
+                if args[:2] == ('docker', 'compose'):
+                    self.assertIn(project, args)
+                elif args[:3] == ('docker', 'volume', 'inspect'):
+                    self.assertEqual(args[-1], volume)
+                elif args[:3] == ('docker', 'run', '--rm'):
+                    self.assertIn(f'source={volume},', args[args.index('--mount') + 1])
+                    self.assertIn('readonly', args[args.index('--mount') + 1])
+                    self.assertEqual(args[args.index('--network') + 1], 'none')
+                else:
+                    self.assertEqual(args[:3], ('docker', 'container', 'inspect'))
+                return run(*args, **kwargs)
+
+            def install(*args):
+                settings.write_text(original.replace('postgres:16-alpine', candidate))
+
+            def preflight(version):
+                sql('INSERT INTO original VALUES (8)')
+
+            def fail_public_readiness(version, port):
+                current = release.master_state()
+                self.assertTrue(current.running)
+                self.assertNotEqual(current.image_id, before.image_id)
+                raise release.ActivationError('injected readiness failure')
+
+            def backup_with_fault(destination, user, database):
+                backup(destination, user, database)
+                if case == 'missing-sql' and destination.name != 'failed-candidate':
+                    (destination / 'postgres.sql').unlink()
+
+            try:
+                # A copied .env on an empty host may name a missing or empty volume.
+                config = provision.parse_env(settings)
+                with self.assertRaisesRegex(release.ActivationError, 'Missing'):
+                    release.require_upgrade_volume(config)
+                release.compose('create', '--pull', 'never', 'postgres')
+                with self.assertRaisesRegex(release.ActivationError, 'initialized'):
+                    release.require_upgrade_volume(config)
+                release.restart_units()
+                release.wait_for_postgres('pmman', 'pmman')
+                with self.assertRaisesRegex(release.ActivationError, 'schema'):
+                    release.require_upgrade_schema('pmman', 'pmman')
+                sql('CREATE TABLE schema_migrations(version bigint PRIMARY KEY); INSERT INTO schema_migrations VALUES(1)')
+                with self.assertRaisesRegex(release.ActivationError, 'schema'):
+                    release.require_upgrade_schema('pmman', 'pmman')
+                schema = pathlib.Path(__file__).resolve().parents[2] / 'server/src/migrations/001_documents.sql'
+                sql(schema.read_text())
+                sql('CREATE TABLE original(id int); INSERT INTO original VALUES (7)')
+                release.compose('stop', 'master', 'postgres')
+                before = release.master_state()
+                self.assertFalse(before.running)
+                ident = release.compose('ps', '--all', '--quiet', '--no-trunc', 'master').stdout.strip()
+                # Derive an image ID from the local fixture only. No build or pull.
+                run('docker', 'commit', '--change', 'LABEL test=' + project, ident, candidate)
+                payload = {'releaseVersion': '2.0.0', 'masterImage': {'fileName': 'master.tar'},
+                           'nodeResource': {'fileName': 'pmman-node-2.0.0'}}
+                for case in ('stopped', 'absent', 'missing-sql'):
+                    with self.subTest(case=case):
+                        if case == 'absent':
+                            release.compose('stop', 'master')
+                            release.compose('rm', '-f', 'master')
+                        elif case == 'missing-sql':
+                            release.compose('up', '-d', 'master')
+                        errors = io.StringIO()
+                        with patch.multiple(release, run=isolated_run, install_payload=install,
+                                            legacy_migration_completed=lambda *args: True,
+                                            backup_postgres=backup_with_fault, preflight=preflight,
+                                            wait_healthy=fail_public_readiness), redirect_stderr(errors), \
+                                self.assertRaisesRegex(release.ActivationError, 'injected readiness failure'):
+                            release.publish(root / 'unused', payload, False)
+                        self.assertEqual(json.loads(errors.getvalue())['rolledBack'], case != 'missing-sql')
+                        if case == 'missing-sql':
+                            self.assertFalse(release.master_state().running)
+                            self.assertEqual(sql('SELECT count(*) FROM original'), '2')
+                            continue
+                        if case == 'stopped':
+                            self.assertFalse(release.compose('ps', '--services', '--status', 'running').stdout.strip())
+                            release.compose('start', 'postgres')
+                            release.wait_for_postgres('pmman', 'pmman')
+                        self.assertEqual(sql('SELECT count(*) FROM original'), '1')
+                        self.assertTrue(settings.read_text() == original)
+                        if case == 'absent':
+                            self.assertIsNone(release.master_state())
+                        else:
+                            self.assertEqual(release.master_state(), before)
+                            release.compose('start', 'master')
+                            self.assertEqual(release.master_state(), release.MasterState(before.image_id, True))
+            finally:
+                release.compose('down', '--volumes')
+                if run('docker', 'image', 'ls', '--quiet', candidate).stdout.strip():
+                    run('docker', 'image', 'rm', candidate)
+
     def test_provisioned_compose_resolves_encoded_credentials_and_custom_ports(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)

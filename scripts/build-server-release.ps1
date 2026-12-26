@@ -1,12 +1,13 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidatePattern('^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$')]
     [string]$Version,
     [switch]$SkipTests,
     [switch]$ImageOnly
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'txgz\release-version.ps1')
+Assert-ServerReleaseVersion -Version $Version
 $root = Split-Path -Parent $PSScriptRoot
 $target = 'x86_64-unknown-linux-musl'
 $linuxRoot = '/mnt/' + $root.Substring(0, 1).ToLowerInvariant() + $root.Substring(2).Replace('\', '/')
@@ -31,6 +32,11 @@ Invoke-Checked 'Admin quality gate and embedded assets' {
 }
 if (!$SkipTests) { Invoke-Checked 'Admin domain tests' { pnpm --dir (Join-Path $root 'admin') test } }
 $runTests = if ($SkipTests) { 'no' } else { 'yes' }
+$keyTool = Join-Path $PSScriptRoot 'release-keys.mjs'
+$signerFingerprint = node $keyTool fingerprint
+if ($LASTEXITCODE -ne 0 -or $signerFingerprint -cnotmatch '^[0-9a-f]{64}$') {
+    throw 'Missing or invalid client update public key.'
+}
 Invoke-Checked 'WSL static build and quality gates' {
     ssh -o BatchMode=yes wsl "cd '$linuxRoot' && bash scripts/linux/build-static.sh '$Version' $runTests"
 }
@@ -42,6 +48,9 @@ $migrator = Join-Path $serverTarget 'pmman-migrate'
 if (!(Test-Path -LiteralPath $master -PathType Leaf)) { throw "Missing master artifact: $master" }
 if (!(Test-Path -LiteralPath $node -PathType Leaf)) { throw "Missing node artifact: $node" }
 if (!(Test-Path -LiteralPath $migrator -PathType Leaf)) { throw "Missing migration artifact: $migrator" }
+if ((node $keyTool fingerprint) -cne $signerFingerprint -or $LASTEXITCODE -ne 0) {
+    throw 'The client update public key changed during compilation.'
+}
 
 # The master is deployed as a container. The image is assembled locally from
 # the already-built musl binary; txgz only receives and loads this tarball.
@@ -88,6 +97,7 @@ $manifest = [ordered]@{
     product = 'pmman-network-server'
     releaseVersion = $Version
     target = $target
+    clientUpdatePublicKeySha256 = $signerFingerprint
     builtAt = [DateTimeOffset]::UtcNow.ToString('o')
     master = File-Entry (Join-Path $releaseDir 'pmman-control-plane') 'pmman-control-plane'
     migrator = File-Entry (Join-Path $releaseDir 'pmman-migrate') 'pmman-migrate'
