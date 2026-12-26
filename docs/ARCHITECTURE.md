@@ -1,140 +1,73 @@
-# PMMan 1:N architecture
+# 架构与信任边界
 
-Development runtime is `ssh txgz`; builds run locally (Windows MSVC and local WSL musl).
-The Windows application is Tauri 2/Vue 3 with a privileged Rust sidecar over an ACL-protected Named Pipe.
-The admin application is Vue 3/Element Plus, embedded in the Rust master.
-
-## Client core and platform adapters
-
-The reusable client domain lives in the `client-core/` Rust crate. It contains
-traffic-mode and route composition, the embedded cnipgen snapshot validator,
-WireGuard MTU calculations, connection lifecycle/rollback, P2P counters,
-port-forward desired rules, session decisions, and structured error phases.
-It has no Windows, Tauri, Tokio, service-manager, registry, socket, or
-filesystem dependency.
-
-The Windows service remains the current composition root. `RouteManager` is
-already a concrete `RoutePort`; the remaining tunnel, probe/MTU, DNS, firewall,
-P2P, credential, diagnostics, and control-plane calls are being moved behind
-the same ports while the existing service path remains the compatibility
-adapter. The existing IPC and master/node wire contracts therefore remain
-unchanged while platform code can later be implemented for Linux and Android.
-Unsupported platform capabilities are reported explicitly by the core and
-never silently become a global tunnel.
-
-## Network boundaries
+Pmman Network 采用单主控、多物理节点、每节点多接入入口的结构。Windows 是当前交付的桌面平台。服务端、节点和更新包可分别上线，公网只需要一个控制面 HTTPS 源站。
 
 ```mermaid
 flowchart LR
-    C[Windows client] -->|HTTPS: login, node list, connect, config, heartbeat, revoke| M[Master]
-    C -->|UDP challenge echo or ICMP Echo: latency| N[Node A ... N]
-    C -->|WireGuard UDP: encrypted traffic| N
-    N -->|Outbound control: registration, desired peers, installation reports| M
-    A[Admin web] -->|HTTPS management API| M
+  A[管理员浏览器] -->|HTTPS| M[Axum 主控]
+  R[受邀注册页] -->|公开注册| M
+  U[Vue 桌面窗口和托盘] -->|Tauri 命令| T[原生桥接]
+  T -->|受限命名管道| S[Windows 服务]
+  S -->|HTTPS 会话和设备配置| M
+  S -->|UDP 或 ICMP 探测| N[接入入口]
+  S <-->|WireGuard| N
+  S <-->|双方允许时直连| P[其他客户端]
+  N --> G[物理网关节点]
+  G -->|绑定节点 ID 的注册与心跳| M
+  G -->|专用接口、路由表和转发| LAN[内部网络]
+  G --> D[pmmandns]
+  M --> PG[(PostgreSQL 16)]
+  M --> F[版本包、DNS 资源和诊断文件]
 ```
 
-Clients exchange all account/configuration information only with the master.
-Nodes do not run an HTTP listener and never receive user Bearer tokens.
-A node owns an exclusive WireGuard interface and its return-route table, plus a separate UDP ping socket.
-The master owns identity, authorization, node selection metadata, address allocation and lease lifecycle.
-Nodes report their DNS configuration to the master during registration. For new clients the
-master produces only the authorized internal CIDRs; the Windows service adds its versioned,
-validated dual-stack cnipgen overseas snapshot when split mode is selected. Legacy clients that
-do not advertise this capability continue to receive the old node-provided split prefixes.
-Node pmmandns domain routing remains independent from client IP route selection.
+## 模块
 
-The master also owns a versioned node resource directory. Node bootstrap scripts download the
-current `pmman-node` artifact over authenticated HTTPS using a node-bound token. An administrator
-can set a node's desired resource version from the admin panel; the node fetches and verifies the
-artifact during its next heartbeat, atomically replaces its own binary, and restarts its project-
-scoped systemd unit. Nodes never expose an HTTP management endpoint and the master never SSHes into
-nodes.
+| 目录 | 职责与边界 |
+| --- | --- |
+| `protocol/` | HTTP/IPC 共享数据类型、控制地址和返回表校验、DNS、Geosite、P2P、版本清单签名验证。兼容旧响应依靠受控缺省值。 |
+| `client-core/` | 与操作系统分离的流量策略、路径 MTU、内置规则快照、连接重试与回滚模型、端口目标、日志脱敏和适配器契约。 |
+| `service/src/` | 当前 Windows 资源的唯一编排者。`commands/` 分派账户、连接、转发与工具操作。`tunnel_setup`、`lease`、`cleanup` 分离安装、续租和回收。`route_manager` 用 IP Helper，`tunnel_service` 用 SCM。 |
+| `src-tauri/src/` | 进程所有权、窗口和托盘、并发门控、状态新鲜度、消息长度和期限、安装器验证与回滚。 |
+| `src/` | 受控窗口会话、连接、节点、互联、端口、偏好和诊断。业务网络请求不由 WebView 发出。 |
+| `admin/` | Vue 3、Pinia、Vue Router 与 Element Plus。Hash 控制台和单独的注册入口，类型化 API 层；生产资源嵌入主控。 |
+| `server/src/` | `routes`、`http`、`runtime` 管理路由、传输约束、监控与退出。账户、地址、节点、转发、邀请、设备、诊断和发布模块各自实现业务。`db` 封装有界数据库工作线程与事务。 |
+| `server/src/node/` | 出站主控会话、授权有效期、实际接口状态核对、回程路由、nftables、DNS 子进程和资源升级。 |
+| `vendor/pmmandns/` | Linux 静态 Go 解析器，独立验证分类、缓存隔离、超时和双栈行为。 |
 
-The planned port-forwarding module keeps resource allocation and lease state on the master while
-nodes execute the data plane. An entry is a public address on a node with an independent port pool.
-The allocation key is `(entry_id, public_port)`: TCP and UDP on the same entry/port share one user
-quota, while the same numeric port on different entries is independent. All nodes are treated as
-mutually routed members of the same internal network, so an entry node can route directly to any
-client address. See [PORT-FORWARDING.md](PORT-FORWARDING.md).
+## 身份与可信数据
 
-## Connection sequence
+1. 用户和管理员向 HTTPS 主控登录。密码按带盐 PBKDF2-HMAC-SHA256 校验，旧格式在认证后升级。管理员首次登录先更改密码。权限和停用状态按当前不可变用户 ID 重新核对。会话仅存在主控内存，退出、禁用、重置及删除均影响既有凭据。
+2. 浏览器管理员会话限定在标签页。旧响应无法覆盖新会话，登录失效立即卸载业务组件与弹窗。邀请注册使用独立认证边界。账号敏感修改支持预期用户 ID，避免同名重建后误操作。
+3. Windows 侧服务固定本次进程的主控地址，不跟随携带凭据请求的重定向。DPAPI 加密内容同时绑定来源、用户名与不可变 ID。令牌由服务持有。登录失效只允许有条件恢复一次，代次检查阻止退出后被旧请求恢复。
+4. 节点只收取部署时签发的节点凭据，借助 `X-PMMAN-NODE-TOKEN` 注册和心跳。持久化摘要不用于直接接入。节点令牌不会传给客户端，用户令牌不会转发到节点。节点无 HTTP 监听。
+5. 管理端与主控 API 的既有路径见[契约清单](../.agent/CONTRACTS.md)。主控成功、失败与最新发布信息均禁止共享缓存。只有带哈希的静态前端资源可长期缓存。
 
-1. Double-click the release client; Windows UAC elevates it and the sibling sidecar starts without a console.
-2. Login and obtain node candidates from the public HTTPS master.
-3. The sidecar probes each candidate's `probeEndpoint` with its configured method: UDP sends three 24-byte challenges, while ICMP uses one bounded Echo request.
-   validates both the source socket and an unpredictable per-packet nonce, and uses the median successful RTT.
-   Each sample times out after 400 ms; up to 16 nodes are probed concurrently.
-4. Automatic selection chooses the lowest reported RTT; manual selection validates the chosen candidate.
-   A probe is a reachability/latency observation, never proof of a WireGuard connection.
-5. On Connect, generate a fresh keypair locally and send only its public key, node ID and traffic modes to
-   `POST /v1/client/connections` on the master.
-6. The master authenticates/authorizes, validates the chosen healthy node and route policy, reuses or allocates
-   the user's dual-stack lease, and creates a new `config_version` for every connection attempt.
-7. The node's outbound one-second reconciliation loop fetches its desired active peers. It removes stale
-   kernel/memory peers, installs the correct public key and host routes, and reports exact device ID/key/version.
-8. The master releases the configuration only after that exact installation report and matching return-route
-   table are present. Missing reports time out after eight seconds; install errors/timeouts revoke the attempt.
-9. The sidecar installs WireGuard for Windows, triggers tunnel traffic and validates a fresh handshake
-   for this connection. Only then does it expose `state=connected,tunnelMode=wireguard`.
+## 一次真实连接
 
-## APIs and lifecycle
+1. 登录后取得可连接入口，物理节点必须已注册、启用、允许连接且最近 15 秒有心跳。普通刷新即使没有入口也能返回空列表。列表响应带有当前双栈模式授权，旧主控缺少响应头时沿用登录结果。
+2. 每个入口按其指定协议测量。UDP 挑战回显核对来源与随机值，ICMP 读取实际回复时间。全部入口的探测都被过滤时依据主控健康状态尝试，缺失的延迟保持为空。手选失效的入口不会偷偷换成别的入口。
+3. 用户点击连接才生成本地密钥并向主控提交公钥、接入入口、物理节点和流量模式。主控校验授权、分配或恢复双栈租约、生成新的配置代次，等待节点精确确认。旧节点尚未完成回收时，客户端只对可识别的清理冲突重试，最长 90 秒。取消与迟到分配竞争时先撤销分配。
+4. 节点主动读取期望状态，对照专属 WireGuard 接口和回程表进行增删。未能清理旧授权、安装失败或网关配置失败都不能确认新配置。返回表或公钥不符时，主控不会提前放行。旧接口必须可证明属于同一密钥。
+5. 服务校验主控返回的身份、模式、地址、公钥和入口，计算 MTU，合成路由并启动需要的本地解析器。临时配置在受保护的私有目录中创建。`Table = off`，系统路由和 WireGuard 的 `AllowedIPs` 分别管理。接口重装必须同步重装路由。
+6. 连接过程中续租，提交前再次向主控确认本次公钥和代次。只有通过本机握手与该确认才进入 `connected + wireguard`。防火墙警告与主连接状态独立。
+7. 节点模式下设备每 10 秒续租，60 秒授权期限过后回收。旧单网关保留既有心跳协议，撤权失败会在原接口上重试。节点每秒主动同步，失去主控授权 30 秒后隔离专属接口、停止新转发和解析，清理失败可重试。心跳错误、会话失效和撤销分别处理。
+8. 本地断开会停止工作线程、删除专属隧道、清理路由和本地防火墙规则。设备撤销 `204` 表示已确认，`202` 表示主控受理但仍待节点确认。Windows 清理失败进入可见、可重试状态。托盘退出和更新安装还会等待撤销任务。
 
-| Caller | Master API | Credential |
-| --- | --- | --- |
-| Client | `/v1/auth/login`, `/v1/client/nodes`, `/v1/client/connections` | User Bearer after login |
-| Client | `/v1/devices/{id}/config`, `/heartbeat`, `/revoke` | Owning user's Bearer |
-| Node | `/v1/nodes/register`, `/v1/nodes/{id}/heartbeat` | ID-bound node token |
-| Administrator | `/v1/admin/*` | Administrator Bearer |
+## 大配置与重启
 
-Old node-scoped device proxy APIs have been removed. The legacy single-gateway registration API remains
-on the master for the original gateway model; the packaged 1:N client uses `/v1/client/connections`.
+新客户端的入口列表与新节点的心跳均请求 `X-Pmman-Network-View: compact-v1`。主控在列表中省去整个 `network`，在心跳中省去仅旧客户端需要的两张 IP 分流表。无请求头时仍保留原格式。节点用 `Prefer: return=minimal` 注册，新主控完成持久化后返回 204。旧版的 200 响应同样有效，只有完整的授权心跳才能激活网关。
 
-Client heartbeats go directly to the master every ten seconds. Revoke is authenticated against both account
-and current public key. The master marks the desired state revoked and waits up to three seconds for a fresh
-node report confirming removal: 204 means confirmed, 202 means queued while the node is unavailable.
-The Windows tunnel is removed either way; healthy nodes reconcile pending cleanup.
-Admin revoke/disable also update desired state. User-token expiry/revocation removes the Windows tunnel on heartbeat.
+主控持久保留待回收网关地址。节点检查实际接口、移除指定旧地址并确认本次迁移编号后，这些地址才可复用。节点的对端回程记录与本机身份绑定，记录表号及精确主机地址，供意外重启核对。**清理记录不产生授权。** 未经主控重新授权，不能因为本机有旧记录就恢复转发。
 
-Node reconciliation treats the dedicated kernel WireGuard interface as authoritative local state.
-It removes extra keys after either process restarts, preventing orphaned peers; each node therefore requires
-its own interface. Return-table migration removes old routes before installing new ones.
-Fresh successful installation reports include the current generation; a previous acknowledgment cannot
-release a new attempt even when the key is reused.
+## 数据面
 
-## Node onboarding and deployment
+- 内网 CIDR 与地址池的有效路由合并去重。分流模式使用随客户端交付的 `client_builtin_v1` 快照；旧客户端仍能请求节点兼容表。全局模式使用每个地址族两条半默认路由。分流、DNS 分类和端口转发相互独立。
+- 节点 UDP 路径与 P2P 直连路径各自维护套接字。相同节点的中转和网关计入同一客户端额度，直连不占该额度。限速与专属端口规则详见[节点限速](NODE-RATE-LIMIT.md)及[端口转发](PORT-FORWARDING.md)。
+- 端口转发由主控事务分配并由节点应用。物理监听地址、协议、端口冲突时拒绝应用。释放请求已被接受时保留释放中状态，不能把旧地址作为当前地址复制。
+- [DNS 策略](PMMANDNS-GEOSITE.md)使用显式规则和已校验的 Geosite 分类。非地址记录保持原查询类型。A/AAAA 联合选择区分合法空答、域名不存在和上游故障。
 
-Administrators create pending nodes and download an ID-bound one-click deployment script. The script
-downloads the versioned node resource from the master, verifies its SHA-256, writes the systemd
-environment file, and starts the node. The node creates its dedicated WireGuard interface and private key on
-first start; the private key never leaves the node. Node registration validates the public key generated from
-that local key, the WireGuard endpoint, UDP probe endpoint and route data. First heartbeat establishes liveness;
-15 seconds without a heartbeat marks a node offline. Pending, offline and disabled nodes are excluded.
+## 一致性、运行与恢复
 
-Node environment uses `PMMAN_NODE_ID`, `PMMAN_NODE_TOKEN`, `PMMAN_MASTER_URL`,
-`PMMAN_PROBE_ENDPOINT`, `PMMAN_PROBE_LISTEN`, `PMMAN_WG_INTERFACE`,
-`PMMAN_WG_PRIVATE_KEY_FILE`, `PMMAN_WG_IPV4_ADDRESS`, `PMMAN_WG_IPV6_ADDRESS`,
-`PMMAN_WG_ENDPOINT`, and optional routing/DNS settings. `PMMAN_WG_SERVER_PUBLIC_KEY`
-is a retired input; the node derives the public key from its local private key during startup.
-`PMMAN_NODE_ENDPOINT` and `PMMAN_NODE_LISTEN` are retired.
-The master/node control connection uses HTTPS across hosts; the co-located txgz agents use loopback HTTP.
+PostgreSQL 保存版本化业务文档、地址池及排除项、租约、节点接入入口、邀请、转发和审计。注册、删除、授权与地址变更先提交再公开。工作线程跨请求复用连接，排队有界，失联后重连。没有配置数据库、数据库不可达或遇到未来 schema 时停止初始化。运行中的 `/livez` 用于进程检查，`/healthz` 反映数据库就绪状态，`/v1/admin/metrics` 只对有管理权限的会话开放。退出时停止维护任务并限时排空请求。
 
-Only the master exposes public HTTPS (`https://network.pmman.tech`). TXGZ-A/B expose WireGuard UDP
-51830/51831 and UDP probes 51840/51841. Old node HTTPS listeners on 8444/8445 have been removed.
-See [NODE-ONBOARDING.md](NODE-ONBOARDING.md) and [PUBLIC-DEMO.md](PUBLIC-DEMO.md).
-
-## Addresses and persistence
-
-Default pools are `10.88.0.0/24` and `fd88:1000::/64`; first assignment is
-`10.88.0.10/32` and `fd88:1000::a/128`. Exclude IPv4 subnet/broadcast and offset-one gateway addresses.
-IPv6 has no broadcast; paired allocations reserve offsets zero/one. Default client capacity is 253.
-The production master runs in the project Docker Compose stack beside PostgreSQL. Durable master data
-(users, nodes, devices, address leases, network settings, P2P directory state, releases, port forwards
-and audit events) is stored in PostgreSQL. Installation reports and short-lived sessions are runtime
-state; a restart requires fresh authorization and node heartbeats. Binary release payloads and geosite
-data remain in mounted filesystem directories, with their metadata recorded in PostgreSQL.
-
-The legacy JSON stores and `port-forward.db` are accepted only by the one-shot migration tool. The
-running master never falls back to them or regenerates defaults when PostgreSQL is unavailable.
-
-Follow-up work includes persistent identity/leases, production authentication, a signed installer and a registered
-Windows Service. IPv6 public egress and cross-host failover have not yet been accepted.
+文件存储包含节点资源、客户端版本、Geosite 和诊断包。客户端安装器按版本和渠道签名，更新器与服务独立校验。请将生产签名材料与普通代码分离。升级与回滚按[发布说明](RELEASES.md)执行，恢复前先在[隔离环境核对备份](BACKUP-RESTORE.md)。

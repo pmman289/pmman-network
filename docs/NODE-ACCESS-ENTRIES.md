@@ -17,6 +17,6 @@ POST   /v1/admin/nodes/{node_id}/entries/{entry_id}
 DELETE /v1/admin/nodes/{node_id}/entries/{entry_id}
 ```
 
-客户端 `/v1/client/nodes` 返回入口列表。`entry_id` 是新客户端的选择身份，`physical_node_id` 用于展示所属物理节点和保持 P2P/节点心跳语义；响应仍提供 `node_id` 兼容别名。
+客户端 `GET /v1/client/nodes` 返回入口数组。响应使用 `entryId` 表示入口，`physicalNodeId` 表示物理节点，`nodeId` 是兼容别名。注册请求用 `entry_id` 和 `node_id`。新客户端请求 `X-Pmman-Network-View: compact-v1` 后，目录不再逐入口重复旧版整张路由表。权限随响应头 `X-Pmman-Traffic-Modes` 刷新。
 
 `probe_mode` 为 `udp` 或 `icmp`。UDP 使用节点的挑战回显服务，ICMP 使用 Windows `ping.exe`；两种方式都只测入口的 `probe_endpoint`，不会通过主控 HTTP 计算延迟。所有入口探测被网络过滤时，客户端仍沿用控制面健康降级逻辑尝试连接，但不会伪造延迟值。

@@ -95,4 +95,11 @@
 
 ## 增量契约
 
-管理员用户列表允许额外字段 port_forward_policy，按 user_id 查询。保留 /healthz，新增 /livez 与鉴权 /v1/admin/metrics。迁移器兼容原参数并支持从环境接收数据库地址。
+- 原有 91 个 HTTP 方法和路径组合保留。增加 `GET /livez`、要求管理员权限的 `GET /v1/admin/metrics`。`/healthz` 反映数据库就绪。敏感接口禁止共享缓存。
+- `GET /v1/client/nodes` 仍为数组。`X-Pmman-Traffic-Modes` 以 `internal` 开头，逗号分隔 `ipv4_global`、`ipv6_global`、`ipv4_split`、`ipv6_split`。只在原会话中刷新，缺头时兼容旧主控。
+- `X-Pmman-Network-View: compact-v1` 使目录省去逐入口的 `network`、节点心跳不再重复兼容 IP 分流表。无请求头时保留旧响应。节点注册请求 `Prefer: return=minimal` 返回 204，旧请求仍为 200。注册成功不直接产生授权。
+- 设备代次内流量单调，主控累加增量。`X-Pmman-Expected-Device-Generation` 以 `版本:公钥` 匹配，条件不满足返回 412。专用限速测试以 `X-Pmman-Expected-Node-Rate` 的 `上传:下载` 原值和启用状态作为写入前提。旧调用方可不携带这些头。
+- 用户列表按不可变 ID 附加 `port_forward_policy`。旧主控最多四路补读。账号修改携带 `X-Pmman-Expected-User-Id`，同名重建时拒绝更新。
+- 释放转发的 204 仅表明已受理。等节点确认后才释放。管理员创建入口用 `If-None-Match: *`，编辑用 `If-Match: *`。更新发布编辑与删除用原签名作条件。新版本上传只接受 `PmmanPackageRole=update`。
+- 节点注册 `gateway_protocol=1` 支持 `gateway_transition.id` 和 `retiring` 地址清单。报文 `applied_gateway_transition` 必须与当前 ID 一致，且节点启用、无错误并已完成清理。`cleanup_only` 只允许清理旧状态。旧节点不能确认新网关交接。
+- 原 20 个服务动作保留并增加 `prepare_exit`。请求 64 KiB、响应 8 MiB，包含 LF。`commandBusy` 仅用于拒绝执行的单次回复。`cleanupPending`、`connectionError`、`connectionWarning`、`serviceUnavailable` 分别表示资源未清、连接失败、独立告警和失联。更新探针只允许 `status`。
