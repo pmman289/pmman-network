@@ -1,7 +1,13 @@
 export type TrafficMode = "internal" | "split" | "global";
-export type ClientPage = "connection" | "nodes" | "peers" | "forwards" | "settings";
+export type ClientPage =
+  "connection" | "nodes" | "peers" | "forwards" | "settings";
 export type PortForwardProtocol = "tcp" | "udp";
 export type ThemePreference = "system" | "light" | "dark";
+export type ProbeMode = "udp" | "icmp";
+export type AddressFamily = "ipv4" | "ipv6";
+export type ConnectionPhase =
+  "disconnected" | "connecting" | "connected" | "disconnecting" | "error";
+export type Notice = { kind: "error" | "info" | "warning"; text: string };
 
 export interface NodeRateLimit {
   uploadMbps: number;
@@ -18,6 +24,7 @@ export interface TrafficStats {
 }
 
 export interface PortForwardQuota {
+  allowedTargetPorts?: number[];
   enabled: boolean;
   limit: number;
   used: number;
@@ -26,13 +33,18 @@ export interface PortForwardQuota {
 
 export interface NodeInfo {
   nodeId: string;
+  entryId: string;
+  physicalNodeId: string;
   name: string;
   wireguardEndpoint: string;
   probeEndpoint: string;
+  probeMode: ProbeMode;
   region?: string | null;
   healthy: boolean;
+  nodeHealthy: boolean;
   latencyMs?: number | null;
-  rateLimit: NodeRateLimit;
+  sortOrder: number;
+  rateLimit: NodeRateLimit | null;
 }
 
 export interface ClientUpdate {
@@ -50,18 +62,20 @@ export interface ClientUpdate {
   progress: number;
   message: string;
   ready: boolean;
-  installerPath?: string | null;
-  sha256?: string | null;
   mandatory: boolean;
 }
 
 export interface ClientSnapshot {
+  serviceUnavailable?: boolean;
+  cleanupPending?: boolean;
+  connectionError?: string | null;
+  connectionWarning?: string | null;
   clientUpdate: ClientUpdate;
   authRestorePending: boolean;
   p2pEnabled: boolean;
   p2pMessage: string;
   p2pPeers: PeerStatus[];
-  state: string;
+  state: ConnectionPhase;
   connectionWaitingCleanup: boolean;
   authenticated: boolean;
   userId?: string | null;
@@ -75,7 +89,7 @@ export interface ClientSnapshot {
   nodes: NodeInfo[];
   selectedNodeId?: string | null;
   selectedNodeName?: string | null;
-  nodeSelection: string;
+  nodeSelection: "manual" | "auto";
   ipv4Mode: TrafficMode;
   ipv6Mode: TrafficMode;
   allowIpv4Global: boolean;
@@ -92,8 +106,8 @@ export interface ClientSnapshot {
   nodeDnsServers: string[];
   dnsServers: string[];
   dnsSplitEnabled: boolean;
-  nodeRateLimit: NodeRateLimit;
-  trafficStats: TrafficStats;
+  nodeRateLimit: NodeRateLimit | null;
+  trafficStats: TrafficStats | null;
   portForwardEntries: PortForwardEntry[];
   portForwardQuota: PortForwardQuota;
   portForwards: PortForward[];
@@ -148,11 +162,9 @@ export interface PortForward {
 export interface PeerStatus {
   deviceId: string;
   username: string;
-  publicKey: string;
   ipv4: string;
   ipv6: string;
   path: "idle" | "probing" | "direct" | "relay";
-  directEndpoint?: string | null;
   latencyMs?: number | null;
   directRxBytes: number;
   directTxBytes: number;

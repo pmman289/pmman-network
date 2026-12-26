@@ -1,134 +1,163 @@
-"""Safety/control tests with fake APIs, commands, signals, and clock only."""
-import copy
+"""Safety checks for the production-free replacement of the old remote pause.
+
+Every signal, network observation, clock and process is a test double. The same
+implementation runs with real child processes inside isolated_linux.py --pause.
+"""
+from contextlib import ExitStack
+import json
+from pathlib import Path
+import signal
+import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-import nodelease_probe as probe
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "qa"))
+import isolated_linux as probe
 
-SPEC = {
-    "master": probe.MASTER, "node_id": "txgz-a",
-    "device_id": "00000000-0000-0000-0000-000000000001", "public_key": "fixture-key",
-    "ipv4": "10.88.0.10/32", "ipv6": "fd88:1000::a/128",
-    "admin_token": "test-only-admin", "client_token": "test-only-client",
-    "nodes": [{"id": "txgz-a", "interface": "pmman-dev-a", "route_table": "51830"},
-              {"id": "txgz-b", "interface": "pmman-dev-b", "route_table": "51831"}],
+GENERATION = {"public_key": "fixture-key", "config_version": 8}
+CONFIG = {
+    "device_id": "fixture-device", "config_version": 8, "server_public_key": "fixture-gateway",
+    "entry_id": "fixture-entry", "ipv4": "10.88.0.10/32", "ipv6": "fd88:1000::a/128",
+    "dns_servers": ["10.88.0.1", "fd88:1000::1"], "endpoint": "192.0.2.1:51820",
 }
-ACTIVE = [{"device_id": SPEC["device_id"], "public_key": SPEC["public_key"], "status": "active"}]
+ACTIVE = [{**GENERATION, "device_id": CONFIG["device_id"], "status": "active"}]
 
 
-def observation(present=False, up=False):
-    result = []
-    for node in SPEC["nodes"]:
-        owns = present and node["id"] == "txgz-a"
-        result.append({"id": node["id"], "interface": node["interface"], "up": up,
-                       "peers": [SPEC["public_key"]] if owns else [],
-                       "routes4": [{"dst": "10.88.0.10", "dev": node["interface"]}] if owns else [],
-                       "routes6": [{"dst": "fd88:1000::a", "dev": node["interface"]}] if owns else []})
-    return result
-
-
-class Process:
-    fd = 999
-
-    def __init__(self):
-        self.events = []
-
-    def stop(self):
-        self.events.append("STOP")
-
-    def resume(self):
-        self.events.append("CONT")
-
-    def close(self):
-        self.events.append("close")
-
-
-class Guard:
-    def __init__(self):
-        self.canceled = False
-
-    def cancel(self):
-        self.canceled = True
-
-
-class Clock:
-    now = 100
-
-    def monotonic(self):
-        return self.now
+class LeaseProbeTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.now = 100.0
+        self.master = Mock(pid=8)
+        self.node = Mock(pid=9)
+        self.master.poll.return_value = self.node.poll.return_value = None
+        self.getpid = stack.enter_context(patch.object(probe.os, "getpid", return_value=1))
+        self.open = stack.enter_context(patch.object(probe.os, "pidfd_open", return_value=11))
+        self.send = stack.enter_context(patch.object(probe.signal, "pidfd_send_signal"))
+        self.close = stack.enter_context(patch.object(probe.os, "close"))
+        stack.enter_context(patch.object(probe.time, "monotonic", side_effect=lambda: self.now))
+        stack.enter_context(patch.object(probe.time, "sleep", side_effect=self.sleep))
+        self.request = stack.enter_context(patch.object(probe, "request", side_effect=self.respond))
+        self.traffic = stack.enter_context(patch.object(probe, "verify_tunnel"))
+        self.observe = stack.enter_context(patch.object(probe, "peer_state", return_value=True))
 
     def sleep(self, seconds):
         self.now += seconds
 
+    def respond(self, path, *args, **kwargs):
+        if path == "/v1/admin/devices":
+            return ACTIVE
+        if path == "/v1/devices/fixture-device/config":
+            return CONFIG
+        self.assertEqual(path, "/v1/devices/fixture-device/heartbeat")
+        self.assertEqual(args[0], GENERATION)
+        self.assertEqual(kwargs["expected"], 204)
 
-class LeaseProbeTests(unittest.TestCase):
+    def pause(self):
+        probe.verify_pause(self.master, self.node, object(), object(), object(), GENERATION, CONFIG)
+
+    def resumed(self):
+        self.open.assert_called_once_with(self.master.pid)
+        self.assertEqual([entry.args for entry in self.send.call_args_list],
+                         [(11, signal.SIGSTOP), (11, signal.SIGCONT)])
+        self.close.assert_called_once_with(11)
+
     def test_bounded_pause_resumes_exact_process_after_real_assertions(self):
-        process, guard, clock = Process(), Guard(), Clock()
-        with patch.object(probe.time, "monotonic", clock.monotonic), patch.object(probe.time, "sleep", clock.sleep), patch.object(probe, "snapshot", return_value=observation()):
-            evidence = probe.pause_and_observe(SPEC, process, guard)
-        self.assertEqual(process.events, ["STOP", "CONT", "close"])
-        self.assertTrue(guard.canceled)
-        self.assertEqual(clock.now, 140)
-        self.assertTrue(probe.failclosed(evidence[0]["nodes"], SPEC))
+        self.pause()
+        self.resumed()
+        self.assertEqual(self.now, 140)
+        self.assertEqual([c.kwargs["installed"] for c in self.observe.call_args_list],
+                         [True, True, False, False, True, True])
+        self.traffic.assert_called_once()
+        self.assertFalse(self.traffic.call_args.kwargs["reconfigure"])
 
     def test_command_timeout_or_assertion_interrupt_always_resumes_master(self):
-        for error in (TimeoutError("command timeout"), RuntimeError("termination")):
-            process, guard, clock = Process(), Guard(), Clock()
-            with patch.object(probe.time, "monotonic", clock.monotonic), patch.object(probe.time, "sleep", clock.sleep), patch.object(probe, "snapshot", side_effect=error):
+        for error in (TimeoutError("observation"), RuntimeError("termination")):
+            with self.subTest(error=type(error)):
+                self.observe.side_effect = [True, error]
+                self.send.reset_mock()
+                self.open.reset_mock()
+                self.close.reset_mock()
                 with self.assertRaises(type(error)):
-                    probe.pause_and_observe(SPEC, process, guard)
-            self.assertEqual(process.events, ["STOP", "CONT", "close"])
-            self.assertTrue(guard.canceled)
+                    self.pause()
+                self.resumed()
 
     def test_other_active_lease_prevents_any_pause(self):
-        foreign = {"device_id": "other", "public_key": "other", "status": "active"}
-        with patch.object(probe, "request", return_value=ACTIVE + [foreign]), patch.object(probe, "MasterProcess") as process:
-            with self.assertRaisesRegex(RuntimeError, "other active"):
-                probe.run(SPEC)
-            process.assert_not_called()
+        for active in ([], ACTIVE + ACTIVE, [{**ACTIVE[0], "public_key": "other"}],
+                       [{**ACTIVE[0], "config_version": 9}]):
+            self.request.side_effect = [active]
+            with self.assertRaisesRegex(RuntimeError, "another lease"):
+                self.pause()
+        self.open.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_changed_generation_during_preflight_is_not_paused(self):
+        self.request.side_effect = [ACTIVE, None, [{**ACTIVE[0], "config_version": 9}]]
+        with self.assertRaisesRegex(RuntimeError, "another lease"):
+            self.pause()
+        self.send.assert_not_called()
+        self.close.assert_called_once_with(11)
 
     def test_other_kernel_peer_prevents_any_pause(self):
-        before = observation(present=True, up=True)
-        before[1]["peers"] = ["unowned-key"]
-        with patch.object(probe, "request", return_value=ACTIVE), patch.object(probe, "snapshot", return_value=before), patch.object(probe, "MasterProcess") as process:
-            with self.assertRaisesRegex(RuntimeError, "other kernel"):
-                probe.run(SPEC)
-            process.assert_not_called()
+        self.observe.return_value = False
+        with self.assertRaises(RuntimeError):
+            self.pause()
+        self.open.assert_not_called()
+        self.send.assert_not_called()
 
-    def test_unrelated_interface_is_rejected_before_api_or_signals(self):
-        spec = copy.deepcopy(SPEC)
-        spec["nodes"][0]["interface"] = "wg0"
-        with patch.object(probe, "request") as request, patch.object(probe, "MasterProcess") as process:
-            with self.assertRaises(ValueError):
-                probe.run(spec)
-            request.assert_not_called()
-            process.assert_not_called()
-
-    def test_route_assertions_match_owned_host_routes_and_interface(self):
-        leaked = observation(present=True)
-        leaked[0]["peers"] = []
-        self.assertFalse(probe.failclosed(leaked, SPEC))
-        clean = observation()
-        clean[0]["routes4"] = [{"dst": "10.88.0.0/24", "dev": "pmman-dev-a"},
-                              {"dst": "10.88.0.10/32", "dev": "unrelated"}]
-        self.assertTrue(probe.failclosed(clean, SPEC))
+    def test_unrelated_process_is_rejected_before_api_or_signals(self):
+        self.getpid.return_value = 25
+        with self.assertRaisesRegex(RuntimeError, "private PID"):
+            self.pause()
+        self.getpid.return_value = 1
+        self.node.pid = self.master.pid
+        with self.assertRaisesRegex(RuntimeError, "distinct"):
+            self.pause()
+        self.request.assert_not_called()
+        self.open.assert_not_called()
 
     def test_client_lease_renews_before_and_after_pause_without_re_registration(self):
-        process, guard, clock = Process(), Guard(), Clock()
-        with patch.object(probe, "request", side_effect=[ACTIVE, None, ACTIVE, None]) as request, patch.object(probe, "snapshot", side_effect=[observation(True, True), observation()]), patch.object(probe, "MasterProcess", return_value=process), patch.object(probe, "ResumeGuard", return_value=guard), patch.object(probe.time, "monotonic", clock.monotonic), patch.object(probe.time, "sleep", clock.sleep):
-            result = probe.run(SPEC)
-        self.assertTrue(result["passed"] and result["clientLeaseRenewed"])
-        paths = [call.args[0] for call in request.call_args_list]
-        self.assertEqual(paths.count("/v1/devices/" + SPEC["device_id"] + "/heartbeat"), 2)
+        self.pause()
+        self.resumed()
+        paths = [call.args[0] for call in self.request.call_args_list]
+        self.assertEqual(paths.count("/v1/devices/fixture-device/heartbeat"), 2)
         self.assertNotIn("/v1/client/connections", paths)
-        self.assertEqual(process.events, ["STOP", "CONT", "close"])
+
+    def test_unchanged_live_peer_after_expiry_fails_and_resumes(self):
+        self.observe.side_effect = lambda *args, **kwargs: kwargs["installed"]
+        with self.assertRaises(TimeoutError):
+            self.pause()
+        self.resumed()
+        self.traffic.assert_not_called()
+
+
+class KernelObservationTests(unittest.TestCase):
+    def observe(self, *, dev="pmman-wg", peers="fixture-key", dst="10.88.0.10", installed=True):
+        def read(*args):
+            self.assertNotIn("dump", args)
+            if args[0] == "wg":
+                self.assertEqual(args[1:], ("show", "pmman-wg", "peers"))
+                return peers.encode()
+            if "link" in args:
+                self.assertEqual(args[-1], "pmman-wg")
+                return json.dumps([{"flags": ["UP"] if installed else []}]).encode()
+            target = dst if "-4" in args else "fd88:1000::a"
+            return json.dumps([{"table": 58380, "dst": target, "dev": dev}]).encode()
+        with patch.object(probe, "run", side_effect=read):
+            return probe.peer_state(GENERATION, CONFIG, installed=installed, up=installed)
+
+    def test_route_assertions_match_owned_host_routes_and_interface(self):
+        self.assertTrue(self.observe())
+        self.assertFalse(self.observe(dev="wg0"))
+        self.assertFalse(self.observe(dst="10.88.0.0/24"))
+        self.assertFalse(self.observe(peers="fixture-key other-peer"))
+        self.assertFalse(self.observe(installed=False, peers=""))
 
     def test_observation_mode_never_authenticates_or_pauses(self):
-        spec = dict(SPEC, mode="observe")
-        with patch.object(probe, "request") as request, patch.object(probe, "MasterProcess") as process, patch.object(probe, "snapshot", return_value=observation(True, True)):
-            self.assertTrue(probe.run(spec)["passed"])
+        with patch.object(probe, "request") as request, patch.object(probe.signal, "pidfd_send_signal") as send:
+            self.assertTrue(self.observe())
             request.assert_not_called()
-            process.assert_not_called()
+            send.assert_not_called()
 
 
 if __name__ == "__main__":

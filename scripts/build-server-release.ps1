@@ -1,51 +1,46 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidatePattern('^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$')]
     [string]$Version,
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [switch]$ImageOnly
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'txgz\release-version.ps1')
+Assert-ServerReleaseVersion -Version $Version
 $root = Split-Path -Parent $PSScriptRoot
 $target = 'x86_64-unknown-linux-musl'
 $linuxRoot = '/mnt/' + $root.Substring(0, 1).ToLowerInvariant() + $root.Substring(2).Replace('\', '/')
-$cargoEnv = '. /root/.cargo/env'
 $releaseDir = Join-Path $root "artifacts\server-releases\$Version"
 $serverTarget = Join-Path $root "server\target\$target\release"
 $pmmandnsSource = Join-Path $root 'vendor\pmmandns'
 $pmmandnsBinary = Join-Path $pmmandnsSource 'pmmandns-linux-amd64'
-if (Test-Path -LiteralPath (Join-Path $releaseDir 'release.json')) { throw 'Release version already exists; use a new version instead of overwriting an artifact.' }
+if (!$ImageOnly -and (Test-Path -LiteralPath (Join-Path $releaseDir 'release.json'))) { throw 'Release version already exists; use a new version instead of overwriting an artifact.' }
 
 function Invoke-Checked([string]$Label, [scriptblock]$Action) {
     & $Action
     if ($LASTEXITCODE -ne 0) { throw "$Label failed (exit code $LASTEXITCODE)" }
 }
 
-New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+if ($linuxRoot.Contains("'") -or $linuxRoot -match "[\r\n]") { throw 'Unsupported checkout path for the WSL build.' }
+if (!$ImageOnly) { New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null }
 
 # Linux builds are intentionally executed in the local WSL checkout. The
 # remote txgz host only receives finished artifacts from this directory.
-Invoke-Checked 'Local WSL admin frontend build' {
-    ssh -o BatchMode=yes wsl "cd '$linuxRoot' && pnpm --dir admin build"
+Invoke-Checked 'Admin quality gate and embedded assets' {
+    pnpm --dir (Join-Path $root 'admin') build
 }
-Invoke-Checked 'Local pmmandns static build' {
-    ssh -o BatchMode=yes wsl "cd '$linuxRoot/vendor/pmmandns' && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -ldflags='-s -w' -o pmmandns-linux-amd64 ./cmd/pmmandns"
+if (!$SkipTests) { Invoke-Checked 'Admin domain tests' { pnpm --dir (Join-Path $root 'admin') test } }
+$runTests = if ($SkipTests) { 'no' } else { 'yes' }
+$keyTool = Join-Path $PSScriptRoot 'release-keys.mjs'
+$signerFingerprint = node $keyTool fingerprint
+if ($LASTEXITCODE -ne 0 -or $signerFingerprint -cnotmatch '^[0-9a-f]{64}$') {
+    throw 'Missing or invalid client update public key.'
 }
-if (!(Test-Path -LiteralPath $pmmandnsBinary -PathType Leaf)) { throw "Missing pmmandns build artifact: $pmmandnsBinary" }
-if (!$SkipTests) {
-    Invoke-Checked 'Local pmmandns tests' {
-        ssh -o BatchMode=yes wsl "cd '$linuxRoot/vendor/pmmandns' && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test ./..."
-    }
-    Invoke-Checked 'Local server tests' {
-        ssh -o BatchMode=yes wsl "cd '$linuxRoot' && $cargoEnv && cargo test --locked --manifest-path server/Cargo.toml --target $target"
-    }
+Invoke-Checked 'WSL static build and quality gates' {
+    ssh -o BatchMode=yes wsl "cd '$linuxRoot' && bash scripts/linux/build-static.sh '$Version' $runTests"
 }
-Invoke-Checked 'Local server release build' {
-    ssh -o BatchMode=yes wsl "cd '$linuxRoot' && $cargoEnv && PMMAN_SERVER_VERSION='$Version' cargo build --release --locked --manifest-path server/Cargo.toml --target $target"
-}
-Invoke-Checked 'Local legacy migration build' {
-    ssh -o BatchMode=yes wsl "cd '$linuxRoot' && $cargoEnv && cargo build --release --locked --features legacy-migration --bin pmman-migrate --manifest-path server/Cargo.toml --target $target"
-}
+if (!(Test-Path -LiteralPath $pmmandnsBinary -PathType Leaf)) { throw 'Missing built DNS resource.' }
 
 $master = Join-Path $serverTarget 'pmman-control-plane'
 $node = Join-Path $serverTarget 'pmman-node'
@@ -53,28 +48,25 @@ $migrator = Join-Path $serverTarget 'pmman-migrate'
 if (!(Test-Path -LiteralPath $master -PathType Leaf)) { throw "Missing master artifact: $master" }
 if (!(Test-Path -LiteralPath $node -PathType Leaf)) { throw "Missing node artifact: $node" }
 if (!(Test-Path -LiteralPath $migrator -PathType Leaf)) { throw "Missing migration artifact: $migrator" }
+if ((node $keyTool fingerprint) -cne $signerFingerprint -or $LASTEXITCODE -ne 0) {
+    throw 'The client update public key changed during compilation.'
+}
 
 # The master is deployed as a container. The image is assembled locally from
 # the already-built musl binary; txgz only receives and loads this tarball.
 $imageTag = "pmman-network/master:$Version"
 $imageTar = Join-Path $releaseDir "pmman-master-$Version.tar"
-if (Test-Path -LiteralPath $imageTar) { Remove-Item -LiteralPath $imageTar -Force }
 $linuxImageTar = $linuxRoot + "/artifacts/server-releases/$Version/pmman-master-$Version.tar"
-$windowsDocker = Get-Command docker -ErrorAction SilentlyContinue
-if ($windowsDocker) {
-    Invoke-Checked 'Local master image build' {
-        docker build --file (Join-Path $root 'docker\master.Dockerfile') --tag $imageTag --tag 'pmman-network/master:local' $root
-    }
-    Invoke-Checked 'Local master image export' { docker save --output $imageTar $imageTag }
-} else {
-    # Docker Desktop is not required on the Windows build host. WSL owns the
-    # local Docker daemon and sees this checkout through /mnt/<drive>.
-    Invoke-Checked 'WSL master image build' {
-        ssh -o BatchMode=yes wsl "cd '$linuxRoot' && docker build --file docker/master.Dockerfile --tag '$imageTag' --tag 'pmman-network/master:local' ."
-    }
-    Invoke-Checked 'WSL master image export' {
-        ssh -o BatchMode=yes wsl "docker save --output '$linuxImageTar' '$imageTag'"
-    }
+Invoke-Checked 'WSL master image build' {
+    ssh -o BatchMode=yes wsl "cd '$linuxRoot' && docker --host unix:///var/run/docker.sock build --file docker/master.Dockerfile --tag '$imageTag' --tag 'pmman-network/master:local' ."
+}
+if ($ImageOnly) {
+    Write-Output "master_image=$imageTag"
+    Write-Output 'master_image_build=passed'
+    return
+}
+Invoke-Checked 'WSL master image export' {
+    ssh -o BatchMode=yes wsl "docker --host unix:///var/run/docker.sock image save --output '$linuxImageTar' '$imageTag'"
 }
 
 Copy-Item -LiteralPath $master -Destination (Join-Path $releaseDir 'pmman-control-plane') -Force
@@ -99,18 +91,20 @@ function File-Entry([string]$Path, [string]$Name) {
 
 $nodeManifest = File-Entry (Join-Path $releaseDir 'pmman-node') 'pmman-node'
 $nodeManifest['pmmandnsSha256'] = (Get-FileHash -LiteralPath $pmmandnsBinary -Algorithm SHA256).Hash.ToLowerInvariant()
+Copy-Item -LiteralPath (Join-Path $root 'docker-compose.yml') -Destination (Join-Path $releaseDir 'docker-compose.yml')
 $manifest = [ordered]@{
     schemaVersion = 1
     product = 'pmman-network-server'
     releaseVersion = $Version
     target = $target
+    clientUpdatePublicKeySha256 = $signerFingerprint
     builtAt = [DateTimeOffset]::UtcNow.ToString('o')
     master = File-Entry (Join-Path $releaseDir 'pmman-control-plane') 'pmman-control-plane'
     migrator = File-Entry (Join-Path $releaseDir 'pmman-migrate') 'pmman-migrate'
     masterImage = File-Entry $imageTar "pmman-master-$Version.tar"
     node = $nodeManifest
     nodeResource = File-Entry (Join-Path $releaseDir $nodeResourceName) $nodeResourceName
-    helpers = @('activate-server-release.py', 'provision.py', 'probe.py') | ForEach-Object { File-Entry (Join-Path $releaseDir $_) $_ }
+    helpers = @('activate-server-release.py', 'provision.py', 'probe.py', 'docker-compose.yml') | ForEach-Object { File-Entry (Join-Path $releaseDir $_) $_ }
 }
 $manifestPath = Join-Path $releaseDir 'release.json'
 [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
@@ -118,7 +112,7 @@ $manifestPath = Join-Path $releaseDir 'release.json'
 $archive = Join-Path $releaseDir "pmman-server-node-$Version.tar.gz"
 if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
 Invoke-Checked 'Server release archive' {
-    tar.exe -czf $archive -C $releaseDir pmman-control-plane pmman-node pmman-migrate $nodeResourceName (Split-Path -Leaf $imageTar) release.json activate-server-release.py provision.py probe.py
+    tar.exe -czf $archive -C $releaseDir pmman-control-plane pmman-node pmman-migrate $nodeResourceName (Split-Path -Leaf $imageTar) release.json activate-server-release.py provision.py probe.py docker-compose.yml
 }
 
 $archiveHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()

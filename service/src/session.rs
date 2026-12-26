@@ -47,9 +47,13 @@ impl ConnectionAuth {
 
     pub(super) fn refresh(&self) -> Result<AuthSession, String> {
         self.refresh_with(|| {
-            let (username, password) =
-                load_login_credentials()?.ok_or_else(|| AUTH_REJECTED.to_string())?;
-            if username != self.expected.username {
+            let LoginBinding {
+                username,
+                password,
+                user_id,
+                ..
+            } = load_login_credentials()?.ok_or_else(|| AUTH_REJECTED.to_string())?;
+            if username != self.expected.username || user_id != self.expected.user_id {
                 return Err("登录状态已变更，请重新登录".into());
             }
             control_plane_login(&username, &password).map_err(|error| {

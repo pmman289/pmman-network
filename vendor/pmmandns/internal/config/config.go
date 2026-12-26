@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
+	"strconv"
+	"strings"
 )
 
 type Config struct {
@@ -41,27 +44,65 @@ func Load(path string) (Config, error) {
 	if c.DefaultGroup != "domestic" && c.DefaultGroup != "foreign" {
 		return Config{}, fmt.Errorf("default_group must be domestic or foreign")
 	}
-	if c.TimeoutMS < 200 || c.TimeoutMS > 5000 || c.CacheSize < 1 || c.MaxTTL == 0 || c.NegativeTTL == 0 {
+	if c.TimeoutMS < 200 || c.TimeoutMS > 5000 || c.CacheSize < 1 || c.CacheSize > 65536 || c.MaxTTL == 0 || c.NegativeTTL == 0 {
 		return Config{}, fmt.Errorf("invalid timeout_ms, cache_size, max_ttl or negative_ttl")
 	}
-	for i := range c.DomesticUpstreams {
-		c.DomesticUpstreams[i] = normalizeUpstream(c.DomesticUpstreams[i])
+	listeners := make(map[string]struct{})
+	for i, addr := range c.Listen {
+		endpoint, err := netip.ParseAddrPort(strings.TrimSpace(addr))
+		if err != nil || endpoint.Port() == 0 || endpoint.Addr().IsMulticast() {
+			return Config{}, fmt.Errorf("invalid listen address at index %d", i)
+		}
+		c.Listen[i] = endpoint.String()
+		if _, ok := listeners[c.Listen[i]]; ok {
+			return Config{}, fmt.Errorf("duplicate listen address")
+		}
+		listeners[c.Listen[i]] = struct{}{}
 	}
-	for i := range c.ForeignUpstreams {
-		c.ForeignUpstreams[i] = normalizeUpstream(c.ForeignUpstreams[i])
+	normalize := func(servers []string) error {
+		for i, s := range servers {
+			endpoint, err := normalizeUpstream(s)
+			if err != nil {
+				return err
+			}
+			if _, loop := listeners[endpoint]; loop {
+				return fmt.Errorf("upstream points to a local listener")
+			}
+			servers[i] = endpoint
+		}
+		return nil
+	}
+	for _, group := range [][]string{c.DomesticUpstreams, c.ForeignUpstreams, c.DN42Upstreams} {
+		if err := normalize(group); err != nil {
+			return Config{}, err
+		}
 	}
 	if c.LocalUpstream != "" {
-		c.LocalUpstream = normalizeUpstream(c.LocalUpstream)
-	}
-	for i := range c.DN42Upstreams {
-		c.DN42Upstreams[i] = normalizeUpstream(c.DN42Upstreams[i])
+		local := []string{c.LocalUpstream}
+		if err := normalize(local); err != nil {
+			return Config{}, err
+		}
+		c.LocalUpstream = local[0]
 	}
 	return c, nil
 }
 
-func normalizeUpstream(s string) string {
-	if _, _, err := net.SplitHostPort(s); err == nil {
-		return s
+func normalizeUpstream(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if ip, err := netip.ParseAddr(value); err == nil {
+		value = net.JoinHostPort(ip.String(), "53")
 	}
-	return net.JoinHostPort(s, "53")
+	host, port, err := net.SplitHostPort(value)
+	if err != nil {
+		return "", fmt.Errorf("invalid upstream address")
+	}
+	number, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || number == 0 {
+		return "", fmt.Errorf("invalid upstream port")
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil || ip.IsUnspecified() || ip.IsMulticast() {
+		return "", fmt.Errorf("invalid upstream IP")
+	}
+	return netip.AddrPortFrom(ip.Unmap(), uint16(number)).String(), nil
 }

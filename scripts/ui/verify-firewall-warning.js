@@ -1,5 +1,12 @@
 // Browser-only IPC regression; does not change Windows firewall or create real leases.
 async (page) => {
+  await page.route('**/*', (route) => {
+    const url = new URL(route.request().url());
+    const path = url.pathname.slice(1) || 'index.html';
+    if (url.origin !== 'http://127.0.0.1:18338' ||
+        !/^(?:index\.html|pmman\.svg|assets\/[A-Za-z0-9_-]+\.(?:css|js))$/.test(path)) return route.abort();
+    return route.fulfill({path: 'dist/' + path});
+  });
   await page.addInitScript({ path: 'scripts/ui/cleanup-retry-fixture.js' });
   await page.goto('http://127.0.0.1:18338/', { waitUntil: 'domcontentloaded' });
   await page.getByRole('heading', { name: '未连接', exact: true }).waitFor();
@@ -50,9 +57,9 @@ async (page) => {
   if (!(await warning.locator('pre').innerText()).includes('Windows 错误 5')) throw Error('diagnostic lost');
   await assertNoFailure();
   if (await page.getByRole('button', { name: '切换浅色主题' }).isVisible()) await page.getByRole('button', { name: '切换浅色主题' }).click();
-  await page.screenshot({ path: 'output/playwright/firewall-warning-light.png' });
+  await page.screenshot({ path: 'output/playwright/rebuild/desktop/firewall-warning-light.png' });
   await page.getByRole('button', { name: '切换深色主题' }).click();
-  await page.screenshot({ path: 'output/playwright/firewall-warning-dark.png' });
+  await page.screenshot({ path: 'output/playwright/rebuild/desktop/firewall-warning-dark.png' });
   await page.waitForTimeout(5500);
   if (!(await connected.isVisible()) || !(await warning.isVisible())) throw Error('poll lost connection or warning');
   await assertNoFailure();
@@ -63,8 +70,9 @@ async (page) => {
   await page.getByText('198.51.100.1:20338', { exact: true }).waitFor();
   if (!(await warning.isVisible())) throw Error('creation lost warning');
   await assertNoFailure();
-  await page.screenshot({ path: 'output/playwright/firewall-warning-forward.png' });
+  await page.screenshot({ path: 'output/playwright/rebuild/desktop/firewall-warning-forward.png' });
   await page.getByRole('button', { name: '释放', exact: true }).click();
+  await page.getByRole('button',{name:'确认释放',exact:true}).click();
   await page.getByText('198.51.100.1:20338', { exact: true }).waitFor({ state: 'detached' });
   await assertNoFailure();
   if (!(await warning.isVisible())) throw Error('release lost firewall warning');

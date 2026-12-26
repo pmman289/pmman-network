@@ -1,28 +1,104 @@
 <script setup lang="ts">
-import { ref } from 'vue';
-import type { InvitationRequest, InvitationResult } from '../../shared/invitations';
-const props=defineProps<{busy:boolean;request:(request:InvitationRequest)=>Promise<InvitationResult>}>();
-const emit=defineEmits<{registered:[username:string];cancel:[]}>();
-const code=ref('');const username=ref('');const password=ref('');const confirm=ref('');const error=ref('');
-async function submit(){
-  if(props.busy)return;
-  if(!/^[a-fA-F0-9]{64}$/.test(code.value.trim())){error.value='请输入完整邀请码';return;}
-  if(!/^[A-Za-z0-9_.-]{1,64}$/.test(username.value.trim())){error.value='用户名仅支持字母、数字、点、短横线和下划线，最长 64 位';return;}
-  if(password.value.length<6||password.value.length>256){error.value='密码长度为 6 至 256 位';return;}
-  if(password.value!==confirm.value){error.value='两次输入的密码不一致';return;}
-  error.value='';
-  try{const result=await props.request({operation:'register',code:code.value.trim(),username:username.value.trim(),password:password.value});
-    if(result.type!=='registered')throw new Error('注册响应无效');
-    password.value='';confirm.value='';code.value='';emit('registered',result.data.username);
-  }catch(e){error.value=e instanceof Error?e.message:String(e);}
+import { ref } from "vue";
+import { ArrowLeft, LoaderCircle } from "@lucide/vue";
+import { useClient } from "../composables/useClient";
+import { errorText, registrationNameError } from "../utils/presentation";
+import { validateNewPassword } from "../utils/network";
+import StatusNotice from "./StatusNotice.vue";
+
+const { busy, operation, invitationRequest } = useClient();
+const emit = defineEmits<{ registered: [username: string]; cancel: [] }>();
+const code = ref("");
+const name = ref("");
+const password = ref("");
+const confirm = ref("");
+const error = ref("");
+
+async function submit() {
+  if (busy.value) return;
+  const username = name.value.trim();
+  if (!/^[a-f0-9]{64}$/i.test(code.value.trim()))
+    error.value = "请输入完整的 64 位邀请码。";
+  else
+    error.value =
+      registrationNameError(username) ||
+      validateNewPassword(password.value, confirm.value);
+  if (error.value) return;
+  try {
+    const result = await invitationRequest({
+      operation: "register",
+      code: code.value.trim(),
+      username,
+      password: password.value,
+    });
+    if (result.type !== "registered" || !result.data.username)
+      throw new Error("未能确认注册结果，请先尝试登录。");
+    code.value = password.value = confirm.value = "";
+    emit("registered", result.data.username);
+  } catch (e) {
+    error.value = errorText(e);
+  }
 }
 </script>
-<template><form class="login-form" @submit.prevent="submit">
-  <label for="register-code">邀请码</label><input id="register-code" v-model="code" autocomplete="off" maxlength="64" required :disabled="busy" />
-  <label for="register-username">用户名</label><input id="register-username" v-model="username" autocomplete="username" maxlength="64" required :disabled="busy" />
-  <label for="register-password">密码</label><input id="register-password" v-model="password" type="password" autocomplete="new-password" minlength="6" maxlength="256" required :disabled="busy" />
-  <label for="register-confirm">确认密码</label><input id="register-confirm" v-model="confirm" type="password" autocomplete="new-password" minlength="6" maxlength="256" required :disabled="busy" />
-  <p v-if="error" class="inline-notice error" role="alert">{{error}}</p>
-  <button class="button primary login-button" type="submit" :disabled="busy">{{busy?'正在注册…':'注册'}}</button>
-  <button class="button secondary" type="button" :disabled="busy" @click="emit('cancel')">返回登录</button>
-</form></template>
+
+<template>
+  <form class="stack auth-form" @submit.prevent="submit">
+    <div class="field">
+      <label for="register-code">邀请码</label>
+      <input
+        id="register-code"
+        v-model="code"
+        type="password"
+        autocomplete="off"
+        placeholder="粘贴完整邀请码"
+        required
+        :disabled="busy"
+      />
+    </div>
+    <div class="field">
+      <label for="register-username">用户名</label>
+      <input
+        id="register-username"
+        v-model="name"
+        autocomplete="username"
+        maxlength="64"
+        required
+        :disabled="busy"
+      />
+    </div>
+    <div class="field">
+      <label for="register-password">密码</label>
+      <input
+        id="register-password"
+        v-model="password"
+        type="password"
+        autocomplete="new-password"
+        required
+        :disabled="busy"
+      />
+    </div>
+    <div class="field">
+      <label for="register-confirm">确认密码</label>
+      <input
+        id="register-confirm"
+        v-model="confirm"
+        type="password"
+        autocomplete="new-password"
+        required
+        :disabled="busy"
+      />
+    </div>
+    <StatusNotice v-if="error" :text="error" closable @close="error = ''" />
+    <button class="button primary large" type="submit" :disabled="busy">
+      <LoaderCircle
+        v-if="operation === 'invitation_request'"
+        :size="16"
+        class="spin"
+      />
+      {{ operation === "invitation_request" ? "正在注册…" : "注册" }}
+    </button>
+    <button type="button" class="link" :disabled="busy" @click="emit('cancel')">
+      <ArrowLeft :size="15" />返回登录
+    </button>
+  </form>
+</template>

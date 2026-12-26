@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+pub mod control;
 pub mod dns;
 pub mod geosite;
 pub mod invitations;
@@ -84,17 +85,24 @@ impl TrafficStats {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PortForwardQuota {
     pub enabled: bool,
     pub limit: u32,
     pub used: u32,
     pub available: u32,
+    /// Missing means unrestricted (also the shape sent by older masters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_target_ports: Option<Vec<u16>>,
 }
 
 pub const WINDOWS_PIPE_NAME: &str = r"\\.\pipe\pmman-network";
 pub const UNIX_SOCKET_PATH: &str = "/tmp/pmman-network.sock";
+/// Limits include the final LF. Split-route responses may carry tens of
+/// thousands of prefixes, so the two directions have different budgets.
+pub const IPC_MAX_REQUEST: usize = 64 * 1024;
+pub const IPC_MAX_RESPONSE: usize = 8 * 1024 * 1024;
 pub const UDP_PING_MAGIC: &[u8; 8] = b"PMMPING1";
 pub const UDP_PING_SIZE: usize = 24;
 
@@ -244,13 +252,20 @@ impl NodeNetworkConfig {
         })
     }
 
-    /// Generate an editable initial policy only when no upstream was chosen.
-    /// Never overwrite a custom group or enable DNS on an opted-out node.
+    /// Generate the node's initial resolver policy when it owns a WireGuard
+    /// gateway. Every client-facing node must provide DNS; an explicit
+    /// upstream or rule set still wins and is never overwritten.
     pub fn apply_managed_dns_defaults(&mut self) -> bool {
         if !self.pmmandns_upstreams.is_empty()
             || !self.pmmandns_domestic_upstreams.is_empty()
             || !self.pmmandns_foreign_upstreams.is_empty()
-            || !(self.gateway_dns_requested() || self.managed_dns_enabled())
+            // An explicit non-gateway resolver is an administrator choice;
+            // preserve it even when the node also has WireGuard gateways.
+            || (!self.dns_servers.is_empty() && !self.gateway_dns_requested())
+            || (self.gateway_ipv4.is_none()
+                && self.gateway_ipv6.is_none()
+                && !self.gateway_dns_requested()
+                && !self.managed_dns_enabled())
         {
             return false;
         }
@@ -403,6 +418,8 @@ pub enum Action {
     Connect,
     CancelConnect,
     Disconnect,
+    /// Wait for local cleanup and outstanding revocations before stopping the sidecar.
+    PrepareExit,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -446,19 +463,42 @@ pub struct ClientUpdate {
 #[serde(rename_all = "camelCase")]
 pub struct NodeInfo {
     pub node_id: String,
+    #[serde(default)]
+    pub entry_id: String,
+    #[serde(default)]
+    pub physical_node_id: String,
     pub name: String,
     pub wireguard_endpoint: String,
     pub probe_endpoint: String,
+    /// How the client measures latency to this access entry. Older masters
+    /// omit the field and therefore keep the historical UDP behavior.
+    #[serde(default = "default_probe_mode")]
+    pub probe_mode: String,
     pub region: Option<String>,
     pub healthy: bool,
+    #[serde(default)]
+    pub node_healthy: bool,
     pub latency_ms: Option<u64>,
     #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default)]
     pub rate_limit: NodeRateLimit,
+}
+
+fn default_probe_mode() -> String {
+    "udp".to_owned()
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientSnapshot {
+    /// This command was rejected before dispatch. Set only on that IPC reply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command_busy: bool,
+    /// Set by the desktop bridge only when IPC failed and this is the last
+    /// known snapshot. Connection state alone cannot indicate its freshness.
+    #[serde(default)]
+    pub service_unavailable: bool,
     /// Only populated in the response to an invitation request, never cached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invitation_result: Option<InvitationResult>,
@@ -474,6 +514,15 @@ pub struct ClientSnapshot {
     pub state: String,
     #[serde(default)]
     pub connection_waiting_cleanup: bool,
+    /// Local cleanup failed and may be retried. This is different from a
+    /// pending enrollment waiting on the old node's cleanup confirmation.
+    #[serde(default)]
+    pub cleanup_pending: bool,
+    /// Connection outcomes are independent from transient command feedback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_warning: Option<String>,
     pub authenticated: bool,
     pub user_id: Option<String>,
     pub username: Option<String>,

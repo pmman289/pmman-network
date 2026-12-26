@@ -1,93 +1,88 @@
-# 公网主控部署环境
+# 公网主控、HTTPS 和验收边界
 
-后续主控和节点开发测试部署到 `ssh txgz`，目录 `/opt/pmman-network-dev`。
-构建尽量在本地完成：Windows 使用 MSVC，Linux 主控/节点在本地 WSL 构建静态 musl 产物。
-远端只部署和运行，真实网络验收使用 Windows 本地客户端直连公网。
+本项目的公网部署目标为 `ssh txgz` 上的 `/opt/pmman-network-dev`，主控地址为 `https://network.pmman.tech`。这是运维约定，不能据此推断当前在线版本或可用性。只有获得部署授权并完成备份后才能执行[正式发布](RELEASES.md)。Linux 编译、镜像构建和隔离演练均在本地 `ssh wsl` 完成。
 
-## 入口与隔离
+## 网络边界
 
-| 组件 | 公网入口 | 本机监听 / WireGuard |
+| 用途 | 对外访问 | 内部目的地 |
 | --- | --- | --- |
-| 主控与管理页 | `https://network.pmman.tech/admin` | `127.0.0.1:8787` |
-| 节点 | 当前状态 |
-| --- | --- |
-| 节点资源 | 由主控保存，管理员创建节点后生成部署脚本 |
-| 生产节点 | 默认无节点；不自动生成、不自动覆盖 |
+| 管理、注册、身份、配置、心跳、资源和更新 | 主控 HTTPS 443，保留 `/admin/`、`/register`、`/v1/`、`/healthz`、`/livez` | 同机 nginx → `127.0.0.1:8787` → Compose `master:8787` |
+| PostgreSQL | 不开放公网端口 | Compose 内 `postgres:5432`，宿主机回环 `127.0.0.1:55432` 用于迁移 |
+| 节点 | WireGuard UDP、独立 UDP 探测，按接入入口设置允许 ICMP，按需开放转发端口 | 独立 Linux 主机，出站访问主控 HTTPS，使用绑定节点 ID 的凭据 |
+| 隧道内 DNS 与业务 | 仅对已授权的隧道和内部网络开放 | 节点网关 UDP/TCP 53 及实际业务服务 |
 
-节点不提供 HTTP/HTTPS 服务；原节点 8444/8445 入口及 18090/18091 监听已移除。节点二进制由主控
-资源目录通过节点凭据提供 HTTPS 下载，更新由节点主动拉取并重启，不需要 SSH 或节点 HTTP API。
-客户端只向主控获取信息、申请配置和撤销连接；节点每秒主动同步主控，主控等待安装确认后才返回配置。
-自动选择通过三次随机 nonce 的 UDP 探测取中位 RTT，失败节点不会作为自动候选。
+表中为生产默认端口。使用其他监听端口时以部署目录的实际绑定为准。本地独立初始化默认使用 18787 和 55444。主控不管理宿主机现有 WireGuard、BIRD、路由、DNS 和网站。节点没有 HTTP 管理端口，不能转发用户 Bearer 到节点，不能通过主控或节点 HTTP 延迟选择入口。
 
-生产主控不管理任何预置节点，不改动现有 WireGuard 接口、BIRD 或网站服务。
-管理员从主控创建节点后，节点自行向主控注册，客户端才会看到该节点。
-主控通过运维手动配置的 nginx HTTPS 反代发布；主控进程自身仅监听 txgz 的 `127.0.0.1:8787`，公网地址为 `https://network.pmman.tech`。
+## HTTPS 反代
 
-nginx 反代的核心配置如下，证书路径按实际环境替换：
+先为项目域名配置 DNS 和可信证书，检查 IPv4 及已发布的 IPv6 记录都能到达正确主机。仅新增经授权的项目专属虚拟主机，保留现有站点。下面示例适用于 nginx 在宿主机直接接收公网 TLS 的情况。替换证书路径，核对上游端口。请求路径必须原样转发，禁止把 API 转到静态网页或重定向到其他源。
 
 ```nginx
 server {
     listen 443 ssl;
     server_name network.pmman.tech;
-    ssl_certificate /path/to/fullchain.pem;
+    ssl_certificate     /path/to/fullchain.pem;
     ssl_certificate_key /path/to/privkey.pem;
+
+    client_max_body_size 65m;
+    client_body_timeout 130s;
+    access_log off;
     location / {
         proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-Proto https;
-        proxy_read_timeout 30s;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For "";
+        proxy_set_header Forwarded "";
+        proxy_connect_timeout 5s;
+        proxy_send_timeout 130s;
+        proxy_read_timeout 130s;
+        proxy_cache off;
     }
 }
 ```
 
-管理控制台已重写为独立 Vue 3 / Element Plus 应用：概览、用户管理、节点管理、
-设备租约和地址池配置分别使用独立路由页面，支持搜索分页、校验弹窗、操作确认和窄屏导航。
-开发约定见 `docs/ADMIN-DEVELOPMENT.md`。后台资源在本地构建后嵌入 Rust 主控，远端无需前端工具链。
+若已公布 AAAA 记录，按现有监听布局增加 IPv6 TLS 监听。核对请求头、响应中的 `X-PMMAN-*` 摘要头及上传请求未被中间层删除。不要记录认证头、请求体、邀请链接或带敏感参数的完整 URL。示例关闭该站点访问日志，保留主控的结构化路由统计。按主机的变更流程先执行 `nginx -t`，通过后再由授权管理员重载。证书路径和重载操作不由发布器管理。
 
-节点管理新增「接入节点」入口，可创建绑定 ID 的一次性展示凭据、下载一键部署脚本和 systemd 环境配置，
-并取消未使用的待接入记录。接入记录与管理员节点配置在主控重启后保留；旧 token 白名单已被替代。
-地址池排除网络、广播和网关地址，默认 `/24` 的客户端容量为 253。详见 `docs/NODE-ONBOARDING.md`。
+客户端更新包上限 64 MiB、Geosite 32 MiB，上传请求体上限 65 MiB，包含 multipart 开销。节点注册、心跳和管理端节点配置上限 16 MiB，诊断上限 768 KiB。主控接收发布或分类上传正文的时限为 120 秒，常规 POST 为 20 秒。代理 413、超时或中断时先核实当前生效清单和业务记录，避免重复提交。
 
-## 部署和客户端
+## 信任代理来源
 
-```powershell
-& .\scripts\deploy-txgz.ps1 -Version 0.3.0
-& .\scripts\build-client.ps1
-& .\scripts\prepare-standalone.ps1
+登录和注册按源地址限流。主控默认以 TCP 对端为准。只有当对端精确命中 `PMMAN_TRUSTED_PROXY_IPS`，且请求**恰有一个有效的 `X-Real-IP`** 时，才采用该地址。缺失、重复或无效都会回退到 TCP 对端。主控不解析 `X-Forwarded-For`。
+
+1. 保持默认空列表，先确认仅受信代理可访问主控。宿主机回环端口可能经 Docker 转换为桥接网关地址，不能假定主控看到 `127.0.0.1`。在受控终端持续访问 HTTPS 健康页，同时从容器网络命名空间核对实际 TCP 对端。以下命令在生产部署目录用 root 执行，要求宿主机提供 `nsenter` 和 `ss`。
+
+   ```bash
+   MASTER_ID=$(docker compose --env-file .env -f docker-compose.yml ps -q master)
+   PID=$(docker inspect -f '{{.State.Pid}}' "$MASTER_ID")
+   test "$PID" -gt 0 && nsenter --target "$PID" --net ss -nt state established '( sport = :8787 )'
+   ```
+
+2. 流量短暂时可能观察不到已建立连接。只信任能确认身份、受访问控制且会覆盖该请求头的最后一跳。若同一 NAT 地址也能代表不受信调用者，保留空值并先解决访问隔离。多层代理需要在边缘先按可信上游范围识别真实来源，再由最后一跳覆盖 `X-Real-IP`。不要直接采用浏览器送来的转发头。
+3. 用受控编辑器在私有 `.env` 中更新唯一的 `PMMAN_TRUSTED_PROXY_IPS`，填逗号分隔的单个 IPv4/IPv6 地址，不支持 CIDR、域名和端口。检查文件权限，勿输出整个配置。只重启原容器不会刷新环境。获准停写后执行下列命令重建主控，随后复查健康、登录、节点重新上线和连接恢复。此操作会清除主控内存会话。
+
+   ```bash
+   docker compose --env-file .env -f docker-compose.yml config --quiet
+   docker compose --env-file .env -f docker-compose.yml up -d \
+     --no-deps --pull never --force-recreate --wait --wait-timeout 120 master
+   ```
+
+登录每 60 秒每 IP 最多 30 次、进程共 300 次，注册分别为 10 次和 120 次。超限返回 429 和 `Retry-After: 60`。多个用户同时被限流时检查代理来源和地址归并。不要通过信任任意来访者消除限流。
+
+## 复验和排障
+
+从授权的外部网络检查，不使用 `-k` 或回环中继。对 HTTPS 证书链、域名、状态和版本逐项留证。
+
+```bash
+BASE=https://network.pmman.tech
+curl -fsS -w '\n' "$BASE/livez"
+curl -fsS -w '\n' "$BASE/healthz"
+curl -fsS -w '\n' "$BASE/v1/version"
+curl -fsS -o /dev/null -w '%{http_code}\n' "$BASE/admin/"
+curl -fsS -o /dev/null -w '%{http_code}\n' "$BASE/register"
 ```
 
-双击 `artifacts/standalone/pmman-client.exe`。程序旁的 `pmman-client.json` 指向公网主控，
-可通过修改 `control_plane` 切换环境。显式设置 `PMMAN_CONTROL_PLANE` 时优先使用环境变量。
-配置文件损坏时客户端报错，不会悄悄切回 localhost。
-
-公网部署只生成随机初始管理员密码，不创建测试用户或预置节点。管理员首次登录必须修改密码；节点令牌仅在主控创建节点时一次性展示。
-节点主动向 HTTPS 主控注册，使用绑定节点 ID 的凭据。接入记录、节点配置和账户记录持久化，会话仍需重新登录。
-
-## 自动验收
-
-关闭普通客户端和后台服务，再运行：
-
-```powershell
-& .\scripts\verify-txgz.ps1
-```
-
-脚本使用正常 Windows UAC 提权，调用实际客户端后台服务，仅通过 HTTPS 主控申请配置，以 UDP 探测选择节点，通过 WireGuard
-安装/握手建立连接。验证自动最低延迟、手动 A/B、双栈网关 HTTP、回程主机路由、分流/全局模式、
-网关 DNS、IPv4 HTTPS 转发、管理员远程撤销，以及断开后的 Windows 服务和远端 peer/路由清理。
-结果保存在 `artifacts/verify-txgz.log`，旧日志按时间归档。`-RevokeOnly` 可单独补验管理员撤销，
-写入 `artifacts/verify-txgz-revoke.log`。SSH 只读状态检查关闭标准输入、限制每次进程等待为 20 秒，
-超时最多重试两次；任何网络断言失败仍会终止验收。这是后台连接流程验收；GUI 按钮另行手动验收。
-
-## 运行和更新
-
-使用 `pmman-dev-*` systemd 服务运行并在故障后自动重启。部署脚本在本地 WSL 测试和构建
-静态 musl Linux 产物，上传二进制和部署脚本，再重启项目服务，不在远端编译。
-本地 WSL 需要 `musl-tools` 和 Rust `x86_64-unknown-linux-musl` target。
-首次远端工具链准备曾因内存不足增加项目目录下的 1 GB `build.swap`，后续构建已迁回本地。
-
-网关 `pmman-dev-gw` 提供 `10.88.0.1`、`fd88:1000::1` 的双栈 HTTP/DNS 探测，
-项目独立 NAT 表 `pmman_dev_nat` 只匹配测试地址池，不修改既有 NAT 规则。
-DNS 探测服务器依次尝试云内 DNS `183.60.83.19`、`183.60.82.98` 及 `223.5.5.5`，每个上游超时 2 秒，
-用于验证隧道 DNS 的实际可达性。验收 SSH 固定公网 IPv4，并沿用原域名主机密钥校验，避免全局 DNS 改变后阻塞诊断。
-分流前缀是验收夹具，尚未接入完整生产境外前缀表。
-双栈隧道访问和 IPv4 公网转发分别验收；尚未验收 IPv6 公网出口。
+- 两个探针均应返回 `ok`，管理与注册页面应为 200。`/livez` 正常但 `/healthz` 为 503 时优先检查数据库。回环健康而公网出现 502 时检查上游端口、TLS、代理策略和容器状态。
+- 用[服务端复验](RELEASES.md)检查容器健康、模板和节点资源摘要。完成管理员首次改密后，可通过已认证的 `GET /v1/admin/metrics` 查看运行时间、请求数、进行中请求、4xx/5xx、限流、累计延迟、数据库状态及 schema 版本。计数器随主控重启归零，不代表历史可用率。
+- 按[节点接入](NODE-ONBOARDING.md)和[隧道验收](DEMO.md)分别验证真实节点、UDP/ICMP、WireGuard、双栈业务和撤销。旧实验探针、历史两节点脚本、本地容器和浏览器检查均无法单独证明公网连通。将版本、测试时段和未覆盖项以脱敏形式写入[进度记录](PROGRESS.md)。

@@ -1,4 +1,4 @@
-import { get, post } from './client';
+import { get, post, userRequest, type UserTarget } from './client';
 import type {
   Invitation,
   InvitationPage,
@@ -29,11 +29,8 @@ export const invitationApi = {
   edit: (id: string, data: { note: string; expires_at: string | null; grant?: InvitationGrant }) =>
     post<Invitation>(`/admin/invitations/${encodeURIComponent(id)}`, data),
   revoke: (id: string) => post(`/admin/invitations/${encodeURIComponent(id)}/revoke`),
-  policy: (username: string) =>
-    get<InvitationPolicyView>(`/admin/users/${encodeURIComponent(username)}/invitation-policy`),
-  savePolicy: (username: string, data: InvitationPolicy) =>
-    post<InvitationPolicyView>(
-      `/admin/users/${encodeURIComponent(username)}/invitation-policy`,
-      data,
-    ),
+  policy: (user: UserTarget) =>
+    userRequest<InvitationPolicyView>(user, 'get', '/invitation-policy'),
+  savePolicy: (user: UserTarget, data: InvitationPolicy) =>
+    userRequest<InvitationPolicyView>(user, 'post', '/invitation-policy', data),
 };

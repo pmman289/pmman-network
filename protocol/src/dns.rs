@@ -1,5 +1,6 @@
 //! Bounded DNS forwarding shared by the node and Windows session resolver.
 use serde::{Deserialize, Serialize};
+pub type CompiledGroups = (Vec<SocketAddr>, Vec<(String, Vec<SocketAddr>)>);
 use std::{
     collections::{HashMap, HashSet},
     io::{self, Read, Write},
@@ -109,6 +110,211 @@ pub fn normalize_suffix(value: &str) -> Result<String, String> {
     Ok(suffix)
 }
 
+/// The embedded node resolver supports exactly two upstream groups. Compile
+/// this policy on both sides of the heartbeat before accepting a change.
+#[derive(Debug)]
+pub struct NodePolicy {
+    pub listen: Vec<SocketAddr>,
+    pub domestic_upstreams: Vec<String>,
+    pub foreign_upstreams: Vec<String>,
+    pub domestic_rules: Vec<String>,
+    pub foreign_rules: Vec<String>,
+    pub default_group: &'static str,
+}
+
+fn group_endpoints(values: &[String]) -> Result<Vec<SocketAddr>, String> {
+    if values.len() > 4 {
+        return Err("每组 DNS 上游最多 4 个地址".into());
+    }
+    let mut endpoints = values
+        .iter()
+        .map(|value| {
+            let addr = endpoint(value)?;
+            // Go's netip.Unmap treats IPv4-mapped IPv6 as IPv4.
+            let ip = addr.ip().to_canonical();
+            if ip.is_unspecified() || ip.is_multicast() {
+                return Err("DNS 上游地址无效".into());
+            }
+            Ok(SocketAddr::new(ip, addr.port()))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    // Ordering and the spelling of :53 are irrelevant. Keep multiplicity so
+    // [a, a] cannot masquerade as the complete group [a, b].
+    endpoints.sort_unstable();
+    Ok(endpoints)
+}
+
+#[derive(Clone, Copy)]
+enum RuleGroup {
+    Domestic,
+    Foreign,
+}
+
+struct NodeGroups<'a> {
+    domestic: &'a [String],
+    foreign: &'a [String],
+    rules: Vec<RuleGroup>,
+}
+
+fn node_groups(network: &crate::NodeNetworkConfig) -> Result<NodeGroups<'_>, String> {
+    let fallback = &network.pmmandns_upstreams;
+    let domestic = if network.pmmandns_domestic_upstreams.is_empty() {
+        fallback
+    } else {
+        &network.pmmandns_domestic_upstreams
+    };
+    let foreign = if network.pmmandns_foreign_upstreams.is_empty() {
+        fallback
+    } else {
+        &network.pmmandns_foreign_upstreams
+    };
+    let domestic_addresses = group_endpoints(domestic)?;
+    let foreign_addresses = group_endpoints(foreign)?;
+    let mut rules = Vec::with_capacity(network.pmmandns_rules.len());
+    for rule in &network.pmmandns_rules {
+        let upstreams = group_endpoints(&rule.upstreams)?;
+        let matches_domestic = !upstreams.is_empty() && upstreams == domestic_addresses;
+        let matches_foreign = !upstreams.is_empty() && upstreams == foreign_addresses;
+        // Identical endpoints can still have different A/AAAA behavior. Keep
+        // the old node's literal match when the spelling distinguishes them.
+        let literal = |group: &[String]| rule.upstreams.iter().all(|ip| group.contains(ip));
+        rules.push(match (matches_domestic, matches_foreign) {
+            (true, true) if literal(foreign) && !literal(domestic) => RuleGroup::Foreign,
+            (true, _) => RuleGroup::Domestic,
+            (_, true) => RuleGroup::Foreign,
+            _ => {
+                return Err(format!(
+                    "pmmandns 规则 {} 的上游必须与国内或国外 DNS 组的全部地址和端口一致",
+                    rule.suffix
+                ))
+            }
+        });
+    }
+    Ok(NodeGroups {
+        domestic,
+        foreign,
+        rules,
+    })
+}
+
+/// Older nodes compare literal upstream strings. Preserve their grouping
+/// even when the input rule used an equivalent IP spelling or omitted :53.
+pub fn align_node_rule_upstreams(network: &mut crate::NodeNetworkConfig) -> Result<(), String> {
+    if network.pmmandns_rules.is_empty() {
+        return Ok(());
+    }
+    let groups = node_groups(network)?;
+    let domestic = groups.domestic.to_vec();
+    let foreign = groups.foreign.to_vec();
+    let rules = groups.rules;
+    for (rule, group) in network.pmmandns_rules.iter_mut().zip(rules) {
+        rule.upstreams.clone_from(match group {
+            RuleGroup::Domestic => &domestic,
+            RuleGroup::Foreign => &foreign,
+        });
+    }
+    Ok(())
+}
+
+/// Call after applying the master's managed defaults. An empty listen list
+/// means all configured gateways. Explicit external resolvers stay external.
+pub fn node_policy(network: &crate::NodeNetworkConfig) -> Result<Option<NodePolicy>, String> {
+    network.validate_managed_dns()?;
+    let mut listen = Vec::new();
+    let mut listeners = HashSet::new();
+    for value in &network.dns_servers {
+        let ip = value.parse::<IpAddr>().map_err(|_| "节点 DNS 地址无效")?;
+        let addr = SocketAddr::new(ip, 53);
+        if listeners.insert(addr) {
+            listen.push(addr);
+        }
+    }
+    if !network.managed_dns_enabled() {
+        return Ok(None);
+    }
+    let gateways = [
+        network.gateway_ipv4.as_deref(),
+        network.gateway_ipv6.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|cidr| cidr.split('/').next()?.parse::<IpAddr>().ok())
+    .collect::<Vec<_>>();
+    if gateways.is_empty() || listen.iter().any(|addr| !gateways.contains(&addr.ip())) {
+        return Err("pmmandns 监听地址必须是节点 WireGuard 网关地址".into());
+    }
+    if listen.is_empty() {
+        listen.extend(gateways.iter().map(|ip| SocketAddr::new(*ip, 53)));
+    }
+    for group in [
+        &network.pmmandns_upstreams,
+        &network.pmmandns_domestic_upstreams,
+        &network.pmmandns_foreign_upstreams,
+    ] {
+        for upstream in group_endpoints(group)? {
+            if gateways.iter().any(|ip| ip.to_canonical() == upstream.ip()) {
+                return Err("pmmandns 上游不能指向本节点的网关地址，即使端口不同".into());
+            }
+        }
+    }
+    if network.pmmandns_geosite_enabled
+        && (network.pmmandns_domestic_upstreams.is_empty()
+            || network.pmmandns_foreign_upstreams.is_empty())
+    {
+        return Err("启用 geosite 必须配置国内和国外两组上游 DNS".into());
+    }
+    if network.pmmandns_domestic_rules.len() + network.pmmandns_foreign_rules.len() > 50_000 {
+        return Err("pmmandns 国内外域名规则最多 50000 条".into());
+    }
+    let default_group = match network
+        .pmmandns_default_group
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "foreign" => "foreign",
+        "domestic" => "domestic",
+        other => return Err(format!("pmmandns 默认分组无效：{other}")),
+    };
+    let groups = node_groups(network)?;
+    let mut seen = HashSet::new();
+    let mut add = |rules: &mut Vec<String>, value: &str| -> Result<(), String> {
+        let suffix = normalize_suffix(value)?;
+        if !seen.insert(suffix.clone()) {
+            return Err(format!("pmmandns 分流规则重复：{suffix}"));
+        }
+        rules.push(suffix);
+        Ok(())
+    };
+    let mut domestic_rules = Vec::new();
+    let mut foreign_rules = Vec::new();
+    for (lines, rules) in [
+        (&network.pmmandns_domestic_rules, &mut domestic_rules),
+        (&network.pmmandns_foreign_rules, &mut foreign_rules),
+    ] {
+        for line in lines {
+            if !line.trim().is_empty() && !line.trim().starts_with('#') {
+                add(rules, line)?;
+            }
+        }
+    }
+    for (rule, group) in network.pmmandns_rules.iter().zip(groups.rules) {
+        let rules = match group {
+            RuleGroup::Domestic => &mut domestic_rules,
+            RuleGroup::Foreign => &mut foreign_rules,
+        };
+        add(rules, &rule.suffix)?;
+    }
+    Ok(Some(NodePolicy {
+        listen,
+        domestic_upstreams: groups.domestic.to_vec(),
+        foreign_upstreams: groups.foreign.to_vec(),
+        domestic_rules,
+        foreign_rules,
+        default_group,
+    }))
+}
+
 /// Compile the mrouter-compatible resolver groups into the runtime policy.
 /// `pmmandns_upstreams` remains the legacy default and takes precedence when
 /// present, so existing node configurations keep their behavior.
@@ -120,7 +326,7 @@ pub fn compile_groups(
     foreign_rules: &[String],
     default_group: &str,
     explicit_rules: &[RouteRule],
-) -> Result<(Vec<SocketAddr>, Vec<(String, Vec<SocketAddr>)>), String> {
+) -> Result<CompiledGroups, String> {
     let parse_group = |name: &str, values: &[String]| {
         values
             .iter()
@@ -139,6 +345,7 @@ pub fn compile_groups(
         }
     };
     let mut rules = Vec::new();
+    let mut seen = HashSet::new();
     let mut add_group =
         |group: &str, lines: &[String], upstreams: &[SocketAddr]| -> Result<(), String> {
             if lines
@@ -153,7 +360,7 @@ pub fn compile_groups(
                     continue;
                 }
                 let suffix = normalize_suffix(line)?;
-                if rules.iter().any(|(current, _)| current == &suffix) {
+                if !seen.insert(suffix.clone()) {
                     return Err(format!("pmmandns 分流规则重复：{suffix}"));
                 }
                 rules.push((suffix, upstreams.to_vec()));
@@ -172,7 +379,7 @@ pub fn compile_groups(
         if upstreams.is_empty() {
             return Err(format!("DNS 分流规则 {suffix} 未配置上游 DNS"));
         }
-        if rules.iter().any(|(current, _)| current == &suffix) {
+        if !seen.insert(suffix.clone()) {
             return Err(format!("pmmandns 分流规则重复：{suffix}"));
         }
         rules.push((suffix, upstreams));
@@ -267,40 +474,43 @@ fn skip_name(packet: &[u8], mut offset: usize) -> Option<usize> {
     }
 }
 
-fn response_ttl(response: &[u8]) -> Option<Duration> {
-    if response.len() < 12 {
+/// Record TTL positions as well as the expiry of the whole answer. DNS OPT
+/// stores EDNS flags in the same slot, and signed messages cannot be rewritten.
+fn cache_lifetime(response: &[u8]) -> Option<(Duration, Vec<usize>)> {
+    let mut offset = question_end(response)?;
+    if response.len() > 4096 || (response[2] & 0x82) != 0x80 || !matches!(response[3] & 15, 0 | 3) {
         return None;
     }
-    let questions = u16::from_be_bytes([response[4], response[5]]) as usize;
-    let answers = u16::from_be_bytes([response[6], response[7]]) as usize;
-    let authorities = u16::from_be_bytes([response[8], response[9]]) as usize;
-    let mut offset = 12;
-    for _ in 0..questions {
-        offset = skip_name(response, offset)?.checked_add(4)?;
-        if offset > response.len() {
+    let count = |at| usize::from(u16::from_be_bytes([response[at], response[at + 1]]));
+    let answers = count(6);
+    let mut minimum = 300u32;
+    let mut positions = Vec::new();
+    for _ in 0..answers + count(8) + count(10) {
+        let head = skip_name(response, offset)?;
+        let (kind, end) = resource_end(response, offset)?;
+        offset = end;
+        if kind == 41 {
+            continue;
+        }
+        if matches!(kind, 24 | 250) {
             return None;
         }
-    }
-    let mut minimum = u32::MAX;
-    for _ in 0..(answers + authorities) {
-        offset = skip_name(response, offset)?;
-        if offset.checked_add(10)? > response.len() {
-            return None;
-        }
-        let ttl = u32::from_be_bytes([
-            response[offset + 4],
-            response[offset + 5],
-            response[offset + 6],
-            response[offset + 7],
-        ]);
-        let length = u16::from_be_bytes([response[offset + 8], response[offset + 9]]) as usize;
-        offset = offset.checked_add(10 + length)?;
-        if offset > response.len() {
-            return None;
-        }
+        let at = head + 4;
+        let ttl = u32::from_be_bytes(response.get(at..at + 4)?.try_into().ok()?);
         minimum = minimum.min(ttl);
+        positions.push(at);
+        if kind == 6 && (answers == 0 || response[3] & 15 == 3) {
+            if end < head + 30 {
+                return None;
+            }
+            let soa_minimum = u32::from_be_bytes(response.get(end - 4..end)?.try_into().ok()?);
+            minimum = minimum.min(soa_minimum);
+        }
     }
-    (minimum != u32::MAX).then(|| Duration::from_secs(u64::from(minimum.min(300))))
+    if minimum == 0 || positions.is_empty() || offset != response.len() {
+        return None;
+    }
+    Some((Duration::from_secs(u64::from(minimum)), positions))
 }
 
 fn query_upstream(query: &[u8], upstream: SocketAddr, deadline: Instant) -> Option<Vec<u8>> {
@@ -396,6 +606,23 @@ fn query_group(query: &[u8], servers: &[SocketAddr], deadline: Instant) -> Optio
 struct CacheEntry {
     response: Vec<u8>,
     expires: Instant,
+    ttl_offsets: Vec<usize>,
+}
+
+impl CacheEntry {
+    fn answer(&self, now: Instant, query: &[u8]) -> Option<Vec<u8>> {
+        let remaining = self.expires.checked_duration_since(now)?;
+        if remaining.is_zero() || query.len() < 2 {
+            return None;
+        }
+        let mut result = self.response.clone();
+        result[..2].copy_from_slice(&query[..2]);
+        let seconds = remaining.as_secs() as u32 + u32::from(remaining.subsec_nanos() > 0);
+        for offset in &self.ttl_offsets {
+            result[*offset..*offset + 4].copy_from_slice(&seconds.to_be_bytes());
+        }
+        Some(result)
+    }
 }
 
 #[derive(Default)]
@@ -413,28 +640,39 @@ fn cache_key(query: &[u8]) -> Vec<u8> {
 
 fn resolve_cached(query: &[u8], policy: &Policy, cache: &ResolverCache) -> Vec<u8> {
     let key = cache_key(query);
-    if let Some(entry) = cache.entries.lock().unwrap().get(&key) {
-        if entry.expires > Instant::now() {
-            let mut response = entry.response.clone();
-            response[..2].copy_from_slice(&query[..2]);
-            return response;
-        }
+    if let Some(response) = cache
+        .entries
+        .lock()
+        .unwrap()
+        .get(&key)
+        .and_then(|entry| entry.answer(Instant::now(), query))
+    {
+        return response;
     }
-    let response = resolve(query, policy);
-    if response_ttl(&response).is_some() {
-        let ttl = response_ttl(&response).unwrap_or_default();
+    let response = resolve_with_rules(query, policy, true);
+    if let Some((ttl, ttl_offsets)) = cache_lifetime(&response) {
         let mut stored = response.clone();
         stored[..2].fill(0);
+        let now = Instant::now();
         let mut entries = cache.entries.lock().unwrap();
-        entries.retain(|_, entry| entry.expires > Instant::now());
         if entries.len() >= 2048 {
-            entries.clear();
+            entries.retain(|_, entry| entry.expires > now);
+            if entries.len() >= 2048 {
+                if let Some(oldest) = entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.expires)
+                    .map(|(key, _)| key.clone())
+                {
+                    entries.remove(&oldest);
+                }
+            }
         }
         entries.insert(
             key,
             CacheEntry {
                 response: stored,
-                expires: Instant::now() + ttl,
+                expires: now + ttl,
+                ttl_offsets,
             },
         );
     }
@@ -442,18 +680,48 @@ fn resolve_cached(query: &[u8], policy: &Policy, cache: &ResolverCache) -> Vec<u
 }
 
 pub fn resolve(query: &[u8], policy: &Policy) -> Vec<u8> {
+    resolve_with_rules(query, policy, false)
+}
+
+fn explicit_servers<'a>(
+    policy: &'a Policy,
+    name: &str,
+    sorted: bool,
+) -> Option<&'a Vec<SocketAddr>> {
+    if sorted {
+        // Listeners order rules only once. Walk complete labels from longest
+        // to shortest, without allocating a dotted suffix for every rule.
+        let mut candidate = name;
+        loop {
+            if let Ok(position) = policy
+                .rules
+                .binary_search_by(|(s, _)| s.as_str().cmp(candidate))
+            {
+                return Some(&policy.rules[position].1);
+            }
+            candidate = candidate.split_once('.')?.1;
+        }
+    }
+    // The standalone public resolver also accepts an unsorted policy.
+    policy
+        .rules
+        .iter()
+        .filter(|(suffix, _)| {
+            name.strip_suffix(suffix.as_str())
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+        })
+        .max_by_key(|(suffix, _)| suffix.len())
+        .map(|(_, servers)| servers)
+}
+
+fn resolve_with_rules(query: &[u8], policy: &Policy, sorted: bool) -> Vec<u8> {
     if question_end(query).is_none() || query[2] & 0xf8 != 0 || query.len() > 4096 {
         return failure(query);
     }
     let deadline = Instant::now() + RESOLUTION_DEADLINE;
     let selected = query_name(query).and_then(|name| {
         // Explicit rules are authoritative and use longest-suffix matching.
-        if let Some((_, upstreams)) = policy
-            .rules
-            .iter()
-            .filter(|(suffix, _)| name == *suffix || name.ends_with(&format!(".{suffix}")))
-            .max_by_key(|(suffix, _)| suffix.len())
-        {
+        if let Some(upstreams) = explicit_servers(policy, &name, sorted) {
             return Some(upstreams);
         }
         // geosite categories contain full domains, root domains, keywords and
@@ -469,11 +737,11 @@ pub fn resolve(query: &[u8], policy: &Policy) -> Vec<u8> {
     // domestic names do not leak IPv6 answers from the foreign default group.
     // Fall back only when that selected group has no usable response at all.
     if let Some(upstreams) = selected {
-        let servers = upstreams.iter().copied().collect::<Vec<_>>();
+        let servers = upstreams.as_slice();
         if !policy.domestic_upstreams.is_empty() && *upstreams == policy.domestic_upstreams {
-            return resolve_domestic(query, &servers, deadline);
+            return resolve_domestic(query, servers, deadline);
         }
-        if let Some(response) = query_group(query, &servers, deadline) {
+        if let Some(response) = query_group(query, servers, deadline) {
             return response;
         }
     }
@@ -493,8 +761,11 @@ fn resolve_domestic(query: &[u8], servers: &[SocketAddr], deadline: Instant) -> 
     let Some(end) = question_end(query) else {
         return failure(query);
     };
-    if end < 4 {
-        return failure(query);
+    let requested_type = u16::from_be_bytes([query[end - 4], query[end - 3]]);
+    if !matches!(requested_type, 1 | 28) {
+        // MX, TXT, HTTPS, SRV and other records are never address-family
+        // probes. Forward the original question only inside its own group.
+        return query_group(query, servers, deadline).unwrap_or_else(|| failure(query));
     }
     let mut a_query = query.to_vec();
     let mut aaaa_query = query.to_vec();
@@ -526,60 +797,45 @@ fn resolve_domestic(query: &[u8], servers: &[SocketAddr], deadline: Instant) -> 
             aaaa_response = response;
         }
     }
-    let requested_type = u16::from_be_bytes([query[end - 4], query[end - 3]]);
-    let a_has_answer = a_response.as_deref().is_some_and(has_answer);
-    let aaaa_has_answer = aaaa_response.as_deref().is_some_and(has_answer);
-    let chosen = match requested_type {
-        1 => a_response.as_deref().or(aaaa_response.as_deref()),
-        28 if a_has_answer => a_response.as_deref(),
-        28 => aaaa_response.as_deref().or(a_response.as_deref()),
-        _ => a_response.as_deref().or(aaaa_response.as_deref()),
-    };
-    let Some(response) = chosen else {
-        return failure(query);
-    };
-    let output_type = if requested_type == 28 && a_has_answer {
-        28
-    } else if requested_type == 1 {
-        1
-    } else if aaaa_has_answer {
-        28
-    } else {
-        requested_type
-    };
-    filter_response(response, query, output_type)
+    choose_domestic(query, requested_type, a_response, aaaa_response)
 }
 
-fn filter_response(response: &[u8], query: &[u8], qtype: u16) -> Vec<u8> {
-    let Some(response_end) = question_end(response) else {
-        return failure(query);
+fn has_terminal(response: &[u8], kind: u16) -> bool {
+    let Some(mut cursor) = question_end(response) else {
+        return false;
     };
-    let Some(query_end) = question_end(query) else {
-        return failure(query);
-    };
-    let mut output = response[..response_end].to_vec();
-    output[..2].copy_from_slice(&query[..2]);
-    output[query_end - 4..query_end - 2].copy_from_slice(&qtype.to_be_bytes());
-    output[6..8].copy_from_slice(&0u16.to_be_bytes());
-    output[8..10].copy_from_slice(&0u16.to_be_bytes());
-    output[10..12].copy_from_slice(&0u16.to_be_bytes());
-    let answer_count = u16::from_be_bytes([response[6], response[7]]);
-    let mut offset = response_end;
-    let mut answers = Vec::new();
-    for _ in 0..answer_count {
-        let Some((record_type, end)) = resource_end(response, offset) else {
-            return failure(query);
+    if response[3] & 15 != 0 {
+        return false;
+    }
+    for _ in 0..u16::from_be_bytes([response[6], response[7]]) {
+        let Some((ty, end)) = resource_end(response, cursor) else {
+            return false;
         };
-        if record_type == 5 || record_type == qtype {
-            answers.push(response[offset..end].to_vec());
+        if ty == kind {
+            return true;
         }
-        offset = end;
+        cursor = end;
     }
-    output[6..8].copy_from_slice(&(answers.len() as u16).to_be_bytes());
-    for answer in answers {
-        output.extend_from_slice(&answer);
+    false
+}
+
+fn choose_domestic(query: &[u8], kind: u16, a: Option<Vec<u8>>, aaaa: Option<Vec<u8>>) -> Vec<u8> {
+    let answer = if kind == 1 { a.as_ref() } else { aaaa.as_ref() };
+    // A missing transport response is different from a negative answer.
+    // Never return one family's SOA/NXDOMAIN for a failed sibling request.
+    let Some(answer) = answer else {
+        return failure(query);
+    };
+    if kind == 28 && a.as_deref().is_some_and(|m| has_terminal(m, 1)) {
+        // Produce an unsigned, non-authoritative NODATA response. Copying a
+        // subset of wire-format RRs would invalidate compressed name offsets.
+        let mut empty = failure(query);
+        empty[3] = 0x80;
+        return empty;
     }
-    output
+    // Preserve the original question, CNAME chain, compression offsets, SOA,
+    // and EDNS records of the selected family.
+    answer.clone()
 }
 
 fn resource_end(packet: &[u8], start: usize) -> Option<(u16, usize)> {
@@ -613,7 +869,11 @@ pub struct Forwarder {
 }
 
 impl Forwarder {
-    pub fn start(addresses: &[SocketAddr], policy: Policy) -> Result<Self, String> {
+    pub fn start(addresses: &[SocketAddr], mut policy: Policy) -> Result<Self, String> {
+        policy.rules.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        if policy.rules.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err("DNS 分流规则重复".into());
+        }
         let policy = Arc::new(RwLock::new(policy));
         let stop = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicUsize::new(0));
@@ -638,8 +898,7 @@ impl Forwarder {
                     let Ok((length, source)) = udp.recv_from(&mut buffer) else {
                         continue;
                     };
-                    let current = p.read().unwrap().clone();
-                    if !permitted(&current, source.ip()) || length > 4096 {
+                    if !permitted(&p.read().unwrap(), source.ip()) || length > 4096 {
                         continue;
                     }
                     if a.fetch_add(1, Ordering::AcqRel) >= 32 {
@@ -648,10 +907,14 @@ impl Forwarder {
                         continue;
                     }
                     let (socket, count, query) =
-                        (udp.clone(), a.clone(), buffer[..length].to_vec());
+                        (Arc::downgrade(&udp), a.clone(), buffer[..length].to_vec());
                     let cache = c.clone();
+                    let current = p.clone();
                     thread::spawn(move || {
-                        let _ = socket.send_to(&resolve_cached(&query, &current, &cache), source);
+                        let response = resolve_cached(&query, &current.read().unwrap(), &cache);
+                        if let Some(socket) = socket.upgrade() {
+                            let _ = socket.send_to(&response, source);
+                        }
                         count.fetch_sub(1, Ordering::AcqRel);
                     });
                 }
@@ -663,8 +926,7 @@ impl Forwarder {
                         thread::sleep(Duration::from_millis(50));
                         continue;
                     };
-                    let current = p.read().unwrap().clone();
-                    if !permitted(&current, source.ip()) {
+                    if !permitted(&p.read().unwrap(), source.ip()) {
                         continue;
                     }
                     if a.fetch_add(1, Ordering::AcqRel) >= 32 {
@@ -672,6 +934,7 @@ impl Forwarder {
                         continue;
                     }
                     let count = a.clone();
+                    let current = p.clone();
                     let cache = c.clone();
                     thread::spawn(move || {
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -682,7 +945,8 @@ impl Forwarder {
                             if (12..=4096).contains(&length) {
                                 let mut query = vec![0; length];
                                 if stream.read_exact(&mut query).is_ok() {
-                                    let response = resolve_cached(&query, &current, &cache);
+                                    let response =
+                                        resolve_cached(&query, &current.read().unwrap(), &cache);
                                     let _ =
                                         stream.write_all(&(response.len() as u16).to_be_bytes());
                                     let _ = stream.write_all(&response);
@@ -721,6 +985,36 @@ impl Drop for Forwarder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sorted_listener_and_unsorted_standalone_policy_match_whole_labels() {
+        let primary = vec!["192.0.2.1:53".parse().unwrap()];
+        let specific = vec!["192.0.2.2:53".parse().unwrap()];
+        let mut policy = Policy {
+            rules: vec![
+                ("example.test".into(), primary.clone()),
+                ("a.example.test".into(), specific.clone()),
+            ],
+            ..Default::default()
+        };
+        for sorted in [false, true] {
+            if sorted {
+                policy.rules.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            }
+            assert_eq!(
+                explicit_servers(&policy, "example.test", sorted),
+                Some(&primary)
+            );
+            assert_eq!(
+                explicit_servers(&policy, "www.a.example.test", sorted),
+                Some(&specific)
+            );
+            assert_eq!(
+                explicit_servers(&policy, "nota.example.test", sorted),
+                Some(&primary)
+            );
+            assert_eq!(explicit_servers(&policy, "notexample.test", sorted), None);
+        }
+    }
     fn query() -> Vec<u8> {
         let mut packet = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
         packet.extend_from_slice(b"\x03www\x07example\x03com\x00\x00\x01\x00\x01");
@@ -800,6 +1094,84 @@ mod tests {
             }),
         )
     }
+    #[test]
+    fn classified_non_address_records_retain_the_question_and_group() {
+        for kind in [15u16, 16, 33, 65] {
+            let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+            server
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let addr = server.local_addr().unwrap();
+            let mut packet = query();
+            let end = packet.len();
+            packet[end - 4..end - 2].copy_from_slice(&kind.to_be_bytes());
+            let worker = thread::spawn(move || {
+                let mut bytes = [0; 4096];
+                let (n, peer) = server.recv_from(&mut bytes).unwrap();
+                assert_eq!(bytes[n - 4..n - 2], kind.to_be_bytes());
+                bytes[2] = 0x81;
+                bytes[3] = 0x80;
+                server.send_to(&bytes[..n], peer).unwrap();
+            });
+            let policy = Policy {
+                rules: vec![("example.com".into(), vec![addr])],
+                domestic_upstreams: vec![addr],
+                ..Default::default()
+            };
+            let got = resolve(&packet, &policy);
+            assert_eq!(got[3] & 15, 0);
+            assert_eq!(got[12..], packet[12..]);
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn family_specific_failures_and_nodata_are_distinct() {
+        let packet = query();
+        let mut nodata = packet.clone();
+        nodata[2] = 0x81;
+        nodata[3] = 0x80;
+        let failed = choose_domestic(&packet, 1, None, Some(nodata.clone()));
+        assert_eq!(failed[3] & 15, 2);
+        let mut cname = nodata.clone();
+        cname[7] = 1;
+        cname.extend_from_slice(b"\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x1e\x00\x02\xc0\x10");
+        assert!(!has_terminal(&cname, 1));
+        let mut negative = nodata.clone();
+        negative[3] = 0x83;
+        let answer = choose_domestic(&packet, 1, Some(negative.clone()), Some(nodata));
+        assert_eq!(answer, negative);
+    }
+
+    #[test]
+    fn cached_ttls_age_without_mutating_edns_flags_or_replaying_zero_ttl() {
+        let packet = query();
+        let mut msg = packet.clone();
+        msg[2] = 0x81;
+        msg[3] = 0x80;
+        msg[7] = 1;
+        msg[11] = 1;
+        msg.extend_from_slice(b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x1e\x00\x04\xc0\x00\x02\x01");
+        msg.extend_from_slice(b"\x00\x00\x29\x04\xd0\x00\x00\x80\x00\x00\x00");
+        let (ttl, positions) = cache_lifetime(&msg).unwrap();
+        let now = Instant::now();
+        let field = positions[0];
+        assert_eq!(ttl, Duration::from_secs(30));
+        let entry = CacheEntry {
+            response: msg.clone(),
+            expires: now + ttl,
+            ttl_offsets: positions,
+        };
+        let aged = entry
+            .answer(now + Duration::from_secs(12), &packet)
+            .unwrap();
+        assert_eq!(&aged[field..field + 4], &18u32.to_be_bytes());
+        assert_eq!(aged[msg.len() - 11..], msg[msg.len() - 11..]);
+        assert!(entry.answer(now + ttl, &packet).is_none());
+        msg[field..field + 4].fill(0);
+        assert!(cache_lifetime(&msg).is_none());
+    }
+
     #[test]
     fn node_negative_is_authoritative_and_preserves_original_transaction() {
         let (primary, p) = responder(false);
@@ -899,6 +1271,129 @@ mod tests {
         assert!(primary.recv(&mut [0; 64]).is_err());
         worker.join().unwrap();
     }
+    #[test]
+    fn node_resolver_requires_a_complete_group_and_aligns_legacy_spelling() {
+        let mut network = crate::NodeNetworkConfig {
+            gateway_ipv4: Some("10.88.0.1/24".into()),
+            gateway_ipv6: Some("fd88::1/64".into()),
+            dns_servers: vec!["fd88:0::1".into(), "fd88::1".into()],
+            pmmandns_domestic_upstreams: vec!["192.0.2.53".into(), "[2001:db8::53]:5353".into()],
+            pmmandns_foreign_upstreams: vec!["198.51.100.53:53".into()],
+            pmmandns_rules: vec![
+                RouteRule {
+                    suffix: "domain:.cn.example".into(),
+                    upstreams: vec!["[2001:db8:0::53]:5353".into(), "192.0.2.53:53".into()],
+                },
+                RouteRule {
+                    suffix: "global.example".into(),
+                    upstreams: vec!["198.51.100.53".into()],
+                },
+            ],
+            ..Default::default()
+        };
+        let policy = node_policy(&network).unwrap().unwrap();
+        assert_eq!(policy.listen, vec!["[fd88::1]:53".parse().unwrap()]);
+        assert_eq!(policy.domestic_rules, vec!["cn.example"]);
+        assert_eq!(policy.foreign_rules, vec!["global.example"]);
+        align_node_rule_upstreams(&mut network).unwrap();
+        assert_eq!(
+            network.pmmandns_rules[0].upstreams,
+            network.pmmandns_domestic_upstreams
+        );
+        assert_eq!(
+            network.pmmandns_rules[1].upstreams,
+            network.pmmandns_foreign_upstreams
+        );
+        for targets in [
+            vec![],
+            vec!["192.0.2.53"],
+            vec!["192.0.2.53", "192.0.2.53"],
+            vec!["192.0.2.53", "[2001:db8::53]:53"],
+            vec!["203.0.113.53"],
+        ] {
+            network.pmmandns_rules[0].upstreams = targets.into_iter().map(str::to_owned).collect();
+            assert!(node_policy(&network).is_err());
+            assert!(align_node_rule_upstreams(&mut network).is_err());
+        }
+    }
+
+    #[test]
+    fn equivalent_local_groups_keep_their_original_literal_rule_selection() {
+        let mut network = crate::NodeNetworkConfig {
+            gateway_ipv4: Some("10.88.0.1/24".into()),
+            pmmandns_domestic_upstreams: vec!["127.0.0.1:53".into(), "[::1]:5353".into()],
+            pmmandns_foreign_upstreams: vec!["127.0.0.1".into(), "[::1]:5353".into()],
+            pmmandns_rules: vec![RouteRule {
+                suffix: "global.example".into(),
+                upstreams: vec!["[::1]:5353".into(), "127.0.0.1".into()],
+            }],
+            ..Default::default()
+        };
+        align_node_rule_upstreams(&mut network).unwrap();
+        let policy = node_policy(&network).unwrap().unwrap();
+        assert_eq!(policy.foreign_rules, vec!["global.example"]);
+        assert!(policy.domestic_rules.is_empty());
+        for value in ["::ffff:0.0.0.0", "::ffff:224.0.0.1"] {
+            network.pmmandns_domestic_upstreams = vec![value.into()];
+            assert!(node_policy(&network).is_err());
+        }
+    }
+
+    #[test]
+    fn gateway_self_reference_is_invalid_on_all_ports_including_non_default_groups() {
+        let mut network = crate::NodeNetworkConfig {
+            gateway_ipv4: Some("10.88.0.1/24".into()),
+            gateway_ipv6: Some("fd88::1/64".into()),
+            dns_servers: vec!["10.88.0.1".into()],
+            pmmandns_foreign_upstreams: vec!["198.51.100.53".into()],
+            ..Default::default()
+        };
+        for value in [
+            "10.88.0.1",
+            "10.88.0.1:5353",
+            "[::ffff:10.88.0.1]:5353",
+            "[fd88:0::1]:853",
+        ] {
+            network.pmmandns_domestic_upstreams = vec![value.into()];
+            assert!(node_policy(&network).unwrap_err().contains("网关"));
+        }
+        network.pmmandns_domestic_upstreams = vec!["192.0.2.53:5353".into()];
+        assert!(node_policy(&network).unwrap().is_some());
+        network.dns_servers.push("203.0.113.53".into());
+        assert!(node_policy(&network).is_err());
+    }
+
+    #[test]
+    fn node_dns_defaults_legacy_groups_and_external_resolvers_stay_compatible() {
+        let mut network = crate::NodeNetworkConfig {
+            gateway_ipv4: Some("10.88.0.1/24".into()),
+            dns_servers: vec!["198.51.100.53".into()],
+            ..Default::default()
+        };
+        assert!(!network.apply_managed_dns_defaults());
+        assert!(node_policy(&network).unwrap().is_none());
+        network.dns_servers.clear();
+        network.pmmandns_upstreams = vec!["192.0.2.53".into()];
+        network.pmmandns_foreign_upstreams = vec!["198.51.100.53".into()];
+        network.pmmandns_domestic_rules = vec!["cn.example".into()];
+        network.pmmandns_rules = vec![RouteRule {
+            suffix: "legacy.example".into(),
+            upstreams: vec!["192.0.2.53:53".into()],
+        }];
+        let policy = node_policy(&network).unwrap().unwrap();
+        assert_eq!(policy.listen, vec!["10.88.0.1:53".parse().unwrap()]);
+        assert_eq!(policy.domestic_upstreams, network.pmmandns_upstreams);
+        assert_eq!(policy.foreign_upstreams, network.pmmandns_foreign_upstreams);
+        assert_eq!(policy.domestic_rules, vec!["cn.example", "legacy.example"]);
+        network
+            .pmmandns_foreign_rules
+            .push("DOMAIN:LEGACY.example".into());
+        assert!(node_policy(&network).unwrap_err().contains("重复"));
+        network.pmmandns_foreign_rules.clear();
+        network.pmmandns_geosite_enabled = true;
+        assert!(node_policy(&network).is_err());
+    }
+
     #[test]
     fn mrouter_groups_compile_with_foreign_default_and_domain_prefixes() {
         let (primary, rules) = compile_groups(

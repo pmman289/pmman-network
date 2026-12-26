@@ -1,53 +1,52 @@
 import { ref } from 'vue';
 import { defineStore } from 'pinia';
-import { api } from '../api/admin';
-import { addressPoolsApi, type PoolList } from '../api/addressPools';
 import { useAuthStore } from './auth';
-import type { User, Node, Device, Pool } from '../types';
 
+type Load = () => Promise<() => void>;
+
+// Each mounted page owns its snapshot. The shell owns refresh and stale/error
+// feedback, never payloads or form drafts. A changed route detaches its loader.
 export const useAdminStore = defineStore('admin', () => {
-  const users = ref<User[]>([]);
-  const nodes = ref<Node[]>([]);
-  const devices = ref<Device[]>([]);
-  const pool = ref<Pool | null>(null);
-  const addressPools = ref<PoolList | null>(null);
   const loading = ref(false);
   const error = ref('');
   const updatedAt = ref('');
-  let generation = 0;
+  const connected = ref(false);
+  let current: Load | undefined;
+  let revision = 0;
+
+  function clear() {
+    revision++;
+    current = undefined;
+    connected.value = loading.value = false;
+    error.value = updatedAt.value = '';
+  }
+  function attach(load: Load) {
+    clear();
+    current = load;
+    connected.value = true;
+    void refresh();
+    return () => {
+      if (current === load) clear();
+    };
+  }
   async function refresh() {
-    const request = ++generation;
-    const token = useAuthStore().session?.token;
+    const auth = useAuthStore();
+    const token = auth.session?.token;
+    if (!token || auth.session?.must_change_password || !current) return;
+    const version = ++revision;
+    const valid = () => version === revision && token === auth.session?.token;
     loading.value = true;
-    error.value = '';
     try {
-      const result = await Promise.all([
-        api.users(),
-        api.nodes(),
-        api.devices(),
-        api.pool(),
-        addressPoolsApi.list(),
-      ]);
-      if (request !== generation || !token || token !== useAuthStore().session?.token) return;
-      [users.value, nodes.value, devices.value, pool.value, addressPools.value] = result;
+      const publish = await current();
+      if (!valid()) return;
+      publish();
       updatedAt.value = new Date().toISOString();
+      error.value = '';
     } catch (cause) {
-      if (request === generation && useAuthStore().authenticated)
-        error.value = cause instanceof Error ? cause.message : '数据读取失败';
+      if (valid()) error.value = cause instanceof Error ? cause.message : '数据读取失败';
     } finally {
-      if (request === generation) loading.value = false;
+      if (version === revision) loading.value = false;
     }
   }
-  function clear() {
-    generation++;
-    users.value = [];
-    nodes.value = [];
-    devices.value = [];
-    pool.value = null;
-    addressPools.value = null;
-    error.value = '';
-    updatedAt.value = '';
-    loading.value = false;
-  }
-  return { users, nodes, devices, pool, addressPools, loading, error, updatedAt, refresh, clear };
+  return { connected, loading, error, updatedAt, refresh, clear, attach };
 });

@@ -1,5 +1,9 @@
-use pmman_protocol::release::Manifest;
-use sha2::{Digest, Sha256};
+//! Single-use updater. Only verified packages can cross the process boundary.
+//! Once NSIS starts, every exit passes through the same recovery decision.
+mod backup;
+mod package;
+use backup::Backup;
+pub(crate) use package::Package;
 use std::{
     fs,
     io::Write,
@@ -44,96 +48,6 @@ fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     }
     cmd
 }
-fn wait(child: &mut Child, seconds: u64) -> Result<bool, String> {
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            log_event(&format!("process_pid={} exit_status={status}", child.id()));
-            return Ok(status.success());
-        }
-        if start.elapsed() > Duration::from_secs(seconds) {
-            return Err("installer timeout; recovery required".into());
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
-// canonicalize() returns \\?\D:\... on Windows. NSIS uses legacy Win32 path
-// handling, so /D must receive a normal absolute path with no extended prefix.
-#[cfg(windows)]
-fn wait_for_parent_process(pid: u32) -> Result<(), String> {
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT,
-    };
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, TerminateProcess, WaitForSingleObject,
-    };
-
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    const PROCESS_TERMINATE: u32 = 0x0001;
-    const GRACE_PERIOD_MS: u32 = 5_000;
-    const TERMINATION_WAIT_MS: u32 = 10_000;
-
-    // Wait on the kernel process object instead of a PowerShell process
-    // snapshot. The old implementation could observe a stale Process object
-    // and roll back even after the UI had exited.
-    let handle = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
-    if handle.is_null() {
-        let error = unsafe { GetLastError() };
-        if error == ERROR_INVALID_PARAMETER {
-            log_event(&format!("parent_already_exited pid={pid}"));
-            return Ok(());
-        }
-        return Err(format!(
-            "cannot open old client process {pid}: win32={error}"
-        ));
-    }
-    let result = unsafe { WaitForSingleObject(handle, GRACE_PERIOD_MS) };
-    match result {
-        WAIT_OBJECT_0 => {
-            unsafe { CloseHandle(handle) };
-            Ok(())
-        }
-        WAIT_TIMEOUT => {
-            // Older clients used Tauri's asynchronous `app.exit(0)` and can
-            // remain alive indefinitely while their event loop is unwinding.
-            // The user has already explicitly confirmed this update and the
-            // caller has disconnected the tunnel before starting us, so the
-            // updater owns this exact parent PID and may terminate it to
-            // release the executable lock. This is also what makes updates
-            // from pre-0.0.7 clients recoverable instead of timing out and
-            // relaunching a second copy of the old client.
-            log_event(&format!(
-                "parent_exit_timeout pid={pid}; terminating_old_client"
-            ));
-            let terminated = unsafe { TerminateProcess(handle, 0) };
-            if terminated == 0 {
-                let error = unsafe { GetLastError() };
-                unsafe { CloseHandle(handle) };
-                return Err(format!(
-                    "old client did not exit and could not be terminated: win32={error}"
-                ));
-            }
-            let terminated_result = unsafe { WaitForSingleObject(handle, TERMINATION_WAIT_MS) };
-            unsafe { CloseHandle(handle) };
-            if terminated_result == WAIT_OBJECT_0 {
-                log_event(&format!("old_client_terminated pid={pid}"));
-                Ok(())
-            } else if terminated_result == WAIT_TIMEOUT {
-                Err("old client did not exit after termination request".into())
-            } else {
-                Err(format!(
-                    "waiting for terminated old client failed: win32={terminated_result}"
-                ))
-            }
-        }
-        value => {
-            unsafe { CloseHandle(handle) };
-            Err(format!("waiting for old client failed: win32={value}"))
-        }
-    }
-}
-
 fn nsis_directory(path: &Path) -> String {
     let value = path.to_string_lossy();
     if let Some(unc) = value.strip_prefix(r"\\?\UNC\") {
@@ -143,197 +57,283 @@ fn nsis_directory(path: &Path) -> String {
     }
 }
 
-#[cfg(windows)]
-fn process_is_alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
-    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
-
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
-    if handle.is_null() {
-        return false;
+pub(crate) fn lock_copy(updater: &Path, install_dir: &Path) -> Result<fs::File, String> {
+    let mut copy = package::regular(updater)?;
+    let mut installed = package::regular(&install_dir.join("pmman-client.exe"))?;
+    if package::digest(&mut copy)? != package::digest(&mut installed)? {
+        return Err("更新器与原客户端不一致，已停止安装".into());
     }
-    let alive = unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT;
+    Ok(copy)
+}
+
+#[cfg(windows)]
+fn wait_for_parent_process(pid: u32) -> Result<(), String> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+        System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+    };
+    // Only synchronize. A reused PID must never authorize terminating another
+    // process. The old UI calls ExitProcess once this copy has started.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
+            Ok(())
+        } else {
+            Err("无法确认旧客户端已退出".into())
+        };
+    }
+    let status = unsafe { WaitForSingleObject(handle, 15_000) };
     unsafe { CloseHandle(handle) };
-    alive
+    if status == WAIT_OBJECT_0 {
+        Ok(())
+    } else {
+        Err("旧客户端尚未退出，未启动安装".into())
+    }
 }
 
-#[cfg(not(windows))]
-fn process_is_alive(_pid: u32) -> bool {
-    false
+fn wait(child: &mut Child, seconds: u64) -> Result<Option<bool>, String> {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            log_event(&format!("process_pid={} exit_status={status}", child.id()));
+            return Ok(Some(status.success()));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
-fn phase(root: &Path, value: &str) -> Result<(), String> {
+fn write_record(root: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let temp = root.join(format!(".{name}.part-{}", std::process::id()));
+    let mut file = fs::File::create_new(&temp).map_err(|e| e.to_string())?;
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| fs::rename(&temp, root.join(name)));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result.map_err(|e| e.to_string())
+}
+
+fn phase(root: &Path, backup: &Path, value: &str) -> Result<(), String> {
     log_event(&format!("phase={value}"));
-    fs::write(
-        root.join("result.json"),
-        serde_json::to_vec(&serde_json::json!({"phase":value}))
-            .map_err(|error| format!("write update phase failed: {error}"))?,
-    )
-    .map_err(|e| e.to_string())
+    let contents =
+        serde_json::json!({"phase":value, "backup":backup.file_name().and_then(|s| s.to_str())});
+    write_record(root, "result.json", contents.to_string().as_bytes())
 }
-fn arg(name: &str) -> Result<String, String> {
+
+fn optional_arg(name: &str) -> Option<String> {
     std::env::args()
         .collect::<Vec<_>>()
         .windows(2)
         .find(|w| w[0] == name)
         .map(|w| w[1].clone())
-        .ok_or_else(|| format!("missing {name}"))
 }
-fn apply() -> Result<(), String> {
-    log_event("updater_started");
-    let installer = PathBuf::from(arg("--installer")?)
-        .canonicalize()
+fn arg(name: &str) -> Result<String, String> {
+    optional_arg(name).ok_or_else(|| format!("missing {name}"))
+}
+
+enum Failure {
+    Stopped(String),
+    StillRunning(String),
+}
+
+impl From<String> for Failure {
+    fn from(reason: String) -> Self {
+        Self::Stopped(reason)
+    }
+}
+
+fn health_matches(bytes: &[u8], expected: &str) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|value| {
+        value["version"] == expected
+            && value["ui"] == true
+            && value["ipc"] == true
+            && value["ready"] == true
+    })
+}
+
+fn check_health(root: &Path, target: &Path, version: &str) -> Result<(), Failure> {
+    let health = root.join(format!("health-{}.json", std::process::id()));
+    if health.try_exists().map_err(|e| e.to_string())? {
+        return Err(Failure::Stopped("健康检查文件已存在".into()));
+    }
+    let mut probe = command(target.join("pmman-client.exe"))
+        .arg("--update-health-file")
+        .arg(&health)
+        .arg("--expected-version")
+        .arg(version)
+        .spawn()
+        .map_err(|e| format!("无法启动新客户端健康检查：{e}"))?;
+    // Wait for process exit as well as a complete marker. This prevents a
+    // partial write or a still-running probe from racing the real UI.
+    match wait(&mut probe, 60) {
+        Ok(Some(true)) => (),
+        Ok(Some(false)) => return Err(Failure::Stopped("新客户端健康检查未通过".into())),
+        Ok(None) | Err(_) => {
+            // This handle belongs to the short-lived probe, never the installer.
+            let _ = probe.kill();
+            if !matches!(wait(&mut probe, 10), Ok(Some(_))) {
+                return Err(Failure::StillRunning("健康检查进程尚未退出".into()));
+            }
+            return Err(Failure::Stopped("新客户端健康检查超时".into()));
+        }
+    }
+    let file = package::regular(&health)?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, 4097), &mut bytes)
         .map_err(|e| e.to_string())?;
-    let root = installer.parent().ok_or("update parent")?;
+    if bytes.len() > 4096 || !health_matches(&bytes, version) {
+        return Err(Failure::Stopped(
+            "新客户端版本、WebView2 或后台服务检查失败".into(),
+        ));
+    }
+    fs::rename(health, root.join("healthy.json")).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn restart(target: &Path) -> Result<(), String> {
+    command(target.join("pmman-client.exe"))
+        .spawn()
+        .map_err(|e| format!("无法重新启动客户端：{e}"))?;
+    Ok(())
+}
+
+fn install(package: &Package, backup: &Backup, target: &Path) -> Result<(), Failure> {
+    let stage = &package.stage;
+    let mut command = command(stage.installer());
+    command.arg("/S").arg("/UPDATE");
+    // NSIS parses everything after /D= as a literal, unquoted destination.
+    // Command::arg would quote the whole argument for paths with spaces.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.raw_arg(format!("/D={}", nsis_directory(target)));
+    }
+    #[cfg(not(windows))]
+    command.arg(format!("/D={}", nsis_directory(target)));
+    let mut installer = command
+        .spawn()
+        .map_err(|e| format!("无法启动安装器：{e}"))?;
+    match wait(&mut installer, 180) {
+        Ok(Some(true)) => (),
+        Ok(Some(false)) => return Err(Failure::Stopped("安装器报告升级失败".into())),
+        Ok(None) | Err(_) => {
+            log_event("installer_timeout; waiting_for_safe_recovery");
+            if !matches!(wait(&mut installer, 60), Ok(Some(_))) {
+                return Err(Failure::StillRunning(format!(
+                    "尚未确认安装器退出，未覆盖安装目录，进程号 {}",
+                    installer.id()
+                )));
+            }
+            return Err(Failure::Stopped("安装器超时，已确认安装进程退出".into()));
+        }
+    }
+    backup.restore_config()?;
+    check_health(&stage.directory, target, &stage.version)?;
+    restart(target)?;
+    Ok(())
+}
+
+// A failed rollback is a distinct terminal state. Neither an unverified target
+// nor a still-writing installation may be started as the previous client.
+fn finish(
+    outcome: Result<(), Failure>,
+    restore: impl FnOnce() -> Result<(), String>,
+    relaunch: impl FnOnce() -> Result<(), String>,
+    mut record: impl FnMut(&str),
+) -> Result<(), String> {
+    match outcome {
+        Ok(()) => {
+            record("complete");
+            Ok(())
+        }
+        Err(Failure::StillRunning(error)) => {
+            record("recovery_pending");
+            Err(error)
+        }
+        Err(Failure::Stopped(error)) => {
+            record("rolling_back");
+            if let Err(reason) = restore() {
+                record("rollback_failed");
+                return Err(format!("{error}；无法还原旧版本：{reason}"));
+            }
+            record("rolled_back");
+            if let Err(reason) = relaunch() {
+                return Err(format!("{error}；旧版本已还原，但启动失败：{reason}"));
+            }
+            Err(format!("{error}；已还原并启动旧版本"))
+        }
+    }
+}
+
+fn apply() -> Result<(), String> {
     let target = PathBuf::from(arg("--install-dir")?)
         .canonicalize()
         .map_err(|e| e.to_string())?;
-    log_event(&format!(
-        "installer={} install_dir={}",
-        installer.display(),
-        target.display()
-    ));
-    if !target.join("pmman-client.exe").is_file()
-        || !target.join("pmman-network-service.exe").is_file()
-    {
-        return Err("not an installed Pmman Network directory".into());
+    let this = std::env::current_exe().map_err(|e| e.to_string())?;
+    let _lock = lock_copy(&this, &target)?;
+    let pid: u32 = arg("--parent-pid")?
+        .parse()
+        .map_err(|_| "invalid parent PID")?;
+    if pid == 0 || pid == std::process::id() {
+        return Err("invalid parent PID".into());
     }
-    let manifest: Manifest =
-        serde_json::from_slice(&fs::read(root.join("manifest.json")).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-    manifest.verify(
-        include_str!("../../config/client-update-public-key.txt"),
-        &manifest.channel,
-    )?;
-    let bytes = fs::read(&installer).map_err(|e| e.to_string())?;
-    let hash = format!("{:x}", Sha256::digest(&bytes));
-    if hash != manifest.sha256.to_lowercase() || bytes.len() as u64 != manifest.size {
-        return Err("installer integrity failed".into());
-    }
-    let expected_hash = arg("--sha256")?;
-    if hash != expected_hash.to_lowercase() {
-        return Err("installer hash does not match the downloaded update".into());
-    }
-    let pid: u32 = arg("--parent-pid")?.parse().map_err(|_| "pid")?;
-    log_event(&format!("waiting_for_parent_pid={pid}"));
     #[cfg(windows)]
     wait_for_parent_process(pid)?;
-    let _ = pid;
     log_event("parent_exited");
-    let backup = root.join("backup");
-    fs::create_dir_all(&backup).map_err(|e| e.to_string())?;
-    let mut files = vec![
-        "pmman-client.exe".to_string(),
-        "pmman-network-service.exe".to_string(),
-    ];
-    for entry in fs::read_dir(&target).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if entry.file_type().map_err(|e| e.to_string())?.is_file()
-            && name.to_lowercase().contains("uninstall")
-            && name.ends_with(".exe")
-        {
-            files.push(name);
-        }
-    }
-    for name in &files {
-        fs::copy(target.join(name), backup.join(name)).map_err(|e| e.to_string())?;
-    }
-    let config = target.join("pmman-client.json");
-    if config.is_file() {
-        fs::copy(&config, backup.join("pmman-client.json")).map_err(|e| e.to_string())?;
-    }
-    phase(root, "installing")?;
-    // NSIS accepts /D only as the final argument. It is deliberately derived
-    // from the running executable, so an update always replaces the existing
-    // per-machine installation directory instead of choosing a new location.
-    // /S suppresses all installer pages; the per-machine UAC prompt, if
-    // required, is the only expected user-visible step.
-    let mut install = command(&installer)
-        .arg("/S")
-        .arg("/UPDATE")
-        .arg(format!("/D={}", nsis_directory(&target)))
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    // Never restore while an installer still writes; timeout leaves backups and
-    // an explicit recovery state, rather than racing partial file replacement.
-    let installed = wait(&mut install, 180)?;
-    log_event(&format!("installer_exit_success={installed}"));
-    // The installer must never replace the operator's control-plane endpoint.
-    // Restore it even when NSIS removed the file during a failed or partial
-    // install; checking `config.is_file()` here would lose production config.
-    if backup.join("pmman-client.json").is_file() {
-        fs::copy(backup.join("pmman-client.json"), &config).map_err(|e| e.to_string())?;
-    }
-    let health = root.join("healthy.json");
-    let _ = fs::remove_file(&health);
-    let mut new_client = if installed {
-        Some(
-            command(target.join("pmman-client.exe"))
-                .args([
-                    "--update-health-file",
-                    &health.to_string_lossy(),
-                    "--expected-version",
-                    &manifest.version,
-                ])
-                .spawn()
-                .map_err(|e| e.to_string())?,
-        )
-    } else {
-        None
+    let prepare = || -> Result<(Package, Backup), String> {
+        let package = Package::verify(
+            Path::new(&arg("--installer")?),
+            &arg("--sha256")?,
+            optional_arg("--expected-version").as_deref(),
+            optional_arg("--channel").as_deref(),
+        )?;
+        let root = &package.stage.directory;
+        let backup = Backup::capture(root, &target)?;
+        phase(root, &backup.directory, "installing")?;
+        Ok((package, backup))
     };
-    let start = Instant::now();
-    while installed && start.elapsed() < Duration::from_secs(60) {
-        if let Ok(bytes) = fs::read(&health) {
-            if serde_json::from_slice::<serde_json::Value>(&bytes)
-                .ok()
-                .is_some_and(|v| {
-                    v["version"] == manifest.version && v["ui"] == true && v["ipc"] == true
-                })
-            {
-                // The probe exits without showing the user window. Wait for
-                // it to release the IPC helper before starting the real UI.
-                if let Some(probe) = new_client.as_mut() {
-                    if !wait(probe, 10)? {
-                        return Err("new client health probe failed to exit cleanly".into());
-                    }
-                }
-                command(target.join("pmman-client.exe"))
-                    .spawn()
-                    .map_err(|e| format!("new client relaunch failed: {e}"))?;
-                log_event("new_client_restarted");
-                log_event("health_check=passed");
-                phase(root, "complete")?;
-                return Ok(());
+    let (package, backup) = match prepare() {
+        Ok(pair) => pair,
+        Err(error) => {
+            // NSIS has never started. This target was compared with the running
+            // copy before the parent exited. No backup is needed to restart it.
+            return match restart(&target) {
+                Ok(()) => Err(format!("{error}；已启动原客户端")),
+                Err(reason) => Err(format!("{error}；{reason}")),
+            };
+        }
+    };
+    let root = &package.stage.directory;
+    let result = finish(
+        install(&package, &backup, &target),
+        || backup.restore_all(),
+        || restart(&target),
+        |value| {
+            if phase(root, &backup.directory, value).is_err() {
+                log_event("phase_write_failed");
             }
+        },
+    );
+    if let Err(reason) = &result {
+        if write_record(root, "error.txt", reason.as_bytes()).is_err() {
+            log_event("error_record_failed");
         }
-        if new_client
-            .as_mut()
-            .is_some_and(|c| c.try_wait().ok().flatten().is_some())
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(300));
     }
-    phase(root, "rolling_back")?;
-    log_event("health_check=failed; rolling_back");
-    if let Some(mut child) = new_client {
-        let _ = child.kill();
-        let _ = child.wait();
+    result
+}
+
+pub fn run() -> ! {
+    log_event("updater_started");
+    let result = apply();
+    match &result {
+        Ok(_) => log_event("update_complete"),
+        Err(error) => log_event(&format!("update_failed={error}")),
     }
-    // UI owns its sidecar. Explicit health failure exit also stops the sidecar.
-    std::thread::sleep(Duration::from_secs(2));
-    for name in &files {
-        fs::copy(backup.join(name), target.join(name))
-            .map_err(|e| format!("rollback {name}: {e}"))?;
-    }
-    if backup.join("pmman-client.json").is_file() {
-        fs::copy(backup.join("pmman-client.json"), &config)
-            .map_err(|e| format!("rollback pmman-client.json: {e}"))?;
-    }
-    phase(root, "rolled_back")?;
-    Err("new client failed startup; restored previous files".into())
+    std::process::exit(if result.is_ok() { 0 } else { 1 });
 }
 
 #[cfg(test)]
@@ -355,34 +355,80 @@ mod tests {
             r"D:\programs\Pmman Network"
         );
     }
-}
-pub fn run() -> ! {
-    let result = apply();
-    if let Err(ref error) = result {
-        log_event(&format!("update_failed={error}"));
-        if let Ok(path) = arg("--installer") {
-            if let Some(root) = Path::new(&path).parent() {
-                let _ = fs::write(root.join("error.txt"), error);
-            }
+
+    #[test]
+    fn all_failures_after_installer_exit_rollback_before_relaunch() {
+        use std::cell::RefCell;
+        for failure in [
+            "installer",
+            "config",
+            "spawn",
+            "health",
+            "timeout",
+            "relaunch",
+        ] {
+            let events = RefCell::new(Vec::new());
+            let result = finish(
+                Err(Failure::Stopped(failure.into())),
+                || {
+                    events.borrow_mut().push("restore".to_string());
+                    Ok(())
+                },
+                || {
+                    events.borrow_mut().push("restart".to_string());
+                    Ok(())
+                },
+                |state| events.borrow_mut().push(state.to_string()),
+            );
+            assert!(result.unwrap_err().contains(failure));
+            assert_eq!(
+                events.into_inner(),
+                ["rolling_back", "restore", "rolled_back", "restart"]
+            );
         }
-        // If the failure happened before NSIS replaced anything, bring the
-        // existing client back so a failed silent update never leaves the user
-        // without a UI. The target path is supplied by the original client.
-        let parent_alive = arg("--parent-pid")
-            .ok()
-            .and_then(|value| value.parse::<u32>().ok())
-            .is_some_and(process_is_alive);
-        if parent_alive {
-            log_event("old_client_still_running; skip_duplicate_restart");
-        } else if let Ok(target) = arg("--install-dir") {
-            let client = PathBuf::from(target).join("pmman-client.exe");
-            if client.is_file() {
-                let _ = command(client).spawn();
-                log_event("old_client_restarted");
-            }
-        }
-    } else {
-        log_event("update_complete");
     }
-    std::process::exit(if result.is_ok() { 0 } else { 1 });
+
+    #[test]
+    fn never_restart_or_restore_over_an_active_process_or_restart_a_mixed_install() {
+        let mut states = Vec::new();
+        let pending = finish(
+            Err(Failure::StillRunning("timeout".into())),
+            || panic!("installer is writing"),
+            || panic!("installer is writing"),
+            |state| states.push(state.to_string()),
+        );
+        assert!(pending.is_err());
+        assert_eq!(states, ["recovery_pending"]);
+        states.clear();
+        let failed = finish(
+            Err(Failure::Stopped("health".into())),
+            || Err("disk".into()),
+            || panic!("failed repair"),
+            |state| states.push(state.to_string()),
+        );
+        assert!(failed.unwrap_err().contains("disk"));
+        assert_eq!(states, ["rolling_back", "rollback_failed"]);
+        states.clear();
+        finish(
+            Ok(()),
+            || panic!("success"),
+            || panic!("already running"),
+            |state| states.push(state.to_string()),
+        )
+        .unwrap();
+        assert_eq!(states, ["complete"]);
+    }
+
+    #[test]
+    fn marker_requires_target_version_webview_and_sidecar() {
+        let marker = br#"{"version":"1.2.3","ui":true,"ipc":true,"ready":true}"#;
+        assert!(health_matches(marker, "1.2.3"));
+        assert!(!health_matches(marker, "1.2.4"));
+        for field in ["ui", "ipc", "ready"] {
+            let mut changed: serde_json::Value = serde_json::from_slice(marker).unwrap();
+            changed[field] = false.into();
+            assert!(!health_matches(changed.to_string().as_bytes(), "1.2.3"));
+        }
+        assert!(!health_matches(&marker[..30], "1.2.3"));
+    }
 }

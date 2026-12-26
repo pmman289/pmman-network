@@ -388,6 +388,9 @@ fn seed(db: &Database, state: &AppState) -> (Uuid, Uuid) {
                 username: username.into(),
                 public_key: format!("key-{suffix}"),
                 node_id: "node-a".into(),
+                legacy_peer: None,
+                entry_id: None,
+                split_route_source: None,
                 ipv4: format!("10.88.0.{suffix}"),
                 ipv6: format!("fd88:1000::{suffix:x}"),
                 ipv4_mode: "internal".into(),
@@ -435,7 +438,7 @@ fn seed(db: &Database, state: &AppState) -> (Uuid, Uuid) {
         ("released", "deleted-user-id", "u1", id, 20005, "released"),
         ("other", "admin", "admin", other, 20006, "active"),
     ] {
-        client.execute("INSERT INTO port_forward_allocations(forward_id,user_id,username,device_id,entry_id,node_id,protocols,public_port,target_address,target_port,state,config_version,created_at,updated_at) VALUES($1,$2,$3,$4,'entry','node-a','[\"tcp\"]',$5,'10.88.0.10', $5,$6,7,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)", &[&forward,&user_id,&username,&device,&(port as i32),&status]).unwrap();
+        client.execute("INSERT INTO port_forward_allocations(forward_id,user_id,username,device_id,entry_id,node_id,protocols,public_port,target_address,target_port,state,config_version,created_at,updated_at) VALUES($1,$2,$3,$4,'entry','node-a','[\"tcp\"]',$5,'10.88.0.10', $5,$6,7,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)", &[&forward,&user_id,&username,&device,&port,&status]).unwrap();
     }
     (id, other)
 }
@@ -732,7 +735,6 @@ fn revoked_device_cross_node_switch_waits_for_old_cleanup_but_same_node_key_rota
     ));
     // Same-node rotation preserves the existing node-local cleanup protocol.
     let rotated = connect("node-a", "rotated-key")
-        .ok()
         .expect("same-node rotation")
         .0;
     revoke_failed_connection(&state, &rotated, "rotated-key").unwrap();
@@ -743,7 +745,6 @@ fn revoked_device_cross_node_switch_waits_for_old_cleanup_but_same_node_key_rota
         node.applied.clear();
     }
     let moved = connect("node-b", "new-key")
-        .ok()
         .expect("fresh old-node cleanup allows switch")
         .0;
     assert_eq!(moved.ipv4, assigned.ipv4);
@@ -948,7 +949,6 @@ fn postgres_address_is_quarantined_until_peer_and_forward_ack_then_reusable_afte
         &state.gateway,
         false,
     )
-    .ok()
     .expect("released address must be reusable")
     .0;
     assert_eq!(assigned.ipv4, "10.88.0.10/32");

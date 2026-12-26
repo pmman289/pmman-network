@@ -1,6 +1,8 @@
 //! Only manage this application's tunnel service. Never kill WireGuard processes:
 //! other tunnels may share the installed runtime.
 use std::time::{Duration, Instant};
+#[cfg(windows)]
+mod ownership;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -96,6 +98,7 @@ pub(crate) fn remove(tunnel: &str) -> Result<(), String> {
         }
     }
     let guard = BusyGuard;
+    let tunnel = tunnel.to_owned();
     let name = format!("WireGuardTunnel${tunnel}");
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
@@ -103,12 +106,14 @@ pub(crate) fn remove(tunnel: &str) -> Result<(), String> {
         .spawn(move || {
             let _guard = guard;
             let started = Instant::now();
-            let result = native::Services::open(&name).and_then(|mut scm| {
+            let result = native::Services::open(&name, tunnel).and_then(|mut scm| {
                 cleanup(
                     &mut scm,
                     Duration::from_secs(15),
                     Duration::from_millis(150),
-                )
+                )?;
+                scm.retire_config();
+                Ok(())
             });
             crate::diagnostics::log(
                 "tunnel",
@@ -150,6 +155,8 @@ mod native {
         manager: Handle,
         name: Vec<u16>,
         current: Option<Handle>,
+        tunnel: String,
+        config: Option<std::path::PathBuf>,
     }
     fn api_error(operation: &str, code: u32) -> String {
         format!(
@@ -158,7 +165,7 @@ mod native {
         )
     }
     impl Services {
-        pub(super) fn open(name: &str) -> Result<Self, String> {
+        pub(super) fn open(name: &str, tunnel: String) -> Result<Self, String> {
             let manager =
                 unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
             if manager.is_null() {
@@ -168,7 +175,17 @@ mod native {
                 manager: Handle(manager),
                 name: name.encode_utf16().chain(Some(0)).collect(),
                 current: None,
+                tunnel,
+                config: None,
             })
+        }
+
+        pub(super) fn retire_config(&mut self) {
+            if let Some(config) = self.config.take() {
+                if ownership::retire(&config).is_err() {
+                    crate::diagnostics::log("tunnel", "orphan_config_cleanup_failed");
+                }
+            }
         }
     }
     impl Backend for Services {
@@ -179,7 +196,7 @@ mod native {
                 OpenServiceW(
                     self.manager.0,
                     self.name.as_ptr(),
-                    SERVICE_QUERY_STATUS | SERVICE_STOP | 0x10000,
+                    SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | SERVICE_STOP | 0x10000,
                 )
             };
             if service.is_null() {
@@ -190,6 +207,17 @@ mod native {
                 };
             }
             let service = Handle(service);
+            // Inspect the same open handle used for stop/delete. Never take
+            // over a manually installed service that happens to share a name.
+            let config = ownership::inspect(service.0, &self.tunnel)?;
+            if self
+                .config
+                .as_ref()
+                .is_some_and(|previous| previous != &config)
+            {
+                return Err("隧道服务已被替换，已取消清理".into());
+            }
+            self.config = Some(config);
             let mut status: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
             let mut needed = 0;
             if unsafe {

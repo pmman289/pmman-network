@@ -19,6 +19,10 @@ fn conflict(message: impl Into<String>) -> ApiError {
     error(StatusCode::CONFLICT, message)
 }
 fn storage(message: impl Into<String>) -> ApiError {
+    let message = message.into();
+    if message.contains("版本冲突") {
+        return conflict(message);
+    }
     error(StatusCode::SERVICE_UNAVAILABLE, message)
 }
 
@@ -59,7 +63,7 @@ impl Default for Policy {
         }
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct Lease {
     id: Uuid,
     user_id: String,
@@ -106,7 +110,7 @@ pub(super) fn internal_routes(state: &AppState) -> Vec<String> {
     let registry = state.address_pools.read().expect("pools poisoned");
     internal_routes_with_registry(state, registry.as_ref())
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 struct ForwardCleanup {
     device_id: Uuid,
     forward_id: String,
@@ -336,19 +340,99 @@ fn valid_host(value: &str, family: u8) -> Result<IpAddr, String> {
     }
     Ok(ip)
 }
+
+pub(super) fn gateway_addresses(network: &NodeNetworkConfig) -> impl Iterator<Item = IpAddr> + '_ {
+    [
+        network.gateway_ipv4.as_deref(),
+        network.gateway_ipv6.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|s| s.split('/').next()?.parse().ok())
+}
+
+/// The reverse of allocation_exclusions. Acquire after devices and before
+/// nodes, and retain through publication so a concurrent reservation cannot
+/// pass the allocator's gateway check while a node changes its addresses.
+pub(super) struct GatewayReservations<'a> {
+    users: std::sync::RwLockReadGuard<'a, HashMap<String, UserAccount>>,
+    registry: std::sync::RwLockReadGuard<'a, Option<Registry>>,
+    orphans: std::sync::RwLockReadGuard<'a, lifecycle::OrphanTargets>,
+}
+
+impl<'a> GatewayReservations<'a> {
+    pub fn read(state: &'a AppState) -> Self {
+        Self {
+            users: state.users.read().expect("user registry poisoned"),
+            registry: state.address_pools.read().expect("address pools poisoned"),
+            orphans: state
+                .orphan_targets
+                .read()
+                .expect("orphan targets poisoned"),
+        }
+    }
+
+    pub fn check(
+        &self,
+        devices: &HashMap<Uuid, Device>,
+        previous: Option<&Node>,
+        network: &NodeNetworkConfig,
+    ) -> Result<(), String> {
+        let old = previous.map(|node| node.network_override.as_ref().unwrap_or(&node.network));
+        for ip in gateway_addresses(network) {
+            // Prefix-only updates and equivalent IPv6 spellings must not lock
+            // operators out of fixing other settings on a historical node.
+            if old.is_some_and(|old| gateway_addresses(old).any(|addr| addr == ip)) {
+                continue;
+            }
+            let matches = |s: &str| s.parse::<IpAddr>().ok() == Some(ip);
+            if self.orphans.values().any(|(_, target)| *target == ip)
+                || self.registry.as_ref().is_some_and(|r| {
+                    r.leases
+                        .iter()
+                        .any(|lease| lease.state != "released" && lease.address == ip)
+                })
+                || devices.values().any(|device| {
+                    device.status != "released" && (matches(&device.ipv4) || matches(&device.ipv6))
+                })
+                || self.users.values().any(|user| {
+                    // A changed fixed policy can coexist with a previous lease.
+                    // Mixed-family policies are absent from legacy user fields.
+                    [
+                        user.reserved_ipv4.as_deref(),
+                        user.reserved_ipv6.as_deref(),
+                        user.leased_ipv4.as_deref(),
+                        user.leased_ipv6.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(matches)
+                        || self
+                            .registry
+                            .as_ref()
+                            .and_then(|r| r.policies.get(&user.user_id))
+                            .is_some_and(|policy| {
+                                [&policy.ipv4, &policy.ipv6].into_iter().any(|family| {
+                                    family.mode != "automatic"
+                                        && family.address.as_deref().is_some_and(matches)
+                                })
+                            })
+                })
+            {
+                return Err(format!(
+                    "网关地址 {ip} 已由用户保留、分配给设备或正在等待清理"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn gateways(state: &AppState) -> Vec<Interval> {
     let nodes = state.nodes.read().expect("nodes poisoned");
     nodes
         .values()
-        .flat_map(|n| {
-            [
-                &n.network,
-                n.network_override.as_ref().unwrap_or(&n.network),
-            ]
-        })
-        .flat_map(|n| [n.gateway_ipv4.as_ref(), n.gateway_ipv6.as_ref()])
-        .flatten()
-        .filter_map(|s| s.split('/').next()?.parse::<IpAddr>().ok())
+        .flat_map(Node::reserved_gateways)
         .map(|ip| {
             let (family, n) = ip_value(ip);
             Interval {
@@ -361,6 +445,21 @@ fn gateways(state: &AppState) -> Vec<Interval> {
 }
 fn allocation_exclusions(state: &AppState, registry: &Registry) -> Vec<Interval> {
     let mut blocked = gateways(state);
+    blocked.extend(
+        state
+            .orphan_targets
+            .read()
+            .expect("orphan targets poisoned")
+            .values()
+            .map(|(_, ip)| {
+                let (family, n) = ip_value(*ip);
+                Interval {
+                    family,
+                    start: n,
+                    end: n,
+                }
+            }),
+    );
     blocked.extend(
         registry
             .pools
@@ -510,8 +609,14 @@ impl Registry {
         users: &HashMap<String, UserAccount>,
         devices: &HashMap<Uuid, Device>,
     ) {
-        self.policies
-            .retain(|id, _| users.values().any(|u| &u.user_id == id));
+        let owners: HashSet<_> = users.values().map(|u| &u.user_id).collect();
+        self.policies.retain(|id, _| owners.contains(id));
+        let origins: HashMap<_, _> = self
+            .leases
+            .iter()
+            .filter(|l| l.state != "released")
+            .map(|l| ((&l.user_id, l.address), l.pool_id.clone()))
+            .collect();
         let mut wanted: HashMap<(String, IpAddr), (Option<String>, String)> = HashMap::new();
         for user in users.values() {
             let policy = self.policy(user);
@@ -536,13 +641,10 @@ impl Registry {
                     );
                 }
                 if let Some(ip) = old.as_ref().and_then(|s| s.parse::<IpAddr>().ok()) {
-                    let origin = self
-                        .leases
-                        .iter()
-                        .find(|l| {
-                            l.user_id == user.user_id && l.address == ip && l.state != "released"
-                        })
-                        .and_then(|l| l.pool_id.clone())
+                    let origin = origins
+                        .get(&(&user.user_id, ip))
+                        .cloned()
+                        .flatten()
                         .or_else(|| {
                             self.pools
                                 .values()
@@ -570,7 +672,7 @@ impl Registry {
                     .or_insert((origin, "releasing".into()));
             }
         }
-        for lease in &mut self.leases {
+        for lease in self.leases.iter_mut().filter(|l| l.state != "released") {
             if let Some((pool, status)) = wanted.remove(&(lease.user_id.clone(), lease.address)) {
                 lease.pool_id = pool;
                 lease.state = status;
@@ -602,54 +704,138 @@ pub(super) fn save(
     devices: &HashMap<Uuid, Device>,
     write_documents: bool,
 ) -> Result<(), String> {
+    save_generation(
+        state,
+        previous,
+        registry,
+        users,
+        devices,
+        write_documents,
+        None,
+    )
+}
+
+/// Restore a reconnecting device's still-authorized forwards in the same
+/// transaction as the new account/device generation. The config version is
+/// advanced so a report from a previous connection cannot reactivate a rule.
+pub(super) fn save_generation(
+    state: &AppState,
+    previous: u64,
+    registry: &mut Registry,
+    users: &HashMap<String, UserAccount>,
+    devices: &HashMap<Uuid, Device>,
+    write_documents: bool,
+    restore: Option<Uuid>,
+) -> Result<(), String> {
     registry.refresh(users, devices);
-    registry.revision = previous.checked_add(1).ok_or("地址池版本溢出")?;
-    if let Some(db) = &state.database {
-        let next = registry.clone();
-        let users = serde_json::to_string(users).map_err(|_| "用户编码失败")?;
-        let devices = serde_json::to_string(devices).map_err(|_| "设备编码失败")?;
-        db.on_transaction(move |tx| {
-            tx.query_one("SELECT pg_advisory_xact_lock(736196540)",&[]).map_err(|_|"地址池事务锁失败")?;
-            let current=tx.query_opt("SELECT revision FROM address_pool_defaults WHERE singleton FOR UPDATE",&[]).map_err(|_|"读取地址池版本失败")?.map(|r|r.get::<_,i64>(0) as u64).unwrap_or(0);
-            if current!=previous {return Err("地址池版本冲突，请刷新后重试".into());}
-            for p in next.pools.values() {
-                let mut stored_segments:Vec<String>=tx.query("SELECT segment::text FROM address_pool_segments WHERE pool_id=$1",&[&p.pool_id]).map_err(|_|"读取原地址段失败")?.into_iter().map(|row|row.get(0)).collect();
-                stored_segments.sort();
-                let mut stored_exclusions:Vec<String>=tx.query("SELECT segment::text FROM address_pool_exclusions WHERE pool_id=$1",&[&p.pool_id]).map_err(|_|"读取原保留地址失败")?.into_iter().map(|row|row.get(0)).collect();
-                stored_exclusions.sort();
-                tx.execute("INSERT INTO address_pools VALUES($1,$2,$3) ON CONFLICT(pool_id) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description",&[&p.pool_id,&p.name,&p.description]).map_err(|_|"保存地址池失败（名称可能重复）")?;
-                let mut segments=p.segments.clone();segments.sort();let mut exclusions=p.exclusions.clone();exclusions.sort();
-                if stored_segments!=segments {
-                    tx.execute("DELETE FROM address_pool_segments WHERE pool_id=$1",&[&p.pool_id]).map_err(|_|"保存地址段失败")?;
-                    for s in &p.segments {tx.execute("INSERT INTO address_pool_segments VALUES($1,$2::text::cidr)",&[&p.pool_id,s]).map_err(|_|"保存地址段失败")?;}
-                }
-                if stored_exclusions!=exclusions {
-                    tx.execute("DELETE FROM address_pool_exclusions WHERE pool_id=$1",&[&p.pool_id]).map_err(|_|"保存保留地址失败")?;
-                    for s in &p.exclusions {tx.execute("INSERT INTO address_pool_exclusions VALUES($1,$2::text::cidr)",&[&p.pool_id,s]).map_err(|_|"保存保留地址失败")?;}
-                }
-            }
-            tx.execute("INSERT INTO address_pool_defaults VALUES(TRUE,$1,$2,$3) ON CONFLICT(singleton) DO UPDATE SET ipv4_pool_id=EXCLUDED.ipv4_pool_id,ipv6_pool_id=EXCLUDED.ipv6_pool_id,revision=EXCLUDED.revision",&[&next.default4,&next.default6,&(next.revision as i64)]).map_err(|_|"保存主地址池失败")?;
-            tx.execute("DELETE FROM user_address_policies",&[]).map_err(|_|"保存分配策略失败")?;
-            for (id,p) in &next.policies {
-                tx.execute("INSERT INTO user_address_policies VALUES($1,$2,$3,$4::text::inet,$5,$6,$7::text::inet)",&[id,&p.ipv4.mode,&p.ipv4.pool_id,&p.ipv4.address,&p.ipv6.mode,&p.ipv6.pool_id,&p.ipv6.address]).map_err(|_|"保存分配策略失败")?;
-            }
-            tx.execute("UPDATE address_leases SET state='released' WHERE state<>'released'",&[]).map_err(|_|"更新地址占用失败")?;
-            for l in &next.leases {
-                tx.execute("INSERT INTO address_leases VALUES($1,$2,$3::text::inet,$4,$5,CURRENT_TIMESTAMP) ON CONFLICT(lease_id) DO UPDATE SET pool_id=EXCLUDED.pool_id,state=EXCLUDED.state,updated_at=CURRENT_TIMESTAMP",&[&l.id,&l.user_id,&l.address.to_string(),&l.pool_id,&l.state]).map_err(|_|"地址已被占用或租约保存失败")?;
-            }
-            for barrier in &next.forward_cleanup {
-                tx.execute("INSERT INTO address_forward_cleanup VALUES($1,$2,$3,$4) ON CONFLICT(device_id,forward_id) DO UPDATE SET acknowledged=EXCLUDED.acknowledged",&[&barrier.device_id,&barrier.forward_id,&barrier.node_id,&barrier.acknowledged]).map_err(|_|"保存转发清理确认失败")?;
-            }
-            let ids:Vec<String>=next.pools.keys().cloned().collect();
-            tx.execute("DELETE FROM address_pools WHERE NOT(pool_id=ANY($1))",&[&ids]).map_err(|_|"地址池仍有引用，无法删除")?;
-            if write_documents {
-                for (key,value) in [("users",users),("devices",devices)] {tx.execute("INSERT INTO pmman_documents(document_key,payload) VALUES($1,$2) ON CONFLICT(document_key) DO UPDATE SET payload=EXCLUDED.payload,revision=pmman_documents.revision+1,updated_at=CURRENT_TIMESTAMP",&[&key,&value]).map_err(|_|"保存地址所属账号与设备失败")?;}
-            }
-            tx.execute("INSERT INTO pmman_audit_events(event_type,resource_type) VALUES('address-pools.updated','address-pools')",&[]).map_err(|_|"写入地址池审计失败")?;
-            Ok(())
-        })?;
-    }
-    Ok(())
+    registry.revision = previous
+        .checked_add(1)
+        .filter(|v| *v <= i64::MAX as u64)
+        .ok_or("地址池版本溢出")?;
+    let Some(database) = &state.database else {
+        return Ok(());
+    };
+    let documents = write_documents
+        .then(|| -> Result<_, String> {
+            Ok((
+                serde_json::to_string(users).map_err(|_| "用户编码失败")?,
+                serde_json::to_string(devices).map_err(|_| "设备编码失败")?,
+            ))
+        })
+        .transpose()?;
+    let restore = restore.and_then(|id| devices.get(&id)).map(|d| {
+        (
+            d.device_id,
+            d.user_id.clone(),
+            d.ipv4.clone(),
+            d.ipv6.clone(),
+        )
+    });
+    let ids: Vec<String> = registry.pools.keys().cloned().collect();
+    let default4 = registry.default4.clone();
+    let default6 = registry.default6.clone();
+    let revision = registry.revision as i64;
+    let pools = serde_json::to_string(&registry.pools.values().collect::<Vec<_>>())
+        .map_err(|_| "地址池编码失败")?;
+    let policies = serde_json::to_string(&registry.policies).map_err(|_| "地址策略编码失败")?;
+    let live: Vec<_> = registry
+        .leases
+        .iter()
+        .filter(|l| l.state != "released")
+        .collect();
+    let live_ids: Vec<_> = live.iter().map(|l| l.id).collect();
+    let leases = serde_json::to_string(&live).map_err(|_| "地址租约编码失败")?;
+    let cleanup =
+        serde_json::to_string(&registry.forward_cleanup).map_err(|_| "清理状态编码失败")?;
+    database.on_transaction(move|tx|{
+        tx.query_one("SELECT pg_advisory_xact_lock(736196540)",&[]).map_err(|_|"地址池事务锁失败")?;
+        let current=tx.query_opt("SELECT revision FROM address_pool_defaults WHERE singleton FOR UPDATE",&[])
+            .map_err(|_|"读取地址池版本失败")?.map_or(0,|r|r.get::<_,i64>(0) as u64);
+        if current!=previous{return Err("地址池版本冲突，请刷新后重试".into());}
+        tx.execute("INSERT INTO address_pools AS p(pool_id,name,description)
+            SELECT * FROM jsonb_to_recordset($1::text::jsonb) AS r(pool_id text,name text,description text)
+            ON CONFLICT(pool_id) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description
+            WHERE (p.name,p.description) IS DISTINCT FROM (EXCLUDED.name,EXCLUDED.description)",&[&pools])
+            .map_err(|_|"保存地址池失败（名称可能重复）")?;
+        for (table,field) in [("address_pool_segments","segments"),("address_pool_exclusions","exclusions")]{
+            // Identifiers only come from the two compile-time constants above.
+            tx.execute(&format!("WITH desired AS MATERIALIZED (
+                SELECT pool_id,jsonb_array_elements_text({field})::cidr AS segment
+                FROM jsonb_to_recordset($1::text::jsonb) AS r(pool_id text,{field} jsonb)
+            ), removed AS (
+                DELETE FROM {table} s WHERE NOT EXISTS (
+                    SELECT 1 FROM desired d WHERE d.pool_id=s.pool_id AND d.segment=s.segment)
+            )
+            INSERT INTO {table}(pool_id,segment) SELECT pool_id,segment FROM desired
+            ON CONFLICT DO NOTHING"),&[&pools]).map_err(|_|"更新池内地址段失败")?;
+        }
+        tx.execute("INSERT INTO address_pool_defaults VALUES(TRUE,$1,$2,$3)
+            ON CONFLICT(singleton) DO UPDATE SET ipv4_pool_id=EXCLUDED.ipv4_pool_id,
+            ipv6_pool_id=EXCLUDED.ipv6_pool_id,revision=EXCLUDED.revision",&[&default4,&default6,&revision])
+            .map_err(|_|"保存主地址池失败")?;
+        tx.execute("WITH desired AS MATERIALIZED (SELECT key,value FROM jsonb_each($1::text::jsonb)),
+            removed AS (DELETE FROM user_address_policies p WHERE NOT EXISTS(SELECT 1 FROM desired WHERE key=p.user_id))
+            INSERT INTO user_address_policies AS p
+            SELECT key,value->'ipv4'->>'mode',value->'ipv4'->>'pool_id',(value->'ipv4'->>'address')::inet,
+                value->'ipv6'->>'mode',value->'ipv6'->>'pool_id',(value->'ipv6'->>'address')::inet FROM desired
+            ON CONFLICT(user_id) DO UPDATE SET ipv4_mode=EXCLUDED.ipv4_mode,ipv4_pool_id=EXCLUDED.ipv4_pool_id,
+                ipv4_address=EXCLUDED.ipv4_address,ipv6_mode=EXCLUDED.ipv6_mode,ipv6_pool_id=EXCLUDED.ipv6_pool_id,
+                ipv6_address=EXCLUDED.ipv6_address WHERE p IS DISTINCT FROM EXCLUDED",&[&policies])
+            .map_err(|_|"保存分配策略失败")?;
+        tx.execute("UPDATE address_leases SET state='released',updated_at=CURRENT_TIMESTAMP
+            WHERE state<>'released' AND NOT(lease_id=ANY($1))",&[&live_ids]).map_err(|_|"更新地址占用失败")?;
+        tx.execute("INSERT INTO address_leases AS l(lease_id,user_id,address,pool_id,state)
+            SELECT * FROM jsonb_to_recordset($1::text::jsonb) AS r(id uuid,user_id text,address inet,pool_id text,state text)
+            ON CONFLICT(lease_id) DO UPDATE SET pool_id=EXCLUDED.pool_id,state=EXCLUDED.state,updated_at=CURRENT_TIMESTAMP
+            WHERE (l.pool_id,l.state) IS DISTINCT FROM (EXCLUDED.pool_id,EXCLUDED.state)",&[&leases])
+            .map_err(|_|"地址已被占用或租约保存失败")?;
+        tx.execute("INSERT INTO address_forward_cleanup AS c
+            SELECT * FROM jsonb_to_recordset($1::text::jsonb) AS r(device_id uuid,forward_id text,node_id text,acknowledged boolean)
+            ON CONFLICT(device_id,forward_id) DO UPDATE SET acknowledged=EXCLUDED.acknowledged
+            WHERE c.acknowledged IS DISTINCT FROM EXCLUDED.acknowledged",&[&cleanup]).map_err(|_|"保存转发清理确认失败")?;
+        tx.execute("DELETE FROM address_pools WHERE NOT(pool_id=ANY($1))",&[&ids]).map_err(|_|"地址池仍有引用，无法删除")?;
+        if let Some((users,devices))=documents{
+            db::PgStore::put_document_in(tx,"users",&users)?;
+            db::PgStore::put_document_in(tx,"devices",&devices)?;
+        }
+        if let Some((id,user,ipv4,ipv6))=restore{
+            tx.execute("UPDATE port_forward_allocations a
+                SET state='applying',error_message=NULL,expires_at=NULL,updated_at=CURRENT_TIMESTAMP,
+                    config_version=config_version+1
+                FROM user_forward_policies p,forward_entries e
+                WHERE a.device_id=$1 AND a.user_id=$2 AND a.target_address IN ($3,$4)
+                    AND a.state='error' AND a.expires_at>CURRENT_TIMESTAMP
+                    AND p.user_id=a.user_id AND p.enabled AND p.max_active_forwards>0
+                    AND e.entry_id=a.entry_id AND e.enabled AND e.archived_at IS NULL
+                    AND p.allowed_entry_ids::jsonb ? e.entry_id AND p.allowed_families::jsonb ? e.family
+                    AND p.allowed_protocols::jsonb @> a.protocols::jsonb
+                    AND (p.allowed_target_ports IS NULL OR p.allowed_target_ports::jsonb @> jsonb_build_array(a.target_port))",
+                &[&id,&user,&ipv4,&ipv6]).map_err(|_|"恢复设备转发失败")?;
+        }
+        tx.execute("INSERT INTO pmman_audit_events(event_type,resource_type) VALUES('address-pools.updated','address-pools')",&[])
+            .map_err(|_|"写入地址池审计失败")?;
+        Ok(())
+    })
 }
 
 pub(super) fn initialize(state: &AppState) -> Result<(), String> {
@@ -702,8 +888,8 @@ pub(super) fn initialize(state: &AppState) -> Result<(), String> {
         );
         registry.default4 = id.clone();
         registry.default6 = id;
-        let users = state.users.read().expect("users poisoned");
         let devices = state.devices.read().expect("devices poisoned");
+        let users = state.users.read().expect("users poisoned");
         for u in users.values().filter(|u| u.address_mode == "fixed") {
             let convert = |s: &Option<String>, f| -> FamilyPolicy {
                 let value = s.as_ref().unwrap();
@@ -932,6 +1118,57 @@ pub(super) async fn edit(
 ) -> Result<Json<PoolList>, ApiError> {
     edit_pool(state, headers, Some(id), input)
 }
+/// Exclusions are global. Changing a different pool must not invalidate
+/// an address reservation or exhaust either primary address family.
+fn validate_effective_ranges(
+    state: &AppState,
+    registry: &Registry,
+    users: &HashMap<String, UserAccount>,
+) -> Result<(), ApiError> {
+    let excluded = allocation_exclusions(state, registry);
+    let mut ranges = HashMap::new();
+    for (family, id) in [(4, &registry.default4), (6, &registry.default6)] {
+        let pool = registry.pools.get(id).ok_or_else(|| bad("主池不存在"))?;
+        let effective = pool.ranges(family, &excluded);
+        if effective.is_empty() {
+            return Err(conflict(format!(
+                "保留项或节点网关会耗尽 IPv{family} 主地址池"
+            )));
+        }
+        ranges.insert((family, id.as_str()), effective);
+    }
+    for user in users.values() {
+        let Some(policy) = registry.policies.get(&user.user_id) else {
+            continue;
+        };
+        for (family, fp) in [(4, &policy.ipv4), (6, &policy.ipv6)] {
+            if fp.mode == "automatic" {
+                continue;
+            }
+            let ip = valid_host(
+                fp.address.as_deref().ok_or_else(|| bad("固定地址缺失"))?,
+                family,
+            )
+            .map_err(bad)?;
+            let allowed = if fp.mode == "manual" {
+                !in_ranges(ip, &excluded)
+            } else {
+                let pool = registry.pool_for(fp, family).map_err(bad)?;
+                let effective = ranges
+                    .entry((family, pool.pool_id.as_str()))
+                    .or_insert_with(|| pool.ranges(family, &excluded));
+                in_ranges(ip, effective)
+            };
+            if !allowed {
+                return Err(conflict(format!(
+                    "修改会移除用户 {} 的固定地址 {ip}，请先调整其策略",
+                    user.username
+                )));
+            }
+        }
+    }
+    Ok(())
+}
 fn edit_pool(
     state: AppState,
     headers: HeaderMap,
@@ -970,28 +1207,7 @@ fn edit_pool(
     let mut next = current.clone();
     next.pools.insert(p.pool_id.clone(), p.clone());
     validate(&next).map_err(bad)?;
-    for u in users.values() {
-        let policy = next.policy(u);
-        for (family, fp) in [(4, &policy.ipv4), (6, &policy.ipv6)] {
-            if fp.mode == "pool_fixed"
-                && next.pool_for(fp, family).map_err(bad)?.pool_id == p.pool_id
-            {
-                let ip = valid_host(
-                    fp.address
-                        .as_deref()
-                        .ok_or_else(|| bad("固定策略缺少地址"))?,
-                    family,
-                )
-                .map_err(bad)?;
-                if !in_ranges(ip, &p.ranges(family, &allocation_exclusions(&state, &next))) {
-                    return Err(conflict(format!(
-                        "修改会移除用户 {} 的池内固定地址 {}",
-                        u.username, ip
-                    )));
-                }
-            }
-        }
-    }
+    validate_effective_ranges(&state, &next, &users)?;
     save(&state, current.revision, &mut next, &users, &devices, false).map_err(storage)?;
     let result = list_view(&state, &next);
     *guard = Some(next);
@@ -1020,28 +1236,7 @@ pub(super) async fn defaults(
     next.default4 = input.ipv4_pool_id;
     next.default6 = input.ipv6_pool_id;
     validate(&next).map_err(bad)?;
-    // Following-primary fixed addresses must remain valid after a default change.
-    for u in users.values() {
-        let p = next.policy(u);
-        for (f, p) in [(4, &p.ipv4), (6, &p.ipv6)] {
-            if p.mode == "pool_fixed"
-                && p.pool_id.is_none()
-                && !in_ranges(
-                    valid_host(p.address.as_deref().ok_or_else(|| bad("固定地址缺失"))?, f)
-                        .map_err(bad)?,
-                    &next
-                        .pool_for(p, f)
-                        .map_err(bad)?
-                        .ranges(f, &allocation_exclusions(&state, &next)),
-                )
-            {
-                return Err(conflict(format!(
-                    "用户 {} 的固定地址不在新主池中，请先调整其策略",
-                    u.username
-                )));
-            }
-        }
-    }
+    validate_effective_ranges(&state, &next, &users)?;
     save(&state, current.revision, &mut next, &users, &devices, false).map_err(storage)?;
     let view = list_view(&state, &next);
     *guard = Some(next);
@@ -1121,6 +1316,7 @@ pub(super) async fn get_policy(
     let u = users
         .get(&username)
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "用户不存在"))?;
+    expected_user(&headers, &u.user_id).map_err(expected_user_error)?;
     let guard = state.address_pools.read().unwrap();
     let r = guard.as_ref().ok_or_else(|| storage("地址池尚未初始化"))?;
     Ok(Json(PolicyView {
@@ -1149,6 +1345,7 @@ pub(super) async fn set_policy(
     let u = users
         .get(&username)
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "用户不存在"))?;
+    expected_user(&headers, &u.user_id).map_err(expected_user_error)?;
     let current = guard.as_ref().ok_or_else(|| storage("地址池尚未初始化"))?;
     if current.revision != input.revision {
         return Err(conflict("配置已变更，请刷新后重试"));
@@ -1187,10 +1384,8 @@ pub(super) async fn set_policy(
             {
                 return Err(bad("固定地址不属于所选地址池的可用范围"));
             }
-            if p.mode == "manual" {
-                if p.pool_id.is_some() {
-                    return Err(bad("手动指定不能同时绑定地址池"));
-                }
+            if p.mode == "manual" && p.pool_id.is_some() {
+                return Err(bad("手动指定不能同时绑定地址池"));
             }
             p.address = Some(ip.to_string());
         }
@@ -1221,7 +1416,10 @@ pub(super) async fn set_policy(
         user.reserved_ipv6 = None;
     }
     let view = PolicyView {
-        revision: current.revision + 1,
+        revision: current
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| storage("地址池版本溢出"))?,
         policy: input.policy,
         current_ipv4: user.leased_ipv4.clone(),
         current_ipv6: user.leased_ipv6.clone(),

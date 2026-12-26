@@ -37,8 +37,8 @@ fn eligible(
         && device.public_key == registration.advertisement.public_key
         && registration.seen > Utc::now() - Duration::seconds(30)
         && users
-            .values()
-            .any(|u| u.user_id == device.user_id && u.enabled)
+            .get(&device.username)
+            .is_some_and(|u| u.user_id == device.user_id && u.enabled)
 }
 
 pub(super) async fn advertise(
@@ -54,7 +54,7 @@ pub(super) async fn advertise(
     }
     input.candidates.sort();
     input.candidates.dedup();
-    let my_node_id = {
+    let (my_node_id, generation) = {
         let devices = state.devices.read().expect("device registry poisoned");
         devices
             .get(&id)
@@ -63,7 +63,7 @@ pub(super) async fn advertise(
                     && d.status == "active"
                     && d.public_key == input.public_key
             })
-            .map(|device| device.node_id.clone())
+            .map(|device| (device.node_id.clone(), device.config_version))
             .ok_or(StatusCode::NOT_FOUND)?
     };
     let (probe_endpoint, node_id, rate_limit, relay_node_id, relay_rate_limit) = {
@@ -92,7 +92,12 @@ pub(super) async fn advertise(
     // master instead of rejecting every hostname as an unhealthy relay. Keep
     // IPv4 first because most NATed clients publish an IPv4 underlay and the
     // node's UDP listener is dual-stack.
-    let relay = resolve_relay_endpoint(&probe_endpoint).await?;
+    let relay = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        resolve_relay_endpoint(&probe_endpoint),
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
     let devices = state.devices.read().expect("device registry poisoned");
     let users = state.users.read().expect("user registry poisoned");
     // DNS resolution above yields to account/device lifecycle operations.
@@ -100,6 +105,21 @@ pub(super) async fn advertise(
     // advertisement must not recreate a deleted/revoked directory entry or
     // return other peers to a deleted or replaced account.
     revalidate_advertiser(&devices, &users, &principal, id, &input.public_key)?;
+    if devices
+        .get(&id)
+        .is_none_or(|d| d.config_version != generation || d.node_id != my_node_id)
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    if !state
+        .nodes
+        .read()
+        .expect("node registry poisoned")
+        .get(&relay_node_id)
+        .is_some_and(|n| node_is_connectable(n) && n.probe_endpoint == probe_endpoint)
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let mut entries = state.p2p.write().expect("p2p registry poisoned");
     entries.retain(|device_id, entry| {
         devices

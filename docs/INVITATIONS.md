@@ -81,11 +81,11 @@ Compose 和部署生成器透传此可选配置，默认空值；常规升级保
 Linux 测试在本地 WSL，Windows MSVC 构建在本地执行。显式 PostgreSQL 测试仅接受数据库名含 `pmman_invitation_test` 的专属数据库，每次建立随机 schema 并清理自己的 schema，禁止指向生产库：
 
 ```sh
-cargo test --locked --manifest-path protocol/Cargo.toml
-cargo test --locked --manifest-path server/Cargo.toml
+cargo test --locked --manifest-path protocol/Cargo.toml --target x86_64-unknown-linux-musl
+cargo test --locked --manifest-path server/Cargo.toml --target x86_64-unknown-linux-musl
 PMMAN_INVITATION_TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:55483/pmman_invitation_test \
-  cargo test --locked --manifest-path server/Cargo.toml invitations -- --include-ignored
-python3 scripts/verify-compose.py --image pmman-network/master:<local-test-tag>
+  cargo test --locked --manifest-path server/Cargo.toml --target x86_64-unknown-linux-musl invitations -- --include-ignored
+python3 scripts/verify-compose.py --image pmman-network/master:compose-test
 ```
 
 Compose 验收使用临时项目、随机密码和独立卷，覆盖空环境、嵌入网页、注册、授权、数据库故障、重启和替换。可选 `--browser-state artifacts/<test-dir>` 暂停供浏览器使用，完成后在该目录放置 `done`，仅用于本地隔离测试。

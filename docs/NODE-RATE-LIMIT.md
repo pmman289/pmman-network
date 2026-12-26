@@ -14,18 +14,18 @@ WireGuard 网关 peer 指向应用管理的本地 UDP 代理，只有网关密�
 
 客户端控制接收/发送节奏可使 TCP 反馈跟随规则，但下载限速无法阻止已抵达网卡的 UDP 洪泛，恶意修改客户端也可绕过规则。生产环境如需要不可绕过的总带宽/防滥用必须增加服务端兜底，本功能不宣称具备该能力。
 
-## 准出证据
+## 验证方式
 
-- 主控权限、参数校验、旧存储兼容、保存失败不变更、重注册/重启保留。
-- 管理页面标准组件、上下行保存/回显、0 提示、错误恢复；客户端每节点及当前连接显示。
-- 确定时间的令牌桶、共享预算、上下行隔离、动态变更、有界队列及直连绕过测试。
-- 本地 MSVC/WSL musl 构建，前后端 lint/type/build，安装包包含新 sidecar。
-- txgz 主控部署，真实 Windows 节点网关与双栈业务限速通过：配置 2/3 Mbps 时实测上行 1.879 Mbps、下行 2.875 Mbps；在线降为 1/1 Mbps 后实测上行 0.936 Mbps、下行 0.952 Mbps。验收同时断言 WireGuard peer endpoint 为本地 `127.0.0.1:<port>`，确认没有绕过客户端限速代理；断开后服务、探针、节点临时 peer 和限速配置均完成清理/恢复。
-- P2P 直连路径使用独立 UDP socket 和 direct 分支，不调用节点 RateLimiter；节点 relay 才进入对应节点预算。service P2P 回归覆盖直连/relay 切换，真实双机公网验收覆盖 directTxBytes 与 relayTxBytes；节点限速验收使用网关路径，不把 P2P 直连流量计入节点网关速率。
-- 用户已明确跳过 Hyper-V P2P，不启动此类测试，不把 fixture/回环单元测试替代真实公网吞吐证据。
+单元测试覆盖令牌桶、上下行独立额度、共享中转预算、在线收紧、队列上界、零值及错误输入。纯逻辑和 Linux 独立探针检查不能代表真实 Windows 公网速率。
 
-### 2026-10-06 实际准出记录
+真实限速验证只能在经授权的专用场中进行。参照[实际隧道验收](DEMO.md)准备支持联网且已提权的 Hyper-V SYSTEM broker 来宾、独立的 HTTPS 测试主控、已启用的独享测试节点和独立账号。部署与凭据两份文件均要求同一个 `profile` 和 `master`。测试节点、入口及公钥必须与主控一致。另在部署文件添加 `rate_test`，包含 `exclusive=true`、`node_id`、`entry_id`、`client_user`、`probe_ipv4`、`probe_ipv6`、`probe_port`。测试期间不要由其他管理员调整该节点。
 
-- WSL service 全量测试 16/16 通过；新增限速代理真实 loopback/underlay 双向转发测试；protocol 5/5 通过。
-- Windows MSVC release sidecar 构建通过；txgz 公网限速验收使用真实 WireGuard 双栈路径、2 MiB 流量样本、在线心跳更新和配置恢复，结果 `txgz_rate_limit_verification=passed`。
-- 修复的关键问题：WireGuard 握手等待逻辑不得把 peer endpoint 从本地代理改回公网 endpoint；NodeProxy 使用 loopback socket 接入 WireGuard、wildcard socket 发送/接收公网 UDP，避免以 `127.0.0.1` 作为公网源地址。
+在可通过隧道访问的独立业务机上，用环境中准备的 RFC 1918 与 ULA 地址启动临时业务服务。不得占用节点或主控的 IP、DNS 或端口。仅允许测试客户端访问。默认端口 18081，探针在 900 秒后自动停止。
+
+```bash
+python3 scripts/txgz/rate_probe.py --ipv4 "$PROBE_V4" --ipv6 "$PROBE_V6" --port 18081 --size 8388608 --duration 900
+```
+
+由来宾调用 `scripts/verify-txgz-rate-limit.ps1 -PublicAcceptance`，显式传入 `-DeploymentPath`、`-CredentialsPath`、`-ServicePath`、`-OutFile`。初始默认上传 2、下载 3 Mbps。先验证本机 WireGuard 网关公钥与代理 endpoint，再测试 IPv4 下载和 IPv6 上传，每次核对请求 ID、实际长度及网关收发增量。在线调整为 1/1 Mbps，保持同一代设备和地址，确认新限制、双向传输均有足量数据且变慢。脚本最后断开、撤销会话并核对限速还原。
+
+更新携带原上下行额度，主控只允许当前仍启用且额度一致的条件写入。出现 412 或其他管理员变更时，优先保护他人的更新，检查 `cleanup_errors`、原始限速与当前部署状态，再由授权人员决定如何恢复。脚本未通过或无法执行时不能宣称真实限速达标。历史线上数据仅见[历史记录](PROGRESS.md)。

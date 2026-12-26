@@ -30,10 +30,7 @@ watch(
     if (!user) return;
     loading.value = true;
     try {
-      const [v, e] = await Promise.all([
-        invitationApi.policy(user.username),
-        api.portForwardEntries(),
-      ]);
+      const [v, e] = await Promise.all([invitationApi.policy(user), api.portForwardEntries()]);
       if (current !== revision) return;
       view.value = v;
       draft.value = cloneInvitation(v.policy);
@@ -47,12 +44,20 @@ watch(
   { immediate: true },
 );
 async function save() {
-  if (!props.user || !grantForm.value?.valid()) return;
+  if (saving.value || !props.user || !grantForm.value?.valid()) return;
+  if (
+    [draft.value.max_unused, draft.value.daily_limit, draft.value.valid_days].some(
+      (v) => !Number.isInteger(v),
+    )
+  ) {
+    ElMessage.error('请填写未使用码上限、每日生成上限和有效天数');
+    return;
+  }
   if (!(await confirmAction('保存邀请授权？尚未使用的邀请码立即采用新权限，已注册用户不受影响。')))
     return;
   saving.value = true;
   try {
-    await invitationApi.savePolicy(props.user.username, cloneInvitation(draft.value));
+    await invitationApi.savePolicy(props.user, cloneInvitation(draft.value));
     ElMessage.success('邀请授权已保存');
     emit('close');
   } catch (e) {
@@ -80,14 +85,16 @@ async function save() {
       type="warning"
       :closable="false"
     />
-    <el-form v-if="view" label-width="110px" :disabled="saving" @submit.prevent="save">
+    <el-form v-if="view" label-position="top" :disabled="saving" @submit.prevent="save">
       <el-form-item label="允许邀请"><el-switch v-model="draft.enabled" /></el-form-item>
-      <el-form-item label="未使用码上限"
-        ><el-input-number v-model="draft.max_unused" :min="1" :max="10000" :precision="0"
-      /></el-form-item>
-      <el-form-item label="每日生成上限"
-        ><el-input-number v-model="draft.daily_limit" :min="1" :max="10000" :precision="0"
-      /></el-form-item>
+      <div class="form-grid">
+        <el-form-item label="未使用码上限"
+          ><el-input-number v-model="draft.max_unused" :min="1" :max="10000" :precision="0"
+        /></el-form-item>
+        <el-form-item label="每日生成上限"
+          ><el-input-number v-model="draft.daily_limit" :min="1" :max="10000" :precision="0"
+        /></el-form-item>
+      </div>
       <el-form-item label="有效天数"
         ><el-input-number v-model="draft.valid_days" :min="1" :max="365" :precision="0"
       /></el-form-item>

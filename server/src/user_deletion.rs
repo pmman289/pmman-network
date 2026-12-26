@@ -48,6 +48,7 @@ pub(super) async fn delete_user(
     let mut devices = state.devices.write().expect("device registry poisoned");
     let mut users = state.users.write().expect("user registry poisoned");
     let expected_id = guard(&users, &username, &actor.user_id).map_err(|(s, m)| error(s, m))?;
+    expected_user(&headers, &expected_id).map_err(expected_user_error)?;
     let database = state.database.as_ref().ok_or_else(|| {
         error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -78,7 +79,7 @@ pub(super) async fn delete_user(
             return Err("账户身份已变化，请刷新后重试".into());
         }
         // Devices are the runtime-authoritative generation under its write lock.
-        for device in next_devices.values_mut().filter(|d| d.user_id == id) {
+        for device in next_devices.values_mut().filter(|d| d.user_id == id && d.status != "released") {
             device.status = "revoked".into();
             device.last_seen_at = Utc::now();
         }
@@ -97,7 +98,12 @@ pub(super) async fn delete_user(
             .map_err(|_| "删除端口转发授权失败")?;
         tx.execute("DELETE FROM user_address_policies WHERE user_id=$1", &[&id])
             .map_err(|_| "删除地址分配策略失败")?;
-        tx.execute("UPDATE address_leases SET state='releasing',updated_at=CURRENT_TIMESTAMP WHERE user_id=$1 AND state<>'released'", &[&id])
+        let lease_state = if next_devices.values().any(|device| device.user_id == id && device.status != "released") {
+            "releasing"
+        } else {
+            "released"
+        };
+        tx.execute("UPDATE address_leases SET state=$2,updated_at=CURRENT_TIMESTAMP WHERE user_id=$1 AND state<>'released'", &[&id, &lease_state])
             .map_err(|_| "撤销地址租约失败")?;
         // Revoke unlimited codes too, even when previously redeemed. Preserve
         // used single-use codes, all registration snapshots and all audit rows.
@@ -119,6 +125,14 @@ pub(super) async fn delete_user(
                 .collect();
             *devices = next_devices;
             *users = next;
+            if let Some(registry) = state
+                .address_pools
+                .write()
+                .expect("address pools poisoned")
+                .as_mut()
+            {
+                registry.refresh(&users, &devices);
+            }
             invalidate_user_sessions(&state, &id);
             state
                 .p2p
@@ -139,10 +153,8 @@ pub(super) async fn delete_user(
 }
 
 pub(super) fn prior_device_cleanup_confirmed(state: &AppState, device: &Device) -> bool {
-    if device.node_id == "legacy" {
-        return state.gateway.interface.as_ref().is_none_or(|interface| {
-            remove_gateway_peer(&state.gateway, interface, &device.public_key).is_ok()
-        });
+    if device.local_gateway() {
+        return device.status != "active" && !device.gateway_cleanup_pending(&state.gateway);
     }
     state
         .nodes
@@ -169,59 +181,15 @@ pub(super) fn retry_legacy_cleanup(state: &AppState) -> Result<(), String> {
 
 fn retry_legacy_cleanup_with(
     state: &AppState,
-    mut remove: impl FnMut(&str, &str) -> Result<(), String>,
+    remove: impl FnMut(&str, &str) -> Result<(), String>,
 ) -> Result<(), String> {
-    let Some(database) = state.database.as_ref() else {
-        return Ok(());
-    };
     let mut devices = state.devices.write().expect("device registry poisoned");
-    let users = state.users.read().expect("user registry poisoned");
-    let mut removed = Vec::new();
-    for device in devices.values().filter(|device| {
-        device.node_id == "legacy"
-            && device.status == "revoked"
-            && !users.values().any(|user| user.user_id == device.user_id)
-    }) {
-        if let Some(interface) = &state.gateway.interface {
-            remove(interface, &device.public_key)?;
-        }
-        removed.push((device.device_id, device.user_id.clone()));
-    }
-    if removed.is_empty() {
-        return Ok(());
-    }
-    let mut next = devices.clone();
-    let mut address_registry = state.address_pools.write().expect("address pools poisoned");
-    let mut confirmed = Vec::new();
-    for (device_id, id) in removed {
-        let device = devices.get(&device_id).expect("device disappeared");
-        if address_pools::prepare_forward_cleanup(
-            state,
-            &mut address_registry,
-            &users,
-            &devices,
-            device,
-            true,
-            true,
-        )? {
-            confirmed.push((device_id, id));
-        }
-    }
-    let next = database.on_transaction(move |tx| {
-        for (device_id, id) in confirmed {
-            let pending: bool = tx.query_one("SELECT EXISTS(SELECT 1 FROM port_forward_allocations WHERE user_id=$1 AND state NOT IN ('released','expired'))", &[&id])
-                .map_err(|_| "读取待释放转发失败")?.get(0);
-            if !pending {
-                next.get_mut(&device_id).expect("device disappeared").status = "released".into();
-            }
-        }
-        let payload = serde_json::to_string(&next).map_err(|_| "设备记录编码失败")?;
-        tx.execute("INSERT INTO pmman_documents(document_key,payload) VALUES('devices',$1) ON CONFLICT(document_key) DO UPDATE SET payload=EXCLUDED.payload,revision=pmman_documents.revision+1,updated_at=CURRENT_TIMESTAMP", &[&payload])
-            .map_err(|_| "保存网关清理状态失败")?;
-        Ok(next)
+    let cleanup = lifecycle::reconcile_gateway_with(state, &mut devices, None, remove);
+    // A broken interface must not block unrelated withdrawals that succeeded.
+    release_orphans(state, &mut devices, |device| {
+        device.local_gateway() && prior_device_cleanup_confirmed(state, device)
     })?;
-    *devices = next;
-    Ok(())
+    cleanup
 }
 
 /// A revoked orphan holds its old addresses until its owning node confirms
@@ -235,30 +203,40 @@ pub(super) fn confirm_device_cleanup(
     if !report.cleanup_ok {
         return Ok(());
     }
+    let mut devices = state.devices.write().expect("device registry poisoned");
+    release_orphans(state, &mut devices, |device| {
+        device.belongs_to_node(node_id)
+            && !report.applied.iter().any(|peer| {
+                peer.device_id == device.device_id || peer.public_key == device.public_key
+            })
+            && !report.errors.iter().any(|peer| {
+                peer.device_id == device.device_id || peer.public_key == device.public_key
+            })
+    })
+}
+
+fn release_orphans(
+    state: &AppState,
+    devices: &mut HashMap<Uuid, Device>,
+    peer_removed: impl Fn(&Device) -> bool,
+) -> Result<(), String> {
     let Some(database) = state.database.as_ref() else {
         return Ok(());
     };
-    let mut devices = state.devices.write().expect("device registry poisoned");
     let users = state.users.read().expect("user registry poisoned");
+    let owners: HashSet<_> = users.values().map(|user| user.user_id.as_str()).collect();
     let candidates: Vec<_> = devices
         .values()
         .filter(|device| {
-            device.node_id == node_id
-                && device.status == "revoked"
-                && !users.values().any(|user| user.user_id == device.user_id)
-                && !report.applied.iter().any(|peer| {
-                    peer.device_id == device.device_id || peer.public_key == device.public_key
-                })
-                && !report.errors.iter().any(|peer| {
-                    peer.device_id == device.device_id || peer.public_key == device.public_key
-                })
+            device.status == "revoked"
+                && !owners.contains(device.user_id.as_str())
+                && peer_removed(device)
         })
         .map(|device| (device.device_id, device.user_id.clone()))
         .collect();
     if candidates.is_empty() {
         return Ok(());
     }
-    let mut next = devices.clone();
     let mut address_registry = state.address_pools.write().expect("address pools poisoned");
     let mut confirmed = Vec::new();
     for (device_id, id) in candidates {
@@ -267,7 +245,7 @@ pub(super) fn confirm_device_cleanup(
             state,
             &mut address_registry,
             &users,
-            &devices,
+            devices,
             device,
             true,
             true,
@@ -275,23 +253,55 @@ pub(super) fn confirm_device_cleanup(
             confirmed.push((device_id, id));
         }
     }
-    let next = database.on_transaction(move |tx| {
-        for (device_id, id) in confirmed {
-            let pending: bool = tx.query_one(
-                "SELECT EXISTS(SELECT 1 FROM port_forward_allocations WHERE user_id=$1 AND state NOT IN ('released','expired'))", &[&id],
-            ).map_err(|_| "读取待释放转发失败")?.get(0);
-            if !pending {
-                if let Some(device) = next.get_mut(&device_id) {
-                    device.status = "released".into();
-                }
-            }
+    if confirmed.is_empty() {
+        return Ok(());
+    }
+    let mut next = devices.clone();
+    let released = database.on_transaction(move |tx| {
+        let ids: Vec<_> = confirmed.iter().map(|(_, id)| id.clone()).collect();
+        let pending: HashSet<String> = tx
+            .query(
+                "SELECT DISTINCT user_id FROM port_forward_allocations WHERE user_id=ANY($1)
+             AND state NOT IN ('released','expired')",
+                &[&ids],
+            )
+            .map_err(|_| "读取待释放转发失败")?
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        let mut released_users = HashSet::new();
+        for (device_id, id) in confirmed
+            .into_iter()
+            .filter(|(_, id)| !pending.contains(id))
+        {
+            next.get_mut(&device_id).expect("device disappeared").status = "released".into();
+            released_users.insert(id);
         }
+        if released_users.is_empty() {
+            return Ok(None);
+        }
+        // Historical accounts can own more than one device. Never free a
+        // sibling's addresses before its own gateway has also acknowledged.
+        for device in next.values().filter(|device| device.status != "released") {
+            released_users.remove(&device.user_id);
+        }
+        let ids: Vec<_> = released_users.into_iter().collect();
+        tx.execute(
+            "UPDATE address_leases SET state='released',updated_at=CURRENT_TIMESTAMP
+            WHERE user_id=ANY($1) AND state<>'released'",
+            &[&ids],
+        )
+        .map_err(|_| "保存地址释放状态失败")?;
         let payload = serde_json::to_string(&next).map_err(|_| "设备记录编码失败")?;
-        tx.execute("INSERT INTO pmman_documents(document_key,payload) VALUES('devices',$1) ON CONFLICT(document_key) DO UPDATE SET payload=EXCLUDED.payload,revision=pmman_documents.revision+1,updated_at=CURRENT_TIMESTAMP", &[&payload])
-            .map_err(|_| "保存地址释放状态失败")?;
-        Ok(next)
+        db::PgStore::put_document_in(tx, "devices", &payload)?;
+        Ok(Some(next))
     })?;
-    *devices = next;
+    if let Some(next) = released {
+        *devices = next;
+        if let Some(registry) = address_registry.as_mut() {
+            registry.refresh(&users, devices);
+        }
+    }
     Ok(())
 }
 

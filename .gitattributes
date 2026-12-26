@@ -1,5 +1,22 @@
 * text=auto
+*.vue text eol=lf
+*.ts text eol=lf
+*.css text eol=lf
+*.mjs text eol=lf
+*.js text eol=lf
+*.json text eol=lf
+*.html text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
 
 # These inputs are SHA-256 validated; Windows checkout must not rewrite them.
-/service/resources/cnipgen/* text eol=lf
+/client-core/resources/cnipgen/* text eol=lf
 /tools/cnipgen/*.py text eol=lf
+*.go text eol=lf
+*.sh text eol=lf
+*.sql text eol=lf
+*.py text eol=lf
+
+/docker-compose.yml text eol=lf
+*.nsh text eol=lf
+*.yml text eol=lf

@@ -2,6 +2,8 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
+pub mod staging;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Manifest {
@@ -98,7 +100,23 @@ mod tests {
             published_at: "2026-10-06T00:00:00Z".into(),
             release_notes: vec![],
         };
-        m.signature = STANDARD.encode(key.sign(&m.signing_bytes().unwrap()).to_bytes());
+        // Shared wire-format vector with scripts/qa/client-release.test.mjs.
+        // A change in serde_json field ordering must not silently invalidate
+        // the verifier used by the Windows release pipeline.
+        let bytes = m.signing_bytes().unwrap();
+        assert_eq!(
+            bytes,
+            concat!(
+                r#"{"arch":"x64","channel":"stable","installerFile":"0.2.0/update.exe","#,
+                r#""mandatoryAfter":null,"minSupportedVersion":"0.0.1-alpha","platform":"windows","#,
+                r#""product":"pmman-network-client","publishedAt":"2026-10-06T00:00:00Z","#,
+                r#""releaseNotes":[],"sha256":""#,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                r#"","size":100,"version":"0.2.0"}"#
+            )
+            .as_bytes()
+        );
+        m.signature = STANDARD.encode(key.sign(&bytes).to_bytes());
         let public = STANDARD.encode(key.verifying_key().as_bytes());
         m.verify(&public, "stable").unwrap();
         m.version = "0.3.0".into();

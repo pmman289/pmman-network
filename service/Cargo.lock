@@ -753,11 +753,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "pmman-network-service"
-version = "0.1.22-alpha"
+name = "pmman-client-core"
+version = "0.2.0-alpha"
 dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "pmman-network-service"
+version = "0.2.0-alpha"
+dependencies = [
+ "base64 0.22.1",
  "chrono",
  "igd",
+ "pmman-client-core",
  "pmman-protocol",
  "semver",
  "serde",
@@ -776,6 +788,7 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "hmac",
+ "http 1.5.0",
  "prost",
  "rand",
  "regex",

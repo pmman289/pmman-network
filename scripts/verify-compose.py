@@ -7,6 +7,8 @@ Only this run's project, network, volume and temporary mounts are removed.
 """
 
 import argparse
+import base64
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -35,7 +37,13 @@ def main():
     args = parser.parse_args()
     repo = Path(__file__).resolve().parent.parent
     project = "pmman-compose-test-" + secrets.token_hex(5)
-    env = os.environ.copy()
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("PMMAN_", "DOCKER_", "COMPOSE_", "POSTGRES_", "PG"))}
+    env["DOCKER_HOST"] = "unix:///var/run/docker.sock"
+    if not re.fullmatch(r"pmman-network/master:[A-Za-z0-9_.-]+", args.image):
+        parser.error("expected a local PMMan master image")
+    if args.browser_state and not re.fullmatch(r"http://127\.0\.0\.1:[0-9]+", args.browser_origin):
+        parser.error("browser origin must be local")
     # Ignore any production Compose defaults or .env loaded by the developer.
     admin_password = secrets.token_hex(24)
     changed_password = secrets.token_hex(24)
@@ -46,7 +54,7 @@ def main():
         db_port = free_port()
     env.update({
         "PMMAN_POSTGRES_DB": "pmman", "PMMAN_POSTGRES_USER": "pmman",
-        "PMMAN_POSTGRES_PASSWORD": secrets.token_hex(24),
+        "PMMAN_POSTGRES_PASSWORD": secrets.token_hex(24) + ":@/",
         "PMMAN_ADMIN_PASSWORD": admin_password,
         "PMMAN_MASTER_IMAGE": args.image,
         "PMMAN_MASTER_PORT": str(port), "PMMAN_POSTGRES_PORT": str(db_port),
@@ -55,9 +63,11 @@ def main():
         "PMMAN_CLIENT_RELEASE_KEY_FILE": "/dev/null",
         "PMMAN_TRUSTED_PROXY_IPS": "",
     })
+    env["PMMAN_POSTGRES_PASSWORD_URL"] = urllib.parse.quote(env["PMMAN_POSTGRES_PASSWORD"], safe="")
     base_url = "http://127.0.0.1:" + str(port)
     passed = []
     token = ""
+    browser_script = None
 
     def check(condition, label):
         if not condition:
@@ -88,8 +98,12 @@ def main():
         def dc(*argv, required=True):
             return command(compose + list(argv), required=required)
 
-        def api(path, data=None, *, auth=True, expected=200, session=None, method=None):
-            headers = {}
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def api(path, data=None, *, auth=True, expected=200, session=None, method=None, node=None):
+            headers = {"X-PMMAN-NODE-TOKEN": node} if node else {}
+            if node:
+                auth = False
             if auth and (session or token):
                 headers["Authorization"] = "Bearer " + (session or token)
             if data is not None:
@@ -97,7 +111,7 @@ def main():
             request = urllib.request.Request(base_url + path, headers=headers,
                 data=json.dumps(data).encode() if data is not None else None, method=method)
             try:
-                with urllib.request.urlopen(request, timeout=15) as response:
+                with opener.open(request, timeout=15) as response:
                     status, body = response.status, response.read()
             except urllib.error.HTTPError as error:
                 status, body = error.code, error.read()
@@ -157,7 +171,7 @@ def main():
                   "invited account never inherits invitation privilege")
 
         try:
-            dc("up", "-d", "--wait", "--wait-timeout", "90")
+            dc("up", "-d", "--pull", "never", "--wait", "--wait-timeout", "90")
             healthy()
             check(api("/healthz", auth=False) == "ok", "empty Compose boot and /healthz")
             check(api("/admin", auth=False).startswith("<!doctype html>"), "embedded admin HTML")
@@ -189,7 +203,7 @@ def main():
                 ["10.219.0.0/16", "fd77:219::/48"]})
             api("/v1/admin/settings/address-pool", {"ipv4_pool": "10.0.0.0/24",
                 "ipv6_pool": "fd00::/64"}, expected=409)
-            api("/v1/admin/nodes", {"node_id": "compose-test-node", "name": "Compose acceptance",
+            enrollment = api("/v1/admin/nodes", {"node_id": "compose-test-node", "name": "Compose acceptance",
                                     "route_table": "52001"})
             api("/v1/admin/port-forward/entries", {"entry_id": "compose-test-entry",
                 "node_id": "compose-test-node", "name": "Compose acceptance",
@@ -200,7 +214,7 @@ def main():
                 "max_active_forwards": 2, "allowed_entry_ids": ["compose-test-entry"],
                 "allowed_protocols": ["tcp", "udp"], "allowed_families": ["ipv4"]})
             check(sql("SELECT string_agg(version::text, ',' ORDER BY version) FROM schema_migrations")
-                  == "1,2,3,4,5", "versioned database migrations")
+                  == "1,2,3,4,5,6,7", "versioned database migrations")
             check(sql("SELECT count(*) FROM forward_entries") == "1", "entry persisted in PostgreSQL")
             register_page = api("/register", auth=False)
             check(register_page.startswith("<!doctype html>"), "public registration entry")
@@ -251,7 +265,10 @@ def main():
                 # No password is persisted. Token expires with this isolated lab.
                 script = ("if(location.origin === " + json.dumps(args.browser_origin) + ") {"
                     "sessionStorage.setItem('pmman-admin-session-v1', " + json.dumps(json.dumps(session)) + ");}")
-                (location / "auth-init.js").write_text(script)
+                with (location / "auth-init.js").open("x", encoding="utf-8") as init:
+                    browser_script = location / "auth-init.js"
+                    os.chmod(browser_script, 0o600)
+                    init.write(script)
                 print(f"BROWSER_UPSTREAM_PORT={port}", flush=True)
                 print("BROWSER_READY=true", flush=True)
                 deadline = time.monotonic() + 900
@@ -259,7 +276,8 @@ def main():
                     if time.monotonic() > deadline:
                         raise RuntimeError("browser acceptance timed out")
                     time.sleep(1)
-                (location / "auth-init.js").unlink()
+                browser_script.unlink()
+                browser_script = None
                 check(True, "browser acceptance completed")
             before = snapshot()
             dc("restart", "master")
@@ -280,8 +298,10 @@ def main():
             check(True, "registration fails closed while PostgreSQL is unavailable")
             api("/v1/admin/users", {"username": "must_not_persist", "password": user_password},
                 expected=500)
-            check(not any(u["username"] == "must_not_persist" for u in api("/v1/admin/users")),
-                  "failed database write does not mutate live user registry")
+            # The aggregated user list includes database-backed grants. Fail
+            # closed while unavailable. Verify non-persistence after recovery.
+            api("/v1/admin/users", expected=503)
+            check(api("/livez", auth=False) == "ok", "process stays alive during database outage")
             dc("restart", "master")
             time.sleep(2)
             result = dc("ps", "-a", "-q", "master").stdout.strip()
@@ -293,6 +313,8 @@ def main():
             healthy()
             token = login(changed_password)
             verify_persisted()
+            check(not any(u["username"] == "must_not_persist" for u in api("/v1/admin/users")),
+                  "failed database write does not mutate live user registry")
             check(snapshot() == before, "database restart preserves durable documents")
             # Also verify recovery without restarting the master process.
             dc("restart", "postgres")
@@ -304,12 +326,35 @@ def main():
             token = login(changed_password)
             verify_persisted()
             check(snapshot() == before, "container replacement preserves PostgreSQL data")
-            # Exercise actual master HTTP + PostgreSQL after all restarts.
-            # The legacy fixture has no WireGuard interface and is not a
-            # substitute for real client/node traffic acceptance.
+            # Simulate the node's control exchange only. The kernel data path
+            # is independently exercised by scripts/qa/isolated_linux.py.
             client = api("/v1/auth/login", {"username": "compose_acceptance",
                 "password": user_password}, auth=False)["token"]
-            assigned = api("/v1/devices/register", {"public_key": "compose-route-fixture"}, session=client)
+            public = base64.b64encode(secrets.token_bytes(32)).decode()
+            api("/v1/devices/register", {"public_key": public}, session=client, expected=503)
+            check(not api("/v1/admin/devices"), "unconfigured legacy gateway cannot issue active leases")
+            node_token = enrollment["node_token"]
+            api("/v1/nodes/register", {
+                "node_id": "compose-test-node", "name": "Compose acceptance",
+                "probe_endpoint": "192.0.2.1:51931", "wireguard_endpoint": "192.0.2.1:51930",
+                "server_public_key": base64.b64encode(secrets.token_bytes(32)).decode(), "route_table": "52001",
+            }, node=node_token)
+            def heartbeat(applied):
+                return api("/v1/nodes/compose-test-node/heartbeat", {
+                    "applied": applied, "route_table": "52001", "cleanup_ok": True,
+                }, node=node_token)
+            heartbeat([])
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                connecting = executor.submit(api, "/v1/client/connections",
+                    {"node_id": "compose-test-node", "public_key": public}, session=client)
+                for _ in range(50):
+                    desired = heartbeat([])["active"]
+                    if desired or connecting.done():
+                        break
+                    time.sleep(.05)
+                if desired:
+                    heartbeat(desired)
+                assigned = connecting.result(timeout=15)
             expected_routes = {"10.219.0.0/16", "fd77:219::/48",
                                "10.219.77.0/27", "fd77:219:77::/64"}
             check(set(assigned["routes"]) == expected_routes,
@@ -333,14 +378,23 @@ def main():
                   "pool deletion removes only its derived routes")
             check(api("/v1/admin/settings/address-pool")["internal_cidrs"] ==
                   ["10.219.0.0/16", "fd77:219::/48"], "automatic routes never rewrite manual settings")
-            api(f"/v1/devices/{assigned['device_id']}/revoke", {"public_key": "compose-route-fixture"},
-                session=client, expected=204)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                revoking = executor.submit(api, f"/v1/devices/{assigned['device_id']}/revoke",
+                    {"public_key": public}, session=client, expected=204)
+                for _ in range(30):
+                    if not heartbeat(desired)["active"]:
+                        heartbeat([])
+                        break
+                    time.sleep(.05)
+                revoking.result(timeout=8)
             logs = dc("logs", "--no-color", "master").stdout
             check(all(secret not in logs for secret in (admin_password, changed_password, user_password,
-                invitation["code"], single["code"], pending["code"])), "master logs contain no invitation codes or passwords")
+                invitation["code"], single["code"], pending["code"], node_token, token, client, env["PMMAN_POSTGRES_PASSWORD"])), "master logs contain no invitation codes or passwords")
             check("Cannot start a runtime" not in logs, "no nested-runtime panic in final container")
             print(f"RESULT {len(passed)} checks passed", flush=True)
         finally:
+            if browser_script:
+                browser_script.unlink(missing_ok=True)
             dc("down", "-v", "--remove-orphans")
             check(not command(["docker", "ps", "-a", "-q", "--filter",
                 "label=com.docker.compose.project=" + project]).stdout.strip(), "test containers removed")

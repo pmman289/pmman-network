@@ -1,5 +1,34 @@
 # Development Progress
 
+## 2026-12-26 · 全项目重建与本地验收
+
+工作区保全点为 `30b888e`，工作分支 `codex/network-rebuild`。本次交付 Windows `0.2.0-alpha` 与 Linux `0.4.0-rc.6` 本地候选包。**没有推送、部署、正式签发或使用生产数据。** 下方早期记录仅代表当时版本。本文最新结果优先于历史验收记录。
+
+- Windows 客户端按身份快照、IPC、隧道、路由、续租、撤销和更新分层。管理端与注册入口重新设计，支持双主题、窄屏、条件写入和恢复。生产窗口嵌入真实前端资源。新版本首次安装与更新用不同 PE 用途字段，安装前兼顾签名、摘要和进程所有权。
+- 主控保留原有 91 个方法与路径组合，新增存活检查与管理员指标。Schema 7、旧文件迁移、绑定用户和节点身份、网关迁移回执与转发回收均已覆盖。旧节点注册及普通客户端无协商时保留原始返回格式。
+- 真实 Linux 网络验证包含双栈 WG 与 DNS、稳定心跳、真实 TCP/UDP 转发、失联隔离、同代恢复、断开旧设备后换址、节点崩溃和 DNAT 回收。回程日志与实际表号绑定，不能按全局优先级清表。
+- 实测主控 145 项、迁移器 6 项、节点 63 项常规和 2 项独立网络专测（40 项内核检查）、Go 27 项、Windows 原生 214 项、桌面 33 项、管理端 41 项、发布及密钥工具 16 项。PowerShell 5.1 和 7 每种环境均通过 527 条纯断言。部署与探针 40 项、运维 27 项、Compose 86 项。最终安装包逐项解压比对通过，真实主控浏览器流程 3 套与控制台 31 次 axe 扫描通过。
+- 同一 WSL 各 10 轮，32 人转发授权读取从 33 个请求降到 1 个，耗时中位数 33.243 → 0.939 ms。单独用户列表 p95 为 1.334 → 1.705 ms。完整对照见[测试记录](../.agent/TEST_REPORT.md)。
+- PostgreSQL 升级与回退在隔离库核对 20 张表和 12 项新约束。**降级前隔离节点**，旧版可将已撤权设备的旧映射继续下发。按[恢复手册](BACKUP-RESTORE.md)先核对、撤销再确认释放。
+- 环境限制。Hyper-V SYSTEM broker 请求目录不存在，未回退到物理 Windows 执行。未验证真实 Windows 安装、UAC、WebView2、驱动、升级回滚、P2P、限速或公网业务。Windows 包未做 Authenticode 正式签名。没有远程触发 CI。
+
+从[部署手册](DEPLOYMENT.md)、[发布与升级](RELEASES.md)、[迁移](DATABASE-POSTGRES.md)和[验收条件](DEMO.md)查阅操作细节。以下保留原始变更历史。
+
+## 客户端核心逻辑与平台适配器分层 — 2026-10-30
+
+- 新增 `client-core/` 独立 Rust crate，定义同步、有界超时、可取消的 `PlatformApiV1` 端口，以及隧道、路由、探测/MTU、DNS、防火墙、P2P、凭据、诊断和控制面接口；核心错误统一为阶段、错误码、可重试性和边界动作代码，核心不依赖 Windows API、Tauri、Tokio 或系统路径。
+- 连接编排器现在具备连接状态、防重复连接、幂等断开、逆序清理、部分路由安装清理、清理失败待处理状态，以及防火墙失败不覆盖已建立连接的警告结果。新增 fake adapter 测试覆盖这些路径。
+- 路由/AllowedIPs、IPv6 回程默认路由、MTU 计算、cnipgen 快照校验、端口转发期望规则、P2P 流量计数、会话重试和诊断脱敏均已放入核心；Windows `RouteManager` 已实现 `RoutePort`，其他 Windows 设备调用仍保留在现有 service 组合根中，后续按相同端口逐步迁移。
+- 修复 cnipgen 刷新脚本仍写入已删除 `service/resources/cnipgen` 的问题，生成器和 Rust `include_str!` 现在共用 `client-core/resources/cnipgen`，刷新前额外校验版本、重叠、特殊用途地址、IPv6 全球单播范围、排序、数量和哈希。
+- 验证：WSL 核心测试 18/18、service 完整测试 85/85、核心/service `cargo fmt --check` 和 `cargo check` 通过；Windows MSVC `scripts/build-client.ps1` 完成 service release、前端生产构建和 Tauri release 构建。未启动宿主机客户端、未修改主控、节点或生产网络配置。
+
+## 客户端核心与平台适配器分层 — 2026-10-30
+
+- 新增独立 `client-core/` Rust crate，核心层不依赖 Windows API、Tauri、系统命令、注册表、SCM、套接字监听或平台路径；提供 `PlatformApiV1`、结构化 `CoreError`、操作截止时间/取消上下文，以及隧道、路由、探测、DNS、防火墙、P2P、凭据、诊断和主控端口接口。
+- 迁移并内置 cnipgen 双栈规则快照、连接回滚状态机、连接清理冲突重试、路由/AllowedIPs 合成、MTU 计算、端口转发期望规则、P2P 流量计数和诊断脱敏逻辑。service 保留兼容 shim，现有 IPC、主控协议和 UI 数据结构不变。
+- service 当前的分流合成、WireGuard `AllowedIPs`、MTU 计算和端口转发防火墙期望规则已调用 `pmman-client-core`；旧 `service/resources/cnipgen` 副本已移入核心 crate，避免构建时存在两份规则来源。
+- `ssh wsl`：核心 crate 15 项测试通过，service `cargo check` 通过。service 全量测试本轮 89/91 通过，剩余 2 项为既有 `node_proxy` drop/UDP 时序测试的偶发失败，失败与本次核心迁移无关，未将其标记为全量通过。Windows MSVC 构建和真实网络验收尚未在本轮执行。
+
 ## 端口映射入口回程标记，生产 0.3.47 — 2026-10-25
 
 - 新增节点回程路由模块：映射首包保存入口 conntrack mark，仅在 DNAT reply 方向于路由查找前恢复 fwmark。默认保留低 16 位，使用高位 `0x504d0000/0xffff0000`、规则优先级 9000、独立表 52100 起；不标记原方向请求或普通代理流量。SNAT 继续使用通往客户端的节点网关地址，而非修改普通源策略。
@@ -1166,3 +1195,48 @@ Updated: 2026-10-25
 
 - 调整 `src-tauri/src/lib.rs` 的 get_status：IPC 请求失败及后台请求线程异常均只更新 message，提示后台服务暂时不可达、正在显示上次已知状态；保留 state、tunnelMode、认证和其他已知快照字段，避免仍连接时主界面与托盘误切换为“连接”。成功取得服务快照后仍整体更新。不增加 UI 协议字段。
 - 加载 vcvars64.bat 并启用静态 CRT 后，`cargo check --locked --manifest-path src-tauri/Cargo.toml --lib --target x86_64-pc-windows-msvc` 通过。仅进行 Cargo 编译检查，未执行或终止宿主机当前运行的 client/service，未运行打包脚本或修改 precheck，未访问生产环境；运行中的应用尚未加载本次源码修改。
+# 节点与客户端接入入口解耦 — 2026-10-27
+
+- 新增 PostgreSQL `node_access_entries` 表和入口持久化迁移；现有物理节点首次加载时幂等生成默认入口，节点注册不会覆盖管理员已经配置的入口。
+- 主控新增接入入口 CRUD。客户端节点列表按入口返回，保留物理节点健康、公钥、路由和 DNS 信息；新连接使用入口 endpoint，设备同时保存物理 `node_id` 与 `entry_id`。旧客户端提交物理 `node_id` 时解析默认入口，端口转发入口模型保持独立。
+- 客户端服务改为按入口选择和独立 UDP 探测，P2P/物理节点逻辑继续使用 `physical_node_id`；客户端按地域展示多个入口，并在详情中标识物理节点归属。
+- 后台节点详情新增“接入入口”管理标签页，可新增、编辑、启用/停用、设为默认和删除入口；物理节点网络配置不再保存入口 endpoint 的修改。
+- WSL 验证：主控完整测试 81 passed / 15 ignored、节点测试 24 passed / 1 ignored、协议测试 23 passed、入口专项测试通过；Admin format/lint/typecheck/build 与客户端前端生产构建通过，客户端服务可编译。服务端已有的 2 个 `node_proxy::proxy_drop_cancels_pending_*` socket 释放测试在全量及专项重跑中仍失败，未归因于本次入口改造。未启动 Windows 客户端或修改生产节点。
+
+## 生产主控 0.3.48 与客户端升级包 0.1.23-alpha — 2026-10-27
+
+- 主控使用当前工作区代码通过 WSL 构建静态 musl 二进制、迁移器、节点资源和 Docker 镜像；主控测试 81 passed / 15 ignored，节点测试 24 passed / 1 ignored。
+- 生产主控已通过 `scripts/publish-server-release-txgz.ps1 -Version 0.3.48` 发布。远端备份、镜像/文件 SHA-256、Compose 主控与 PostgreSQL 健康、公网 `/healthz` 和版本校验均通过；未自动更新节点，未修改节点 WireGuard、BIRD、OSPF、DNS 或端口转发配置。
+- 客户端 `0.1.23-alpha` 已完成 Windows MSVC release 构建、前端类型检查/生产构建和 NSIS 升级包打包。升级包：`artifacts/client-updates/Pmman-Network-0.1.23-alpha-x64-update.exe`，`3908541` bytes，SHA-256 `7c51b4a6dc78fa5bc23a7c1e92e244904f075b1ca8faa6a77dc861b9eee83a5c`。
+- 本轮只构建升级包，未代管理员在主控创建或发布客户端版本；未启动、安装或升级宿主机客户端。
+
+## 接入入口延迟探测方式 — 2026-10-27
+
+- 接入入口新增 `probe_mode`，支持 `udp` 和 `icmp`；旧 PostgreSQL 记录及旧主控响应缺失字段时默认按 UDP 兼容处理。
+- 管理后台入口编辑支持选择探测方式并在入口列表展示；主控校验非法值，客户端节点列表携带入口级配置，连接详情显示实际使用的方式。
+- Windows 服务按入口配置严格执行 UDP 挑战回显或 ICMP Echo，探测失败不再自动切换协议；全部探测被过滤时保留控制面健康的降级连接逻辑，不伪造延迟。
+- 协议测试 23/23、主控 81/81、节点程序 24/24 通过；15 个 PostgreSQL 专项和 1 个隔离网络用例按项目规则忽略。Windows service 探测相关测试通过，完整 service 测试仍只有工作区原有的 2 个 `node_proxy` socket 释放夹具失败。Admin format/lint/typecheck/build、客户端前端生产构建和 Windows MSVC service release check 均通过。未启动宿主机客户端，未部署生产主控或客户端安装包。
+
+## 生产主控 0.3.51 与客户端升级包 0.1.24-alpha — 2026-10-27
+
+- 主控 `0.3.51` 已通过标准脚本发布到 `txgz`。主控完整测试 81/81、节点程序 24/24 通过；Compose/PostgreSQL 健康、公网 `/healthz`、远端资源哈希和发布验收均通过。发布备份为 `/opt/pmman-network-dev/release-backups/20261027-153758-0.3.51-997539dd`。
+- 未自动更新节点，未修改节点 WireGuard、BIRD、OSPF、DNS 或端口转发配置。
+- 客户端升级包已用 Windows MSVC release 构建：`artifacts/client-updates/Pmman-Network-0.1.24-alpha-x64-update.exe`，`3,911,576` bytes，SHA-256 `8a1f5531e898cac99b89e0cac5d8671c23fc47b46a2af8ad29954ae9bfd8ec15`。未启动或安装宿主机客户端，未代管理员在主控创建客户端发布版本。
+
+## 客户端版本显示修复与 0.1.25-alpha 升级包 — 2026-10-27
+
+- 修复前端版本来源仍读取根目录 `package.json` 的旧 `0.1.22-alpha`，导致安装器版本与首页版本不一致。同步更新根包、Tauri 配置、客户端 Rust 包和锁文件版本。
+- 重新构建并校验 `0.1.25-alpha`：`artifacts/client-updates/Pmman-Network-0.1.25-alpha-x64-update.exe`，`3,908,748` bytes，SHA-256 `a227fd505875b3776401b58bce7813b17b97dfcab295ba47d0dfb15059c3ef30`；安装器 ProductVersion/FileVersion、前端静态资源和 service/Tauri 版本一致。
+- 尝试发布到生产主控时，保存的 `artifacts/txgz-credentials.json` 返回 HTTP 401，未伪称发布成功；需使用当前有效管理员凭据在主控创建/发布 `0.1.25-alpha`。
+
+## 节点级 IPv4 端口转发 SNAT 源地址 — 2026-11-04
+
+- 节点设置新增可选 IPv4 SNAT 源地址，主控持久化并随节点心跳下发；节点为 IPv4 转发生成显式 `snat to`。未填写时使用节点本机 WireGuard IPv4 地址；两者都不可用或配置非法时拒绝应用该 IPv4 转发。
+- IPv6 未新增此配置，保持现有节点规则。生产 txgz 只读检查尚未完成：当前 SSH 主机密钥无本机可信记录，未绕过 SSH 校验。
+- 本地验证：WSL 主控 82 passed / 15 ignored，节点 25 passed / 1 ignored；Admin format/lint/typecheck/production build、Rust 格式检查通过。新增用例覆盖管理 API 保存、节点重注册持久化、心跳下发、显式 SNAT 规则以及 IPv6 地址输入拒绝。隔离 network namespace 的双栈 TCP/UDP 转发和回程测试通过 23 项。真实生产抓包待 SSH 主机身份恢复后复验。
+
+## 生产主控 0.3.52 与 tencent-gz-02 节点更新 — 2026-11-04
+
+- `0.3.52` 主控/节点 release 已通过本地静态 musl 构建；生产主控通过标准脚本发布，Compose/PostgreSQL、`/healthz`、公网版本和远端哈希校验通过。生产备份为 `/opt/pmman-network-dev/release-backups/20261104-134332-0.3.52-b82ed049`。
+- 仅对 `tencent-gz-02` 下发节点资源更新；节点自更新完成，版本文件为 `0.3.52`，systemd 服务 active，运行二进制 SHA-256 与 release manifest 一致。未更新其他节点，未修改 WireGuard、BIRD、OSPF、DNS、IPv6 SNAT 或现有转发租约。
+- 本次管理员 API 验收凭据已与生产数据库中的管理员密码不一致，因此通过生产机 PostgreSQL 事务备份并设置该节点期望资源版本，重启主控加载后由节点心跳完成标准自更新；未重置管理员账号。

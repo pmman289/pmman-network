@@ -755,7 +755,14 @@ fn forwarding_fixture(
         .unwrap();
     state
         .port_forward_store
-        .allocate("u1", "u1", device, &entry, &entry.protocols, target, 22)
+        .allocate(
+            "u1",
+            "u1",
+            device,
+            &entry,
+            &entry.protocols,
+            SocketAddr::new(target.parse().unwrap(), 22),
+        )
         .unwrap()
 }
 
@@ -821,6 +828,9 @@ fn cleanup_device() -> Device {
         username: "u1".into(),
         public_key: "cleanup-key".into(),
         node_id: "node-a".into(),
+        legacy_peer: None,
+        entry_id: None,
+        split_route_source: None,
         ipv4: "10.88.0.10".into(),
         ipv6: "fd88:1000::a".into(),
         ipv4_mode: "internal".into(),
@@ -1131,4 +1141,19 @@ fn postgres_concurrent_automatic_allocations_are_unique() {
         .unwrap()
         .get(0);
     assert_eq!(n, 4);
+}
+
+#[tokio::test]
+async fn global_exclusions_cannot_hide_another_pools_fixed_lease_or_exhaust_a_default() {
+    let state = initialized();
+    let (status,_)=request(&state,"POST","/v1/admin/users/u1/address-policy","admin-token",
+        json!({"revision":revision(&state),"ipv4":{"mode":"pool_fixed","address":"10.88.0.50"},"ipv6":{"mode":"automatic"}})).await;
+    assert_eq!(status, StatusCode::OK);
+    let before = revision(&state);
+    for exclusion in ["10.88.0.50/32", "fd88:1000::/64"] {
+        let (status,_)=request(&state,"POST","/v1/admin/address-pools","admin-token",
+            json!({"revision":before,"name":"secondary","segments":["192.0.2.2/32"],"exclusions":[exclusion]})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(revision(&state), before);
+    }
 }

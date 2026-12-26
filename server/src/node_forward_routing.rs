@@ -508,17 +508,21 @@ impl Routing {
         )
     }
 
-    pub fn reply_rules(&self, family: &str) -> String {
+    pub fn reply_rules(&self, family: &str, table: &str) -> String {
         let mut script = String::new();
         for path in self.paths.iter().filter(|p| p.nft_family() == family) {
-            script.push_str(&format!("add rule {family} pmman_network_port_forward return_mark ct direction reply ct status dnat ct mark & {:#x} == {:#x} meta mark set (meta mark & {:#x}) | {:#x}\n",
+            script.push_str(&format!("add rule {family} {table} return_mark ct direction reply ct status dnat ct mark & {:#x} == {:#x} meta mark set (meta mark & {:#x}) | {:#x}\n",
                 self.options.mask, self.mark(path), !self.options.mask, self.mark(path)));
         }
         script
     }
 
-    pub fn masquerade_rule(&self, path: &Path) -> String {
-        format!("add rule {} pmman_network_port_forward postrouting ct direction original ct status dnat ct mark & {:#x} == {:#x} masquerade\n",
+    pub fn snat_rule(&self, path: &Path, source: Option<&str>, table: &str) -> String {
+        let action = source.map_or_else(
+            || "masquerade".to_owned(),
+            |address| format!("snat to {address}"),
+        );
+        format!("add rule {} {table} postrouting ct direction original ct status dnat ct mark & {:#x} == {:#x} {action}\n",
             path.nft_family(), self.options.mask, self.mark(path))
     }
 
@@ -644,12 +648,14 @@ mod tests {
                 retired_at: None,
             }],
         };
-        let script = value.reply_rules("ip");
+        let script = value.reply_rules("ip", "pmman_network_port_forward");
         assert!(script.contains("ct direction reply ct status dnat"));
         assert!(script.contains("meta mark & 0xffff"));
-        assert!(value.reply_rules("ip6").is_empty());
         assert!(value
-            .masquerade_rule(&value.paths[0])
+            .reply_rules("ip6", "pmman_network_port_forward")
+            .is_empty());
+        assert!(value
+            .snat_rule(&value.paths[0], None, "pmman_network_port_forward")
             .contains("ct direction original"));
     }
 

@@ -1,9 +1,16 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue';
-import { ElMessage } from 'element-plus';
+import { computed, ref, watch } from 'vue';
+import { ElMessage, ElTableColumn } from 'element-plus';
+import { Plus } from '@element-plus/icons-vue';
 import { invitationApi } from '../api/invitations';
 import { api } from '../api/admin';
-import { confirmAction, formatDate } from '../composables/useAdmin';
+import {
+  confirmAction,
+  formatDate,
+  usePage,
+  useMutation,
+  messageOf,
+} from '../composables/useAdmin';
 import type { PortForwardEntry } from '../types';
 import {
   emptyInvitationGrant,
@@ -14,113 +21,126 @@ import {
   type InvitationRegistration,
   type InvitationQuery,
   type CreatedInvitation,
+  type InvitationPage,
 } from '../../../shared/invitations';
 import PageHeading from '../components/PageHeading.vue';
 import InvitationGrantForm from '../components/InvitationGrantForm.vue';
 import InvitationGrantDetails from '../components/InvitationGrantDetails.vue';
-const props = defineProps<{ records?: boolean }>();
-const query = ref<InvitationQuery>({ page: 1, page_size: 20 });
-const rows = ref<(Invitation | InvitationRegistration)[]>([]);
-const total = ref(0);
-const loading = ref(false);
-const saving = ref(false);
-const failure = ref('');
+import ListPagination from '../components/ListPagination.vue';
+const { records } = defineProps<{ records?: boolean }>();
+const CommonColumn = ElTableColumn<Invitation | InvitationRegistration>;
+const CodeColumn = ElTableColumn<Invitation>;
+const filters = ref<InvitationQuery>({});
+const query = ref<InvitationQuery>({});
+const page = ref(1);
+const size = ref(20);
+const { data, store } = usePage<InvitationPage<Invitation | InvitationRegistration>>(
+  { items: [], total: 0, page: 1, page_size: 20 },
+  () => {
+    const q = { ...query.value, page: page.value, page_size: size.value };
+    return records ? invitationApi.registrations(q) : invitationApi.list(q);
+  },
+);
+const { saving, failure, run } = useMutation();
+const opening = ref(false);
 const dialog = ref(false);
 const editing = ref<Invitation | null>(null);
 const grant = ref(emptyInvitationGrant());
 const kind = ref<'single' | 'unlimited'>('single');
 const note = ref('');
 const expiry = ref<string | null>(null);
-const range = ref<[string, string] | null>(null);
 const entries = ref<PortForwardEntry[]>([]);
 const created = ref<CreatedInvitation | null>(null);
 const grantForm = ref<InstanceType<typeof InvitationGrantForm>>();
-let revision = 0;
-async function load() {
-  const current = ++revision;
-  loading.value = true;
-  failure.value = '';
-  try {
-    const q = { ...query.value, since: range.value?.[0], until: range.value?.[1] };
-    const page = props.records ? await invitationApi.registrations(q) : await invitationApi.list(q);
-    if (current !== revision) return;
-    rows.value = page.items;
-    total.value = page.total;
-  } catch (e) {
-    if (current === revision) failure.value = e instanceof Error ? e.message : '读取失败';
-  } finally {
-    if (current === revision) loading.value = false;
-  }
-}
-watch(
-  () => props.records,
-  () => {
-    query.value = { page: 1, page_size: 20 };
-    range.value = null;
-    void load();
-  },
+const canGrant = computed(() => !editing.value || editing.value.source === 'admin');
+const url = computed(() =>
+  created.value ? new URL(created.value.registration_path, window.location.origin).href : '',
 );
-onMounted(() => {
-  void load();
+watch(size, () => {
+  page.value = 1;
 });
-function search() {
-  query.value.page = 1;
-  void load();
+watch([query, page, size], () => {
+  void store.refresh();
+});
+function search(reset = false) {
+  if (reset) filters.value = {};
+  const { since, until } = filters.value;
+  if (since && until && Date.parse(since) > Date.parse(until)) {
+    ElMessage.error('结束时间不得早于开始时间');
+    return;
+  }
+  page.value = 1;
+  query.value = { ...filters.value };
 }
 async function open(row?: Invitation) {
+  if (opening.value || saving.value) return;
+  opening.value = true;
   editing.value = row ?? null;
   grant.value = cloneInvitation(row?.grant ?? emptyInvitationGrant());
   kind.value = row?.kind ?? 'single';
   note.value = row?.note ?? '';
   expiry.value = row?.expires_at ?? null;
+  failure.value = '';
   try {
-    entries.value = await api.portForwardEntries();
+    entries.value = canGrant.value ? await api.portForwardEntries() : [];
     dialog.value = true;
-  } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '读取入口失败');
+  } catch (error) {
+    ElMessage.error(messageOf(error, '读取入口失败'));
+  } finally {
+    opening.value = false;
   }
 }
 async function save() {
-  if (grantForm.value && !grantForm.value.valid()) return;
+  if (saving.value || !dialog.value) return;
+  if (canGrant.value && !grantForm.value?.valid()) {
+    failure.value = '请先修正受邀权限设置';
+    return;
+  }
+  if (expiry.value && !(Date.parse(expiry.value) > Date.now())) {
+    failure.value = '到期时间必须晚于当前时间';
+    return;
+  }
+  const current = editing.value;
   if (
-    editing.value &&
-    !(await confirmAction('保存邀请码？尚未使用的邀请码将按新设置注册，已注册用户不受影响。'))
+    current &&
+    !(await confirmAction('保存后，未兑换的邀请码将按新设置注册，已注册用户不受影响。确认保存？'))
   )
     return;
-  saving.value = true;
-  try {
-    if (editing.value)
-      await invitationApi.edit(editing.value.id, {
-        note: note.value,
-        expires_at: expiry.value,
-        grant: editing.value.source === 'admin' ? cloneInvitation(grant.value) : undefined,
-      });
-    else
-      created.value = await invitationApi.create({
-        kind: kind.value,
-        note: note.value,
-        expires_at: expiry.value,
-        grant: cloneInvitation(grant.value),
-      });
-    dialog.value = false;
-    await load();
-  } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '保存失败');
-  } finally {
-    saving.value = false;
+  const fields = { note: note.value, expires_at: expiry.value || null };
+  if (current) {
+    await run(
+      () =>
+        invitationApi.edit(current.id, {
+          ...fields,
+          grant: current.source === 'admin' ? cloneInvitation(grant.value) : undefined,
+        }),
+      '邀请码已保存',
+      () => {
+        dialog.value = false;
+      },
+    );
+  } else {
+    await run(
+      () =>
+        invitationApi.create({ ...fields, kind: kind.value, grant: cloneInvitation(grant.value) }),
+      '邀请码已创建',
+      (result) => {
+        created.value = result;
+        dialog.value = false;
+      },
+    );
   }
 }
 async function revoke(row: Invitation) {
-  if (!(await confirmAction('撤销此邀请码？此操作不可恢复，不影响已注册用户。'))) return;
-  saving.value = true;
-  try {
-    await invitationApi.revoke(row.id);
-    await load();
-  } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '撤销失败');
-  } finally {
-    saving.value = false;
-  }
+  if (
+    saving.value ||
+    !(await confirmAction(
+      `撤销前缀为「${row.prefix}」的邀请码？此操作不可恢复，已注册用户不受影响。`,
+      '撤销',
+    ))
+  )
+    return;
+  await run(() => invitationApi.revoke(row.id), '邀请码已撤销');
 }
 async function copy(value: string) {
   try {
@@ -130,125 +150,145 @@ async function copy(value: string) {
     ElMessage.warning('复制失败，请手动选择文本复制');
   }
 }
-const url = () =>
-  created.value ? new URL(created.value.registration_path, window.location.origin).href : '';
 </script>
 <template>
   <PageHeading
     :title="records ? '邀请记录' : '邀请码'"
-    :description="records ? '查看邀请注册与实际授予权限' : '管理单次和无限次邀请码'"
-    ><el-button v-if="!records" type="primary" :disabled="saving" @click="open()"
-      >创建邀请码</el-button
-    ></PageHeading
+    :description="
+      records
+        ? '展开注册记录，核对注册时授予的实际权限。'
+        : '管理单次或无限次邀请码，展开查看受邀权限。'
+    "
   >
+    <el-button
+      v-if="!records"
+      type="primary"
+      :icon="Plus"
+      :loading="opening && !editing"
+      :disabled="saving || opening"
+      @click="open()"
+      >创建邀请码</el-button
+    >
+  </PageHeading>
   <el-card shadow="never">
-    <el-form inline @submit.prevent="search">
-      <el-form-item label="邀请人"
-        ><el-input v-model="query.inviter" clearable placeholder="用户名"
-      /></el-form-item>
-      <el-form-item v-if="records" label="注册用户"
-        ><el-input v-model="query.username" clearable
-      /></el-form-item>
-      <template v-else
-        ><el-form-item label="类型"
-          ><el-select v-model="query.kind" clearable placeholder="全部" style="width: 120px"
-            ><el-option label="单次" value="single" /><el-option
-              label="无限次"
-              value="unlimited" /></el-select
-        ></el-form-item>
-        <el-form-item label="状态"
-          ><el-select v-model="query.state" clearable placeholder="全部" style="width: 120px"
-            ><el-option
-              v-for="(label, value) in invitationStates"
-              :key="value"
-              :label="label"
-              :value="value" /></el-select></el-form-item
-      ></template>
-      <el-form-item label="时间"
-        ><el-date-picker
-          v-model="range"
-          type="datetimerange"
-          value-format="YYYY-MM-DDTHH:mm:ssZ"
-          start-placeholder="开始时间"
-          end-placeholder="结束时间"
-      /></el-form-item>
-      <el-form-item
-        ><el-button native-type="submit" type="primary" :loading="loading">查询</el-button
-        ><el-button :disabled="loading" @click="load">刷新</el-button></el-form-item
-      >
-    </el-form>
-    <el-alert v-if="failure" :title="failure" type="error" :closable="false" show-icon />
-    <el-table v-loading="loading" :data="rows" row-key="id" empty-text="暂无记录">
-      <el-table-column type="expand"
-        ><template #default="{ row }"
-          ><InvitationGrantDetails :grant="row.grant" :revision="row.policy_revision" /></template
-      ></el-table-column>
-      <el-table-column prop="prefix" label="邀请码前缀" width="130" /><el-table-column
-        prop="inviter_username"
-        label="邀请人"
-        width="140"
+    <el-form class="filter-bar invitations" @submit.prevent="search()">
+      <el-input
+        v-model.trim="filters.inviter"
+        clearable
+        aria-label="邀请人"
+        placeholder="邀请人用户名"
       />
-      <el-table-column v-if="records" prop="username" label="注册用户" width="140" />
-      <template v-else
-        ><el-table-column label="类型" width="90"
-          ><template #default="{ row }">{{
-            row.kind === 'unlimited' ? '无限次' : '单次'
-          }}</template></el-table-column
-        >
-        <el-table-column label="状态" width="100"
-          ><template #default="{ row }"
-            ><el-tag :type="row.state === 'available' ? 'success' : 'info'">{{
-              invitationStates[(row as Invitation).state]
-            }}</el-tag></template
-          ></el-table-column
-        >
-        <el-table-column prop="use_count" label="使用次数" width="100" /><el-table-column
-          label="到期时间"
-          min-width="175"
-          ><template #default="{ row }">{{
-            row.expires_at ? formatDate(row.expires_at) : '长期有效'
-          }}</template></el-table-column
-        ></template
-      >
-      <el-table-column label="受邀权限" min-width="240" show-overflow-tooltip
-        ><template #default="{ row }">{{ grantSummary(row.grant) }}</template></el-table-column
-      >
-      <el-table-column label="时间" min-width="175"
-        ><template #default="{ row }">{{ formatDate(row.created_at) }}</template></el-table-column
-      >
-      <el-table-column
-        v-if="!records"
-        prop="note"
-        label="备注"
-        min-width="140"
+      <el-input
+        v-if="records"
+        v-model.trim="filters.username"
+        clearable
+        aria-label="注册用户"
+        placeholder="注册用户名"
+      />
+      <template v-else>
+        <el-select v-model="filters.kind" clearable aria-label="邀请码类型" placeholder="全部类型"
+          ><el-option label="单次" value="single" /><el-option label="无限次" value="unlimited"
+        /></el-select>
+        <el-select v-model="filters.state" clearable aria-label="邀请码状态" placeholder="全部状态"
+          ><el-option
+            v-for="(label, key) in invitationStates"
+            :key="key"
+            :label="label"
+            :value="key"
+        /></el-select>
+      </template>
+      <el-date-picker
+        v-model="filters.since"
+        type="datetime"
+        value-format="YYYY-MM-DDTHH:mm:ssZ"
+        aria-label="开始时间"
+        placeholder="开始时间"
+      />
+      <el-date-picker
+        v-model="filters.until"
+        type="datetime"
+        value-format="YYYY-MM-DDTHH:mm:ssZ"
+        aria-label="结束时间"
+        placeholder="结束时间"
+      />
+      <el-button native-type="submit" type="primary" :loading="store.loading">查询</el-button
+      ><el-button @click="search(true)">重置</el-button>
+    </el-form>
+    <el-table
+      v-loading="store.loading"
+      :scrollbar-tabindex="0"
+      :data="data.items"
+      row-key="id"
+      empty-text="暂无记录"
+    >
+      <CommonColumn type="expand" width="44">
+        <template #default="{ row }"
+          ><InvitationGrantDetails :grant="row.grant" :revision="row.policy_revision"
+        /></template>
+      </CommonColumn>
+      <CommonColumn prop="prefix" label="邀请码前缀" width="115" />
+      <CommonColumn prop="inviter_username" label="邀请人" min-width="116" show-overflow-tooltip />
+      <CommonColumn
+        v-if="records"
+        prop="username"
+        label="注册用户"
+        min-width="120"
         show-overflow-tooltip
       />
-      <el-table-column v-if="!records" label="操作" fixed="right" width="130"
-        ><template #default="{ row }"
-          ><el-button
+      <template v-else>
+        <CodeColumn label="类型" width="96"
+          ><template #default="{ row }"
+            >{{ row.kind === 'unlimited' ? '无限次' : '单次' }}
+            <div class="cell-secondary">
+              {{ row.source === 'admin' ? '管理员码' : '用户码' }}
+            </div></template
+          ></CodeColumn
+        >
+        <CodeColumn label="状态" width="100"
+          ><template #default="{ row }"
+            ><el-tag :type="row.state === 'available' ? 'success' : 'info'">{{
+              invitationStates[row.state]
+            }}</el-tag></template
+          ></CodeColumn
+        >
+        <CodeColumn prop="use_count" label="使用次数" width="94" />
+        <CodeColumn label="到期时间" min-width="172"
+          ><template #default="{ row }">{{
+            row.expires_at ? formatDate(row.expires_at) : '长期有效'
+          }}</template></CodeColumn
+        >
+      </template>
+      <CommonColumn label="受邀权限" min-width="214" show-overflow-tooltip
+        ><template #default="{ row }">{{ grantSummary(row.grant) }}</template></CommonColumn
+      >
+      <CommonColumn :label="records ? '注册时间' : '创建时间'" min-width="172"
+        ><template #default="{ row }">{{ formatDate(row.created_at) }}</template></CommonColumn
+      >
+      <CodeColumn v-if="!records" prop="note" label="备注" min-width="130" show-overflow-tooltip />
+      <CodeColumn v-if="!records" label="操作" fixed="right" width="110">
+        <template #default="{ row }">
+          <el-button
             link
             type="primary"
-            :disabled="saving || row.state === 'used' || row.state === 'revoked'"
+            :disabled="saving || opening || ['used', 'revoked'].includes(row.state)"
             @click="open(row)"
             >编辑</el-button
-          ><el-button
+          >
+          <el-button
             link
             type="danger"
-            :disabled="saving || row.state === 'used' || row.state === 'revoked'"
+            :disabled="saving || opening || ['used', 'revoked'].includes(row.state)"
             @click="revoke(row)"
             >撤销</el-button
-          ></template
-        ></el-table-column
-      >
+          >
+        </template>
+      </CodeColumn>
     </el-table>
-    <el-pagination
-      v-model:current-page="query.page"
-      v-model:page-size="query.page_size"
-      :total="total"
-      :page-sizes="[20, 50, 100]"
-      layout="total, sizes, prev, pager, next"
-      @current-change="load"
-      @size-change="search"
+    <ListPagination
+      v-model:page="page"
+      v-model:size="size"
+      :total="data.total"
+      :sizes="[20, 50, 100]"
     />
   </el-card>
   <el-dialog
@@ -260,7 +300,10 @@ const url = () =>
     :show-close="!saving"
     :close-on-press-escape="!saving"
   >
-    <el-form label-width="100px" :disabled="saving" @submit.prevent="save"
+    <el-alert v-if="failure" type="error" :title="failure" :closable="false" /><el-form
+      label-position="top"
+      :disabled="saving"
+      @submit.prevent="save"
       ><el-form-item label="类型"
         ><el-select v-model="kind" :disabled="!!editing"
           ><el-option label="单次" value="single" /><el-option
@@ -277,7 +320,7 @@ const url = () =>
         ><el-input v-model="note" maxlength="200" show-word-limit
       /></el-form-item>
       <InvitationGrantForm
-        v-if="!editing || editing.source === 'admin'"
+        v-if="canGrant"
         ref="grantForm"
         v-model="grant"
         :entries="entries"
@@ -292,14 +335,52 @@ const url = () =>
       ><el-button type="primary" :loading="saving" @click="save">保存</el-button></template
     >
   </el-dialog>
-  <el-dialog :model-value="!!created" title="邀请码已创建" width="600px" @close="created = null"
-    ><el-alert title="完整邀请码仅显示一次，请复制保存" type="warning" :closable="false" /><el-input
-      :model-value="created?.code"
-      readonly
-      aria-label="完整邀请码"
-    /><el-button @click="copy(created?.code ?? '')">复制邀请码</el-button
-    ><el-input :model-value="url()" readonly aria-label="注册链接" /><el-button @click="copy(url())"
-      >复制链接</el-button
-    ></el-dialog
+
+  <el-dialog
+    :model-value="!!created"
+    title="邀请码已创建"
+    width="560px"
+    :close-on-click-modal="false"
+    destroy-on-close
+    @close="created = null"
   >
+    <el-alert title="完整邀请码仅显示一次，请复制并妥善保管" type="warning" :closable="false" />
+    <el-form label-position="top">
+      <el-form-item label="完整邀请码">
+        <el-input
+          :model-value="created?.code"
+          readonly
+          type="password"
+          show-password
+          autocomplete="off"
+          ><template #append
+            ><el-button @click="copy(created?.code ?? '')">复制邀请码</el-button></template
+          ></el-input
+        >
+      </el-form-item>
+      <el-form-item label="注册链接">
+        <el-input :model-value="url" readonly type="password" show-password autocomplete="off"
+          ><template #append><el-button @click="copy(url)">复制链接</el-button></template></el-input
+        >
+      </el-form-item>
+    </el-form>
+    <template #footer><el-button type="primary" @click="created = null">关闭</el-button></template>
+  </el-dialog>
 </template>
+<style scoped>
+.invitations > .el-input {
+  width: 174px;
+}
+.invitations > .el-select {
+  width: 122px;
+}
+.invitations :deep(.el-date-editor.el-input) {
+  width: 194px;
+}
+@media (max-width: 660px) {
+  .invitations > .el-input,
+  .invitations :deep(.el-date-editor.el-input) {
+    width: 100%;
+  }
+}
+</style>

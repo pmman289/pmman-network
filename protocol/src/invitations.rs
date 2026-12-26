@@ -143,9 +143,9 @@ pub enum InvitationRequest {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum InvitationResult {
     Registered { username: String },
-    Policy(InvitationPolicyView),
+    Policy(Box<InvitationPolicyView>),
     List(InvitationPage<InvitationView>),
-    Created(CreatedInvitation),
+    Created(Box<CreatedInvitation>),
     Revoked,
     Registrations(InvitationPage<InvitationRegistration>),
 }

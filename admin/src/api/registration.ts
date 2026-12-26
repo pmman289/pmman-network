@@ -12,11 +12,14 @@ export async function registerAccount(input: {
       body: JSON.stringify(input),
       signal: AbortSignal.timeout(20000),
       credentials: 'omit',
+      redirect: 'error',
       referrerPolicy: 'no-referrer',
     });
   } catch {
     throw new Error('注册结果未确认，请先在客户端尝试登录；不要重复提交');
   }
+  if (response.ok && response.status !== 201)
+    throw new Error('主控未确认注册结果，请先在客户端尝试登录');
   if (!response.ok) {
     const body = (await response.json().catch(() => null)) as { error?: string } | null;
     if (response.status >= 500) {

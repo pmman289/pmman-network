@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 
 	"golang.org/x/net/idna"
@@ -19,8 +20,8 @@ const (
 // Matcher keeps rules in reversed-label tries. A lookup only walks the labels
 // in the query name and never scans the rule files.
 type Matcher struct {
-	domestic *domainTrie
-	foreign  *domainTrie
+	explicit [2]*domainTrie
+	sites    [2]*domainTrie
 	def      Group
 }
 
@@ -30,7 +31,11 @@ type trieNode struct {
 	exact    bool // full:foo.example matches only foo.example.
 }
 
-type domainTrie struct{ root *trieNode }
+type domainTrie struct {
+	root     *trieNode
+	keywords []string
+	patterns []*regexp.Regexp
+}
 
 func newDomainTrie() *domainTrie {
 	return &domainTrie{root: &trieNode{children: make(map[string]*trieNode)}}
@@ -41,19 +46,23 @@ func New(domesticFiles, foreignFiles []string, def Group) (*Matcher, error) {
 }
 
 func NewWithGeosite(geositeFile, domesticSite, foreignSite string, domesticFiles, foreignFiles []string, def Group) (*Matcher, error) {
-	m := &Matcher{domestic: newDomainTrie(), foreign: newDomainTrie(), def: def}
+	m := &Matcher{def: def}
+	for _, g := range []Group{Domestic, Foreign} {
+		m.explicit[g] = newDomainTrie()
+		m.sites[g] = newDomainTrie()
+	}
 	if geositeFile != "" {
-		if err := loadGeosite(geositeFile, domesticSite, foreignSite, m.domestic, m.foreign); err != nil {
+		if err := loadGeosite(geositeFile, domesticSite, foreignSite, m.sites[Domestic], m.sites[Foreign]); err != nil {
 			return nil, err
 		}
 	}
 	for _, path := range domesticFiles {
-		if err := load(path, m.domestic); err != nil {
+		if err := load(path, m.explicit[Domestic]); err != nil {
 			return nil, err
 		}
 	}
 	for _, path := range foreignFiles {
-		if err := load(path, m.foreign); err != nil {
+		if err := load(path, m.explicit[Foreign]); err != nil {
 			return nil, err
 		}
 	}
@@ -140,31 +149,73 @@ func (t *domainTrie) add(name string, suffix, exact bool) {
 	n.exact = n.exact || exact
 }
 
-func (t *domainTrie) match(name string) bool {
-	parts := strings.Split(name, ".")
+func (t *domainTrie) match(name string) bool { return t.score(name) > 0 }
+
+// Explicit overrides are evaluated before the binary feed. Within each
+// tier prefer exact, longest label suffix, longest keyword, then regex.
+func (t *domainTrie) score(name string) int {
 	n := t.root
-	for i := len(parts) - 1; i >= 0; i-- {
-		n = n.children[parts[i]]
+	best := 0
+	end := len(name)
+	for end > 0 {
+		i := strings.LastIndexByte(name[:end], '.')
+		n = n.children[name[i+1:end]]
 		if n == nil {
-			return false
+			break
 		}
-		if n.suffix || (i == 0 && n.exact) {
-			return true
+		if n.suffix {
+			best = 512 + len(name) - i - 1
+		}
+		if i == -1 && n.exact {
+			return 1024
+		}
+		end = i
+	}
+	return best
+}
+
+func (t *domainTrie) keyword(name string) int {
+	longest := 0
+	for _, word := range t.keywords {
+		if len(word) > longest && strings.Contains(name, word) {
+			longest = len(word)
 		}
 	}
-	return false
+	return longest
+}
+
+func choose(domestic, foreign int) (Group, bool) {
+	if domestic == 0 && foreign == 0 {
+		return Foreign, false
+	}
+	if domestic >= foreign {
+		return Domestic, true
+	}
+	return Foreign, true
 }
 
 func (m *Matcher) Match(name string) Group {
 	n, err := normalize(name)
 	if err != nil {
-		return m.def
+		// Service labels such as _sip._tcp are valid DNS labels, although
+		// they are not valid hostnames under the strict IDNA lookup profile.
+		n = strings.ToLower(strings.TrimSuffix(name, "."))
 	}
-	if m.domestic.match(n) {
-		return Domestic
+	if group, ok := choose(m.explicit[Domestic].score(n), m.explicit[Foreign].score(n)); ok {
+		return group
 	}
-	if m.foreign.match(n) {
-		return Foreign
+	if group, ok := choose(m.sites[Domestic].score(n), m.sites[Foreign].score(n)); ok {
+		return group
+	}
+	if group, ok := choose(m.sites[Domestic].keyword(n), m.sites[Foreign].keyword(n)); ok {
+		return group
+	}
+	for _, group := range []Group{Domestic, Foreign} {
+		for _, pattern := range m.sites[group].patterns {
+			if pattern.MatchString(n) {
+				return group
+			}
+		}
 	}
 	return m.def
 }

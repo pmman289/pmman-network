@@ -7,6 +7,7 @@ import { confirmAction } from '../composables/useAdmin';
 
 const visible = defineModel<boolean>({ required: true });
 const loading = ref(false);
+const readFailure = ref(false);
 const saving = ref(false);
 const error = ref('');
 const current = ref<GeositeInfo | null>(null);
@@ -15,30 +16,36 @@ const form = reactive({ version: '', domestic: 'cn', foreign: 'geolocation-!cn' 
 let generation = 0;
 watch(visible, async (open) => {
   const request = ++generation;
-  if (!open) return;
   files.value = [];
+  current.value = null;
+  if (!open) return;
+  readFailure.value = false;
   error.value = '';
   loading.value = true;
   try {
     const info = await api.geosite();
     if (request !== generation) return;
     current.value = info;
-    Object.assign(form, info ?? { version: '', domestic: 'cn', foreign: 'geolocation-!cn' });
+    form.version = info?.version ?? '';
+    form.domestic = info?.domestic ?? 'cn';
+    form.foreign = info?.foreign ?? 'geolocation-!cn';
   } catch (cause) {
-    if (request === generation)
+    if (request === generation) {
+      readFailure.value = true;
       error.value = cause instanceof Error ? cause.message : '读取资源失败';
+    }
   } finally {
     if (request === generation) loading.value = false;
   }
 });
 const selectFile: UploadProps['onChange'] = (file) => {
-  if (file.size && file.size > 32 * 1024 * 1024) {
+  if (!file.name.toLowerCase().endsWith('.dat') || !file.size || file.size > 32 * 1024 * 1024) {
     files.value = [];
-    ElMessage.error('文件不能超过 32 MiB');
+    ElMessage.error('请选择不超过 32 MiB 的非空 .dat 文件');
   }
 };
 async function save() {
-  if (saving.value || loading.value) return;
+  if (saving.value || loading.value || readFailure.value) return;
   if (!/^[A-Za-z0-9_.-]{1,64}$/.test(form.version.trim())) {
     ElMessage.error('请输入版本号（最多 64 位字母、数字、点、短横线及下划线）');
     return;
@@ -56,7 +63,8 @@ async function save() {
   error.value = '';
   try {
     const data = new FormData();
-    for (const [key, value] of Object.entries(form)) data.append(key, value.trim());
+    for (const field of ['version', 'domestic', 'foreign'] as const)
+      data.append(field, form[field].trim());
     if (files.value[0]?.raw) data.append('file', files.value[0].raw);
     current.value = await api.saveGeosite(data);
     files.value = [];
@@ -73,15 +81,22 @@ async function save() {
   <el-dialog
     v-model="visible"
     title="Geosite 资源"
+    append-to-body
     width="min(640px, 94vw)"
-    :close-on-click-modal="!saving"
+    :close-on-click-modal="false"
+    :close-on-press-escape="!saving"
     :show-close="!saving"
   >
     <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
-    <el-form v-loading="loading" :model="form" label-position="top" :disabled="saving || loading">
+    <el-form
+      v-loading="loading"
+      :model="form"
+      label-position="top"
+      :disabled="saving || loading || readFailure"
+    >
       <el-alert
-        title="节点本地分流"
-        description="支持 V2Fly / Xray geosite.dat。仅向已启用分流的节点下发，客户端不下载规则文件。"
+        title="全局域名规则"
+        description="支持 V2Fly / Xray geosite.dat。启用节点分流和 Windows 客户端使用节点 DNS 都需要此资源。"
         type="info"
         :closable="false"
       />
@@ -122,11 +137,7 @@ async function save() {
     </el-form>
     <template #footer
       ><el-button :disabled="saving" @click="visible = false">关闭</el-button
-      ><el-button
-        type="primary"
-        :loading="saving"
-        :disabled="loading || (!!error && !current)"
-        @click="save"
+      ><el-button type="primary" :loading="saving" :disabled="loading || readFailure" @click="save"
         >发布资源</el-button
       ></template
     >

@@ -1,5 +1,6 @@
 ; Lean update installer: WebView2 and WireGuard are already present because
 ; this package is only accepted by an existing Pmman installation.
+VIAddVersionKey "PmmanPackageRole" "update"
 !include LogicLib.nsh
 Var LegacyUpdater
 !define PMMAN_LEGACY_SCRIPT "${__FILEDIR__}\..\..\scripts\updates\legacy-parent.ps1"

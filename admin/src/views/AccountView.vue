@@ -6,6 +6,9 @@ import { api } from '../api/admin';
 import { useAuthStore } from '../stores/auth';
 import { useMutation } from '../composables/useAdmin';
 import { saveSession } from '../auth/session';
+import { passwordRules, repeatPassword } from '../composables/credentials';
+import { useRouter } from 'vue-router';
+const router = useRouter();
 
 const auth = useAuthStore();
 const formRef = ref<FormInstance>();
@@ -13,21 +16,12 @@ const { saving, run } = useMutation();
 const form = reactive({ current_password: '', new_password: '', confirm_password: '' });
 const rules: FormRules = {
   current_password: [{ required: true, message: '请输入当前密码', trigger: 'blur' }],
-  new_password: [
-    { required: true, message: '请输入新密码', trigger: 'blur' },
-    { min: 6, max: 256, message: '密码长度应为 6 至 256 位', trigger: 'blur' },
-  ],
-  confirm_password: [
-    { required: true, message: '请再次输入新密码', trigger: 'blur' },
-    {
-      validator: (_rule, value, callback) =>
-        value === form.new_password ? callback() : callback(new Error('两次输入的密码不一致')),
-      trigger: 'blur',
-    },
-  ],
+  new_password: passwordRules,
+  confirm_password: repeatPassword(() => form.new_password),
 };
 async function submit() {
   if (!(await formRef.value?.validate().catch(() => false))) return;
+  const initial = auth.session?.must_change_password;
   await run(
     () => api.changePassword(form.current_password, form.new_password),
     '密码已修改，后续登录请使用新密码',
@@ -38,8 +32,10 @@ async function submit() {
       if (auth.session) {
         auth.session.must_change_password = false;
         saveSession(auth.session);
+        if (initial) void router.replace('/overview');
       }
     },
+    false,
   );
 }
 </script>
@@ -48,7 +44,9 @@ async function submit() {
   <PageHeading
     title="账号安全"
     :description="
-      auth.session?.must_change_password ? '请先设置新的管理员密码' : '修改当前管理员账户密码'
+      auth.session?.must_change_password
+        ? '请先设置新的管理员密码'
+        : '修改当前密码后，此账号在其他设备上的会话将失效。'
     "
   />
   <el-card shadow="never" class="account-card">
@@ -63,6 +61,7 @@ async function submit() {
     <el-form
       ref="formRef"
       class="password-form"
+      :disabled="saving"
       :model="form"
       :rules="rules"
       label-position="top"
@@ -92,7 +91,7 @@ async function submit() {
           autocomplete="new-password"
         />
       </el-form-item>
-      <el-button type="primary" :loading="saving" @click="submit">修改密码</el-button>
+      <el-button type="primary" :loading="saving" native-type="submit">修改密码</el-button>
     </el-form>
   </el-card>
 </template>

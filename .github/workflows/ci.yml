@@ -1,0 +1,138 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '24'
+  PNPM_VERSION: '11.25.0'
+  RUSTUP_TOOLCHAIN: '1.99.0'
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  windows:
+    name: Desktop and service / MSVC x64
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+        env:
+          # Keep source line endings identical to Linux for Prettier and checksums.
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - name: Check Rust packages and run unit tests
+        run: ./scripts/ci/windows.ps1
+
+  linux:
+    name: Web, DNS, server and PostgreSQL / Linux musl x64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      TARGET: x86_64-unknown-linux-musl
+      GOTOOLCHAIN: local
+      PYTHONDONTWRITEBYTECODE: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.12'
+          cache-dependency-path: vendor/pmmandns/go.sum
+      - name: Install musl, test fonts, ACL tools and Rust
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y musl-tools fonts-noto-cjk acl
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt --target "$TARGET"
+          docker compose version
+      - name: Install both locked frontends
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --dir admin install --frozen-lockfile
+      - name: Install the browser revision selected by the admin lockfile
+        run: pnpm --dir admin exec playwright-core install --no-shell chromium
+      - name: Check and build the embedded admin and registration pages
+        run: |
+          pnpm --dir admin test
+          pnpm --dir admin build
+      - name: Check release tooling and desktop browser workflows
+        run: |
+          node --test scripts/qa/client-release.test.mjs scripts/qa/release-keys.test.mjs
+          pnpm build
+          node scripts/ci/desktop-browser.mjs
+      - name: Verify, test and compile the embedded DNS resolver
+        working-directory: vendor/pmmandns
+        run: |
+          go mod download
+          go mod verify
+          go vet ./...
+          go test -race -count=1 ./...
+          export CGO_ENABLED=0 GOOS=linux GOARCH=amd64
+          go test -count=1 ./...
+          go build -mod=readonly -buildvcs=false -trimpath -ldflags='-s -w' -o pmmandns-linux-amd64 ./cmd/pmmandns
+          git diff --exit-code -- go.mod go.sum
+      - name: Check all server targets including the legacy migrator
+        working-directory: server
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets --features legacy-migration --target "$TARGET" -- -D warnings
+          cargo test --locked --release --target "$TARGET" --bin pmman-node
+      - name: Build the production server, node and separate legacy migrator
+        working-directory: server
+        run: |
+          cargo build --locked --release --target "$TARGET" --bin pmman-control-plane --bin pmman-node
+          cargo build --locked --release --target "$TARGET" --features legacy-migration --bin pmman-migrate
+          for bin in pmman-control-plane pmman-node pmman-migrate; do
+            file "target/$TARGET/release/$bin" | grep -E 'statically linked|static-pie linked'
+          done
+          file ../vendor/pmmandns/pmmandns-linux-amd64 | grep 'statically linked'
+      - name: Prepare local test images
+        run: |
+          docker pull postgres:16-alpine
+          docker build -f docker/master.Dockerfile -t pmman-network/master:compose-test .
+      - name: Run master and migration tests on disposable databases, then test the embedded admin in Chrome
+        run: python3 scripts/ci/postgres.py
+      - name: Exercise release rollback and offline backup and recovery
+        env:
+          PMMAN_RELEASE_DOCKER_TEST: '1'
+          PMMAN_RUN_OPS_DOCKER: '1'
+        run: |
+          python3 -m unittest discover -v -s scripts/txgz
+          python3 -m unittest discover -v -s scripts/ops/tests
+      - name: Verify Compose startup, migrations, persistence and failure recovery
+        run: |
+          # The image runs as UID 1000. Only this step's new temporary mounts
+          # inherit its write access. The repository scripts run as the runner.
+          export TMPDIR
+          TMPDIR=$(mktemp -d)
+          trap 'rmdir "$TMPDIR"' EXIT
+          setfacl -m d:u:1000:rwx "$TMPDIR"
+          python3 scripts/verify-compose.py --image pmman-network/master:compose-test

@@ -40,8 +40,16 @@ Windows 同名隧道的创建、移除、远程撤销和目录更新共用会话
 
 功能准出还需上述实测证据；单元测试、构建或同一 NAT 内直连不能单独证明所有 NAT 穿透或公网验收。
 
-`scripts/run-p2p-hyperv.ps1` 默认提交三成员 PrivateNat request group。guest 检查每个目标 IPv4/IPv6 的 TCP/UDP 数据、双方在线开关、直连故障中转与恢复、30 秒 idle 和再次按需激活、断开重连的公钥轮换及地址复用。状态中的公开 `publicKey` 用来核对准确握手，不用非零握手行数替代身份验证。guest 的 `progress.json` 可经 broker live evidence 按需采集。
+## 受控验收入口
 
-runner 在物理宿主只执行构建/可信管理 API/只读 SSH，不运行 PMMan 客户端。公网证据保存于忽略目录 `artifacts/p2p-<group>-public-evidence.json`；只采集项目节点的公开握手与路由，不调用可能暴露私钥的 `wg dump`。结束后只断言该组公钥和分配地址的 peer/路由消失，不要求其他用户的连接为空。
+在 Windows MSVC x64 构建环境准备[完整安装包](../README.md#从源码构建)及验收启动器。启动器按构建时的脚本字节和参数范围限制入口，改动来宾脚本或共享模块后必须重新构建。
 
-`scripts/p2p/guest-offline-install.ps1` 可用同一 acceptance launcher 经 broker 的 `NetworkProfile=None` 单独执行离线安装、真实 WebView 加载、客户端窗口、后台 IPC、默认 P2P 和唯一产品入口检查。结果记录安装前是否已有 WebView/WireGuard；已有运行时的 guest 不能证明缺失依赖的安装路径。
+```powershell
+cargo test --locked --manifest-path acceptance/Cargo.toml --target x86_64-pc-windows-msvc --lib
+cargo build --locked --manifest-path acceptance/Cargo.toml --target x86_64-pc-windows-msvc --release
+```
+
+- `scripts/run-p2p-hyperv.ps1 -OfflineInstall` 通过 SYSTEM broker 提交规范启动器和全量安装器，来宾网络为 None。不读公网凭据。核验实际运行时加载器、主窗口、后台版本与 IPC、用户入口及既有 WireGuard 记录。已有运行时的来宾不能证明缺依赖时的路径。`-RemoveExistingWebview` 仅在一次性来宾内调用官方卸载流程，无法创建条件时必须报告未通过。
+- 公网模式必须显式提供 `-PublicAcceptance -DeploymentPath … -CredentialsPath …`，两份文件置于忽略的 `artifacts/` 内，均指定相同的 `profile=test` 或 `profile=acceptance` 和专用 HTTPS 来源。部署文件提供至少两个独立物理节点及其入口，凭据文件仅用测试管理员创建独立随机账号。默认使用同时在线的三台 PrivateNat 来宾。`-ClientCount 2` 只能覆盖双客户端场景。没有物理机第三客户端或默认线上账户回退。
+- 每个来宾校验实际 TCP/UDP 双栈互联、按需直连、节点中转、双方开关、空闲回收和重连。核对准确公钥和本次握手，还要查真实业务字节和中转、直连计数。仅用授权的只读 `ssh txgz` 观测本轮设备、握手和返回表，不读取包含密钥的 WireGuard 全量输出。
+- 核对每个来宾的 `application-result.json`、截图、组证据及清理状态。结果保存在受控的 `artifacts/` 和 broker 结果目录。原始资料不得入库。缺少隔离设施时记录未执行，不能从浏览器、WSL 或单台来宾推断跨网连接效果。

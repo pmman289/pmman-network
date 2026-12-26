@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
+import { parsePorts, validateForwardPolicy } from '../utils/forwarding';
 import type { InvitationGrant } from '../../../shared/invitations';
 import type { PortForwardEntry } from '../types';
 const model = defineModel<InvitationGrant>({ required: true });
-defineProps<{ entries: PortForwardEntry[] }>();
+const props = defineProps<{ entries: PortForwardEntry[] }>();
 const portError = ref('');
 const ports = ref('');
 watch(
@@ -20,18 +21,26 @@ watch(ports, (v) => {
     portError.value = '';
     return;
   }
-  const list = v
-    .split(/[,，\s]+/)
-    .filter(Boolean)
-    .map(Number);
-  if (list.some((p) => !Number.isInteger(p) || p < 1 || p > 65535)) {
-    portError.value = '目标端口需为 1 至 65535 的整数';
-    return;
+  try {
+    model.value.port_forward.allowed_target_ports = parsePorts(v, true);
+    portError.value = '';
+  } catch (error) {
+    portError.value = error instanceof Error ? error.message : '端口格式无效';
   }
-  portError.value = '';
-  model.value.port_forward.allowed_target_ports = [...new Set(list)];
 });
-defineExpose({ valid: () => !model.value.port_forward.enabled || !portError.value });
+watch(
+  () => model.value.port_forward.enabled,
+  (enabled) => {
+    if (enabled && model.value.port_forward.max_active_forwards === 0)
+      model.value.port_forward.max_active_forwards = 1;
+  },
+);
+const invalid = computed(() =>
+  validateForwardPolicy(model.value.port_forward, props.entries, true),
+);
+defineExpose({
+  valid: () => !invalid.value && (!model.value.port_forward.enabled || !portError.value),
+});
 </script>
 <template>
   <el-divider content-position="left">受邀用户权限</el-divider>
@@ -44,11 +53,11 @@ defineExpose({ valid: () => !model.value.port_forward.enabled || !portError.valu
     </div></el-form-item
   >
   <el-form-item label="端口转发"><el-switch v-model="model.port_forward.enabled" /></el-form-item>
-  <template v-if="model.port_forward.enabled">
+  <template v-if="model.port_forward.enabled || !!invalid">
     <el-form-item label="转发额度" required
       ><el-input-number
         v-model="model.port_forward.max_active_forwards"
-        :min="1"
+        :min="model.port_forward.enabled ? 1 : 0"
         :max="1024"
         :precision="0"
     /></el-form-item>
@@ -63,7 +72,9 @@ defineExpose({ valid: () => !model.value.port_forward.enabled || !portError.valu
           :key="entry.entry_id"
           :label="entry.name"
           :value="entry.entry_id"
-          :disabled="!entry.enabled" /></el-select
+          :disabled="
+            !entry.enabled && !model.port_forward.allowed_entry_ids.includes(entry.entry_id)
+          " /></el-select
     ></el-form-item>
     <el-form-item label="允许协议"
       ><el-checkbox-group v-model="model.port_forward.allowed_protocols"
@@ -81,5 +92,6 @@ defineExpose({ valid: () => !model.value.port_forward.enabled || !portError.valu
       ><el-input v-model="ports" placeholder="留空允许全部；多个端口用逗号分隔"
     /></el-form-item>
   </template>
+  <el-alert v-if="invalid" type="warning" :title="invalid" :closable="false" show-icon />
   <el-text type="info" size="small">新用户为普通账户，不包含邀请资格。</el-text>
 </template>

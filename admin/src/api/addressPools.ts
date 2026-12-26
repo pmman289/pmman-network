@@ -1,4 +1,4 @@
-import { get, post, remove } from './client';
+import { get, post, remove, userRequest, type UserTarget } from './client';
 
 export interface FamilyPolicy {
   mode: 'automatic' | 'pool_fixed' | 'manual';
@@ -54,14 +54,17 @@ export const addressPoolsApi = {
     remove(`/admin/address-pools/${encodeURIComponent(id)}?revision=${revision}`),
   defaults: (revision: number, ipv4_pool_id: string, ipv6_pool_id: string) =>
     post<PoolList>('/admin/address-pool-defaults', { revision, ipv4_pool_id, ipv6_pool_id }),
-  policy: (username: string) =>
-    get<AddressPolicy>(`/admin/users/${encodeURIComponent(username)}/address-policy`),
-  savePolicy: (username: string, policy: AddressPolicy) =>
-    post<AddressPolicy>(`/admin/users/${encodeURIComponent(username)}/address-policy`, policy),
+  policy: (user: UserTarget) => userRequest<AddressPolicy>(user, 'get', '/address-policy'),
+  savePolicy: (user: UserTarget, policy: AddressPolicy) =>
+    userRequest<AddressPolicy>(user, 'post', '/address-policy', {
+      revision: policy.revision,
+      ipv4: policy.ipv4,
+      ipv6: policy.ipv6,
+    }),
   addresses: (id: string, query: Record<string, string>) =>
     get<AddressPage>(
       `/admin/address-pools/${encodeURIComponent(id)}/addresses?${new URLSearchParams(query)}`,
     ),
   saveRoutes: (internal_cidrs: string[]) =>
-    post('/admin/settings/internal-routes', { internal_cidrs }),
+    post<import('../types').Pool>('/admin/settings/internal-routes', { internal_cidrs }),
 };

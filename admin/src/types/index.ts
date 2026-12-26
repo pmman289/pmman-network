@@ -24,6 +24,7 @@ export interface User extends Capabilities {
   reserved_ipv6: string | null;
   leased_ipv4: string | null;
   leased_ipv6: string | null;
+  port_forward_policy?: PortForwardPolicy;
   address_policy?: {
     ipv4: import('../api/addressPools').FamilyPolicy;
     ipv6: import('../api/addressPools').FamilyPolicy;
@@ -47,6 +48,7 @@ export interface Node {
   region: string | null;
   serverPublicKey: string;
   wireguardInterface: string | null;
+  portForwardSnatIpv4?: string | null;
   routeTable: string | null;
   enabled: boolean;
   connectable: boolean;
@@ -58,6 +60,30 @@ export interface Node {
   resourceVersion: string | null;
   desiredResourceVersion: string | null;
   network: NodeNetworkConfig;
+  pendingGatewayAddresses?: string[];
+  gatewayUpgradeRequired?: boolean;
+}
+export interface NodeAccessEntry {
+  entryId: string;
+  nodeId: string;
+  name: string;
+  region: string | null;
+  wireguardEndpoint: string;
+  probeEndpoint: string;
+  probeMode: 'udp' | 'icmp';
+  enabled: boolean;
+  sortOrder: number;
+  isDefault: boolean;
+}
+export interface NodeAccessDraft {
+  name: string;
+  region: string | null;
+  wireguard_endpoint: string;
+  probe_endpoint: string;
+  probe_mode: NodeAccessEntry['probeMode'];
+  enabled: boolean;
+  sort_order: number;
+  is_default: boolean;
 }
 export interface NodeNetworkConfig {
   pmmandns_geosite_enabled?: boolean;
@@ -99,6 +125,7 @@ export interface NodeSettings {
   connectable: boolean;
   rate_limit: NodeRateLimit;
   network?: NodeNetworkConfig;
+  port_forward_snat_ipv4?: string | null;
 }
 export interface NodeBirdConfig {
   nodeId: string;
@@ -154,6 +181,7 @@ export interface CreateNode {
   wireguard_interface?: string | null;
 }
 export interface Device {
+  entry_id?: string | null;
   device_id: string;
   username: string;
   user_id: string;
@@ -197,6 +225,10 @@ export interface PortForwardEntry {
   allocated_ports: number;
   available_ports: number;
 }
+export type PortForwardEntryDraft = Omit<
+  PortForwardEntry,
+  'node_healthy' | 'total_ports' | 'allocated_ports' | 'available_ports'
+>;
 export interface PortForward {
   forward_id: string;
   user_id: string;

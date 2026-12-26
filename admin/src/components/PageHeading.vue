@@ -1,12 +1,12 @@
 <script setup lang="ts">
-defineProps<{ title: string; description: string }>();
+defineProps<{ title: string; description?: string }>();
 </script>
 <template>
   <div class="page-heading">
     <div>
       <h1>{{ title }}</h1>
-      <p>{{ description }}</p>
+      <p v-if="description">{{ description }}</p>
     </div>
-    <div class="page-actions"><slot /></div>
+    <div v-if="$slots.default" class="page-actions"><slot /></div>
   </div>
 </template>

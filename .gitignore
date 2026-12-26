@@ -18,6 +18,14 @@ output/
 dist
 server/admin-dist/
 artifacts
+/data/
+/client-release.key
+*.dump
+*.sql.gz
+*.tsbuildinfo
+/coverage/
+**/playwright-report/
+**/test-results/
 .env
 .env.*
 !.env.example
@@ -44,3 +52,7 @@ vendor/pmmandns/pmmandns-linux-amd64
 *.njsproj
 *.sln
 *.sw?
+
+/ops-backups/
+/ops-recovery/
+/release.lock
