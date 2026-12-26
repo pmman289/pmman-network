@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import { ElTableColumn } from 'element-plus';
 import { computed, reactive, ref } from 'vue';
 import { Plus, Search } from '@element-plus/icons-vue';
 import { type FormInstance, type FormRules } from 'element-plus';
 import { api } from '../api/admin';
-import { useAdminStore } from '../stores/admin';
+import { useRouter } from 'vue-router';
+import { usernameRules, passwordRules } from '../composables/credentials';
 import { useAuthStore } from '../stores/auth';
 import {
   capabilityOptions,
@@ -12,26 +14,37 @@ import {
   type CreateUser,
   type Capabilities,
 } from '../types';
-import { usePagination, useMutation, confirmAction, formatDate } from '../composables/useAdmin';
+import {
+  usePage,
+  usePagination,
+  useMutation,
+  confirmAction,
+  formatDate,
+} from '../composables/useAdmin';
 import PageHeading from '../components/PageHeading.vue';
 import CapabilityForm from '../components/CapabilityForm.vue';
 import InvitationPolicyDialog from '../components/InvitationPolicyDialog.vue';
 import UserAddressDialog from '../components/UserAddressDialog.vue';
 const addressUser = ref<User | null>(null);
 const invitationUser = ref<User | null>(null);
+import PolicyEditor from '../components/forwarding/PolicyEditor.vue';
+const forwardUser = ref<User | null>(null);
 import ListPagination from '../components/ListPagination.vue';
-const store = useAdminStore();
+const { data: users, store } = usePage<User[]>([], api.users);
+const router = useRouter();
 const auth = useAuthStore();
 const filters = reactive({ query: '', role: '', status: '' });
 const filtered = computed(() =>
-  store.users.filter(
+  users.value.filter(
     (u) =>
-      u.username.toLowerCase().includes(filters.query.trim().toLowerCase()) &&
+      `${u.username} ${u.user_id} ${u.leased_ipv4 ?? ''} ${u.leased_ipv6 ?? ''}`
+        .toLowerCase()
+        .includes(filters.query.trim().toLowerCase()) &&
       (!filters.role || u.role === filters.role) &&
       (!filters.status || String(u.enabled) === filters.status),
   ),
 );
-const { page, size, rows } = usePagination(filtered);
+const { page, size, rows } = usePagination(filtered, filters);
 const { saving, run } = useMutation();
 const dialog = ref<'create' | 'capabilities' | 'password' | 'delete' | ''>('');
 const target = ref<User | null>(null);
@@ -40,12 +53,18 @@ const deleteError = ref('');
 function isCurrentUser(user: User) {
   return user.user_id === auth.session?.user_id || user.username === auth.session?.username;
 }
+const enabledAdmins = computed(
+  () => users.value.filter((u) => u.role === 'admin' && u.enabled).length,
+);
+function protectedUser(user: User) {
+  return isCurrentUser(user) || (user.enabled && user.role === 'admin' && enabledAdmins.value <= 1);
+}
 const canDelete = computed(
   () =>
     auth.authenticated &&
     dialog.value === 'delete' &&
     target.value !== null &&
-    !isCurrentUser(target.value) &&
+    !protectedUser(target.value) &&
     deleteConfirmation.value === target.value.username,
 );
 const create = ref<CreateUser>({
@@ -58,22 +77,10 @@ const capabilities = ref<Capabilities>(emptyCapabilities());
 const passwordForm = reactive({ password: '' });
 const formRef = ref<FormInstance>();
 const passwordRef = ref<FormInstance>();
-const passwordRules: FormRules = {
-  password: [
-    { required: true, message: '请输入密码', trigger: 'blur' },
-    { min: 6, message: '密码至少 6 位', trigger: 'blur' },
-  ],
-};
+const passwordValidation: FormRules = { password: passwordRules };
 const createRules: FormRules = {
-  ...passwordRules,
-  username: [
-    { required: true, message: '请输入用户名', trigger: 'blur' },
-    {
-      pattern: /^[A-Za-z0-9_.-]{1,64}$/,
-      message: '仅支持字母、数字、下划线、点和短横线，最长 64 位',
-      trigger: 'blur',
-    },
-  ],
+  password: passwordRules,
+  username: usernameRules,
   role: [{ required: true, message: '请选择角色', trigger: 'change' }],
 };
 function openCreate() {
@@ -82,9 +89,9 @@ function openCreate() {
 }
 function openCapabilities(user: User) {
   target.value = user;
-  capabilities.value = Object.fromEntries(
-    capabilityOptions.map((o) => [o.key, user[o.key]]),
-  ) as unknown as Capabilities;
+  const next = emptyCapabilities();
+  for (const { key } of capabilityOptions) next[key] = user[key];
+  capabilities.value = next;
   dialog.value = 'capabilities';
 }
 function openPassword(user: User) {
@@ -103,7 +110,7 @@ function closeDialog() {
   deleteError.value = '';
 }
 function openDelete(user: User) {
-  if (saving.value || !auth.authenticated || isCurrentUser(user)) return;
+  if (saving.value || !auth.authenticated || protectedUser(user)) return;
   target.value = { ...user };
   deleteConfirmation.value = '';
   deleteError.value = '';
@@ -146,13 +153,28 @@ async function submitCapabilities() {
 }
 async function submitPassword() {
   if (!target.value || !(await passwordRef.value?.validate().catch(() => false))) return;
-  await run(
-    () => api.password(target.value!.username, passwordForm.password),
-    '密码已重置',
-    closeDialog,
-  );
+  const username = target.value.username;
+  if (
+    !(await confirmAction(
+      `重置 ${username} 的密码会注销此账号的所有会话，下次登录需要更改密码。确认重置？`,
+    ))
+  )
+    return;
+  await run(() => api.password(username, passwordForm.password), '密码已重置', closeDialog);
+}
+function handleAction(command: string, user: User) {
+  if (command === 'address') openAddressLease(user);
+  if (command === 'forward') forwardUser.value = user;
+  if (command === 'invitation') invitationUser.value = user;
+  if (command === 'password') {
+    if (isCurrentUser(user)) void router.push('/account');
+    else openPassword(user);
+  }
+  if (command === 'status') void toggleStatus(user);
+  if (command === 'delete') openDelete(user);
 }
 async function toggleStatus(user: User) {
+  if (saving.value || protectedUser(user)) return;
   if (
     !(await confirmAction(
       user.enabled
@@ -163,10 +185,16 @@ async function toggleStatus(user: User) {
     return;
   await run(() => api.userStatus(user.username, !user.enabled), '用户状态已更新');
 }
+
+const UserColumn = ElTableColumn<User>;
 </script>
 <template>
   <PageHeading title="用户管理" description="管理账户、访问权限和地址策略"
-    ><el-button type="primary" :icon="Plus" :disabled="saving" @click="openCreate"
+    ><el-button
+      type="primary"
+      :icon="Plus"
+      :disabled="saving || !store.updatedAt"
+      @click="openCreate"
       >新建用户</el-button
     ></PageHeading
   >
@@ -175,7 +203,7 @@ async function toggleStatus(user: User) {
       <el-input
         v-model="filters.query"
         :prefix-icon="Search"
-        placeholder="搜索用户名"
+        placeholder="搜索用户名、ID 或租约地址"
         aria-label="搜索用户名"
         clearable
       /><el-select v-model="filters.role" placeholder="全部角色" aria-label="用户角色" clearable
@@ -191,28 +219,28 @@ async function toggleStatus(user: User) {
       >
     </div>
     <el-table
-      v-loading="store.loading"
+      v-loading="store.loading && !store.updatedAt"
       :data="rows"
       row-key="user_id"
       empty-text="暂无符合条件的用户"
     >
-      <el-table-column prop="username" label="用户名" min-width="140" /><el-table-column
+      <UserColumn prop="username" label="用户名" min-width="134" show-overflow-tooltip /><UserColumn
         label="角色"
-        width="120"
+        width="104"
         ><template #default="{ row }"
           ><el-tag :type="row.role === 'admin' ? 'primary' : 'info'" effect="plain">{{
             row.role === 'admin' ? '管理员' : '普通用户'
           }}</el-tag></template
-        ></el-table-column
+        ></UserColumn
       >
-      <el-table-column label="状态" width="110"
+      <UserColumn label="状态" width="90"
         ><template #default="{ row }"
           ><el-tag :type="row.enabled ? 'success' : 'info'">{{
             row.enabled ? '已启用' : '已禁用'
           }}</el-tag></template
-        ></el-table-column
+        ></UserColumn
       >
-      <el-table-column label="能力授权" min-width="230"
+      <UserColumn label="能力授权" min-width="174"
         ><template #default="{ row }"
           ><div class="tag-group">
             <el-tag
@@ -224,9 +252,9 @@ async function toggleStatus(user: User) {
               >{{ option.label }}</el-tag
             ><span v-if="!capabilityOptions.some((o) => row[o.key])" class="muted">仅内部网络</span>
           </div></template
-        ></el-table-column
+        ></UserColumn
       >
-      <el-table-column label="地址分配" min-width="220"
+      <UserColumn label="地址分配" min-width="220"
         ><template #default="{ row }"
           ><template v-if="row.address_policy">
             <div v-for="f in ['ipv4', 'ipv6'] as const" :key="f">
@@ -248,38 +276,47 @@ async function toggleStatus(user: User) {
             <div>{{ row.leased_ipv4 ?? '尚未分配' }}</div>
             <div class="muted">{{ row.leased_ipv6 }}</div></template
           ></template
-        ></el-table-column
+        ></UserColumn
       >
-      <el-table-column label="创建时间" min-width="180"
-        ><template #default="{ row }">{{ formatDate(row.created_at) }}</template></el-table-column
+      <UserColumn label="创建时间" min-width="166"
+        ><template #default="{ row }">{{ formatDate(row.created_at) }}</template></UserColumn
       >
-      <el-table-column label="操作" fixed="right" width="430"
-        ><template #default="{ row }"
-          ><el-button link type="primary" :disabled="saving" @click="openCapabilities(row)"
-            >授权</el-button
-          ><el-button link type="primary" :disabled="saving" @click="openAddressLease(row)"
-            >地址租约</el-button
-          ><el-button link type="primary" :disabled="saving" @click="invitationUser = row"
-            >邀请授权</el-button
-          ><el-button link type="primary" :disabled="saving" @click="openPassword(row)"
-            >重置密码</el-button
-          ><el-button
-            link
-            :type="row.enabled ? 'danger' : 'primary'"
-            :disabled="saving || row.username === auth.session?.username"
-            :title="row.username === auth.session?.username ? '不能停用当前登录账户' : ''"
-            @click="toggleStatus(row)"
-            >{{ row.enabled ? '禁用' : '启用' }}</el-button
-          ><el-button
-            link
-            type="danger"
-            :disabled="saving || !auth.authenticated || isCurrentUser(row)"
-            :title="isCurrentUser(row) ? '不能删除当前登录账号' : '删除账号'"
-            @click="openDelete(row)"
-            >删除</el-button
-          ></template
-        ></el-table-column
-      > </el-table
+      <UserColumn label="操作" fixed="right" width="138">
+        <template #default="{ row }">
+          <div class="row-actions">
+            <el-button link type="primary" :disabled="saving" @click="openCapabilities(row)"
+              >授权</el-button
+            >
+            <el-dropdown
+              trigger="click"
+              :disabled="saving"
+              @command="(command: string) => handleAction(command, row)"
+            >
+              <el-button link type="primary" :aria-label="`更多操作 · ${row.username}`"
+                >更多 ▾</el-button
+              >
+              <template #dropdown
+                ><el-dropdown-menu>
+                  <el-dropdown-item command="address">地址租约</el-dropdown-item>
+                  <el-dropdown-item command="invitation">邀请授权</el-dropdown-item>
+                  <el-dropdown-item v-if="row.role === 'user'" command="forward"
+                    >转发授权</el-dropdown-item
+                  >
+                  <el-dropdown-item command="password">{{
+                    isCurrentUser(row) ? '修改密码' : '重置密码'
+                  }}</el-dropdown-item>
+                  <el-dropdown-item divided command="status" :disabled="protectedUser(row)">{{
+                    row.enabled ? '禁用' : '启用'
+                  }}</el-dropdown-item>
+                  <el-dropdown-item command="delete" :disabled="protectedUser(row)"
+                    >删除账号</el-dropdown-item
+                  >
+                </el-dropdown-menu></template
+              >
+            </el-dropdown>
+          </div>
+        </template>
+      </UserColumn> </el-table
     ><ListPagination v-model:page="page" v-model:size="size" :total="filtered.length" />
   </el-card>
   <el-dialog
@@ -294,6 +331,7 @@ async function toggleStatus(user: User) {
   >
     <el-form
       ref="formRef"
+      :disabled="saving"
       :model="create"
       :rules="createRules"
       label-position="top"
@@ -305,7 +343,8 @@ async function toggleStatus(user: User) {
           v-model="create.password"
           type="password"
           show-password
-          autocomplete="new-password" /></el-form-item
+          autocomplete="new-password"
+          maxlength="256" /></el-form-item
       ><el-form-item label="角色" prop="role"
         ><el-select v-model="create.role"
           ><el-option label="普通用户" value="user" /><el-option
@@ -332,7 +371,9 @@ async function toggleStatus(user: User) {
     :show-close="!saving"
     @close="closeDialog"
     ><el-alert title="变更网络权限可能影响当前连接" type="warning" show-icon :closable="false" />
-    <div class="capability-editor"><CapabilityForm v-model="capabilities" /></div>
+    <div class="capability-editor">
+      <CapabilityForm v-model="capabilities" :disabled="saving" />
+    </div>
     <template #footer
       ><el-button :disabled="saving" @click="closeDialog">取消</el-button
       ><el-button type="primary" :loading="saving" @click="submitCapabilities"
@@ -351,8 +392,9 @@ async function toggleStatus(user: User) {
     @close="closeDialog"
     ><el-form
       ref="passwordRef"
+      :disabled="saving"
       :model="passwordForm"
-      :rules="passwordRules"
+      :rules="passwordValidation"
       label-position="top"
       @submit.prevent="submitPassword"
       ><el-form-item label="新密码" prop="password"
@@ -406,6 +448,7 @@ async function toggleStatus(user: User) {
       </el-button>
     </template>
   </el-dialog>
+  <PolicyEditor v-if="forwardUser" :user="forwardUser" @close="forwardUser = null" />
   <InvitationPolicyDialog :user="invitationUser" @close="invitationUser = null" />
   <UserAddressDialog :user="addressUser" @close="addressUser = null" />
 </template>

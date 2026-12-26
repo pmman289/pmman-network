@@ -1,9 +1,28 @@
-import { defineConfig } from 'vite';
+import { defineConfig, type Connect } from 'vite';
 import vue from '@vitejs/plugin-vue';
+import Components from 'unplugin-vue-components/vite';
+import { ElementPlusResolver } from 'unplugin-vue-components/resolvers';
+
+const registration: Connect.NextHandleFunction = (request, _response, next) => {
+  if (/^\/register\/?(?:\?|$)/.test(request.url ?? '')) request.url = '/admin/register.html';
+  next();
+};
 
 export default defineConfig({
   base: '/admin/',
-  plugins: [vue()],
+  plugins: [
+    vue(),
+    Components({ dirs: [], dts: false, resolvers: [ElementPlusResolver({ importStyle: 'css' })] }),
+    {
+      name: 'public-registration-route',
+      configureServer(server) {
+        server.middlewares.use(registration);
+      },
+      configurePreviewServer(server) {
+        server.middlewares.use(registration);
+      },
+    },
+  ],
   build: {
     outDir: '../server/admin-dist',
     emptyOutDir: true,

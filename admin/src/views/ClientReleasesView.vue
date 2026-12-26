@@ -1,18 +1,39 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue';
+import { ElTableColumn } from 'element-plus';
+import { computed, reactive, ref, watch } from 'vue';
 import type { FormInstance, FormRules, UploadFile, UploadUserFile } from 'element-plus';
-import { ElMessage, ElMessageBox } from 'element-plus';
-import { Edit, Delete, Refresh, Plus, UploadFilled } from '@element-plus/icons-vue';
+import { valid, gt } from 'semver';
+import { byteLength } from '../utils/validation';
+import { formatBytes } from '../utils/files';
+import ListPagination from '../components/ListPagination.vue';
+import { ElMessage } from 'element-plus';
+import { Plus, UploadFilled } from '@element-plus/icons-vue';
 import { api } from '../api/admin';
 import type { ClientRelease } from '../types';
-import { formatDate } from '../composables/useAdmin';
+import {
+  formatDate,
+  usePage,
+  useMutation,
+  usePagination,
+  confirmAction,
+} from '../composables/useAdmin';
 import PageHeading from '../components/PageHeading.vue';
 
 const channel = ref<'stable' | 'beta'>('stable');
-const releases = ref<ClientRelease[]>([]);
-const loading = ref(false);
+const { data, store } = usePage<{ channel: ClientRelease['channel']; releases: ClientRelease[] }>(
+  { channel: 'stable', releases: [] },
+  async () => {
+    const current = channel.value;
+    return { channel: current, releases: await api.clientReleases(current) };
+  },
+);
+const releases = computed(() => (data.value.channel === channel.value ? data.value.releases : []));
+const { page, size, rows } = usePagination(releases, channel);
+const { saving, run, failure } = useMutation();
 const dialogVisible = ref(false);
-const saving = ref(false);
+watch(channel, () => {
+  void store.refresh();
+});
 const editing = ref<ClientRelease | null>(null);
 const formRef = ref<FormInstance>();
 const selectedFile = ref<File | null>(null);
@@ -25,36 +46,24 @@ const form = reactive({
 });
 const isEditing = computed(() => editing.value !== null);
 const dialogTitle = computed(() => (isEditing.value ? '编辑客户端版本' : '创建客户端版本'));
-const rules: FormRules = {
-  version: [
-    { required: true, message: '请输入版本号', trigger: 'blur' },
-    {
-      pattern: /^\d+\.\d+\.\d+([+-][0-9A-Za-z.-]+)?$/,
-      message: '请输入 SemVer，例如 0.3.0',
-      trigger: 'blur',
-    },
-  ],
-  minSupportedVersion: [{ required: true, message: '请输入最低支持版本', trigger: 'blur' }],
-};
-
-function formatBytes(size: number) {
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
-  return `${(size / 1024 / 1024).toFixed(2)} MB`;
-}
+const versionRules = [
+  { required: true, message: '请输入版本号', trigger: 'blur' },
+  {
+    validator: (_rule: unknown, v: string, done: (error?: Error) => void) =>
+      done(
+        valid(v) === null || !/^\d/.test(v)
+          ? new Error('请输入 SemVer 版本，例如 1.2.0 或 1.2.0-beta.1')
+          : undefined,
+      ),
+    trigger: 'blur',
+  },
+];
+const rules: FormRules = { version: versionRules, minSupportedVersion: versionRules };
 function notes(release: ClientRelease) {
   return release.releaseNotes.length ? release.releaseNotes.join('；') : '—';
 }
-async function load() {
-  loading.value = true;
-  try {
-    releases.value = await api.clientReleases(channel.value);
-  } catch (cause) {
-    ElMessage.error(cause instanceof Error ? cause.message : '版本列表读取失败');
-  } finally {
-    loading.value = false;
-  }
-}
 function openCreate() {
+  failure.value = '';
   editing.value = null;
   Object.assign(form, {
     version: '',
@@ -67,6 +76,7 @@ function openCreate() {
   dialogVisible.value = true;
 }
 function openEdit(release: ClientRelease) {
+  failure.value = '';
   editing.value = release;
   Object.assign(form, {
     version: release.version,
@@ -79,6 +89,12 @@ function openEdit(release: ClientRelease) {
   dialogVisible.value = true;
 }
 function onFileChange(file: UploadFile) {
+  if (!file.name.toLowerCase().endsWith('.exe') || !file.size || file.size > 64 * 1024 * 1024) {
+    fileList.value = [];
+    selectedFile.value = null;
+    ElMessage.error('请选择不超过 64 MiB 的非空 .exe 安装包');
+    return;
+  }
   selectedFile.value = file.raw ?? null;
 }
 function onFileRemove() {
@@ -88,7 +104,7 @@ function buildForm() {
   const data = new FormData();
   data.append('version', form.version.trim());
   data.append('minSupportedVersion', form.minSupportedVersion.trim());
-  data.append('mandatoryAfter', form.mandatoryAfter.trim());
+  data.append('mandatoryAfter', form.mandatoryAfter?.trim() ?? '');
   data.append(
     'releaseNotes',
     JSON.stringify(
@@ -107,45 +123,67 @@ async function save() {
     ElMessage.warning('创建版本必须上传轻量更新安装包');
     return;
   }
-  saving.value = true;
-  try {
-    const result = isEditing.value
-      ? await api.editClientRelease(channel.value, form.version, buildForm())
-      : await api.createClientRelease(channel.value, buildForm());
-    ElMessage.success(`版本 ${result.version} 已保存`);
-    dialogVisible.value = false;
-    await load();
-  } catch (cause) {
-    ElMessage.error(cause instanceof Error ? cause.message : '版本保存失败');
-  } finally {
-    saving.value = false;
+  if (saving.value) return;
+  if (gt(form.minSupportedVersion, form.version)) {
+    failure.value = '最低支持版本不能高于发布版本';
+    return;
   }
+  const notes = form.releaseNotes
+    .split('\n')
+    .map((v) => v.trim())
+    .filter(Boolean);
+  if (notes.length > 50 || notes.some((v) => byteLength(v) > 500)) {
+    failure.value = '更新日志最多 50 行，每行不超过 500 个 UTF-8 字节';
+    return;
+  }
+  const name = channel.value === 'stable' ? '稳定版' : '测试版';
+  if (
+    !(await confirmAction(
+      `确认签名并发布${name} ${form.version}？本渠道的最高版本将向客户端提供更新。`,
+      '签名并发布',
+    ))
+  )
+    return;
+  await run(
+    () =>
+      isEditing.value
+        ? api.editClientRelease(channel.value, form.version, buildForm())
+        : api.createClientRelease(channel.value, buildForm()),
+    `版本 ${form.version} 已保存`,
+    () => {
+      dialogVisible.value = false;
+    },
+  );
 }
 async function remove(release: ClientRelease) {
-  try {
-    await ElMessageBox.confirm(
-      `删除 ${release.version} 后，客户端将无法再获取该版本。${release.active ? '当前对外发布版本也会切换到下一个最高版本。' : ''}`,
-      '删除客户端版本',
-      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
-    );
-    await api.deleteClientRelease(channel.value, release.version);
-    ElMessage.success('版本已删除');
-    await load();
-  } catch (cause) {
-    if (cause instanceof Error) ElMessage.error(cause.message);
-  }
+  if (
+    saving.value ||
+    !(await confirmAction(
+      `删除 ${release.version} 后，客户端将无法再获取该版本。${release.active ? '当前发布将切换至下一个最高版本。' : ''}`,
+      '删除',
+    ))
+  )
+    return;
+  await run(() => api.deleteClientRelease(release.channel, release.version), '版本已删除');
 }
-onMounted(() => void load());
+
+const ReleaseColumn = ElTableColumn<ClientRelease>;
 </script>
 
 <template>
   <PageHeading title="客户端版本" description="管理版本、更新日志和更新包">
-    <el-select v-model="channel" style="width: 120px" @change="load">
+    <el-select v-model="channel" aria-label="发布渠道" :disabled="saving" style="width: 120px">
       <el-option label="稳定版" value="stable" />
       <el-option label="测试版" value="beta" />
     </el-select>
-    <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
-    <el-button type="primary" :icon="Plus" @click="openCreate">创建版本</el-button>
+
+    <el-button
+      type="primary"
+      :icon="Plus"
+      :disabled="saving || store.loading || !!store.error"
+      @click="openCreate"
+      >创建版本</el-button
+    >
   </PageHeading>
 
   <el-card shadow="never" class="release-card">
@@ -156,48 +194,70 @@ onMounted(() => void load());
       :closable="false"
       class="release-tip"
     />
-    <el-table v-loading="loading" :data="releases" row-key="version" empty-text="暂无已发布版本">
-      <el-table-column prop="version" label="版本" width="120" fixed>
+    <el-table v-loading="store.loading" :data="rows" row-key="version" empty-text="暂无已发布版本">
+      <ReleaseColumn prop="version" label="版本" min-width="148">
         <template #default="{ row }">
           <span class="release-version">v{{ row.version }}</span>
           <el-tag v-if="row.active" type="success" size="small">当前发布</el-tag>
         </template>
-      </el-table-column>
-      <el-table-column label="更新日志" min-width="300" show-overflow-tooltip>
+      </ReleaseColumn>
+      <ReleaseColumn label="更新日志" min-width="300" show-overflow-tooltip>
         <template #default="{ row }">{{ notes(row) }}</template>
-      </el-table-column>
-      <el-table-column label="最低支持" prop="minSupportedVersion" width="110" />
-      <el-table-column label="安装包" width="180">
+      </ReleaseColumn>
+      <ReleaseColumn label="最低支持" prop="minSupportedVersion" width="110" />
+      <ReleaseColumn label="强制更新" min-width="170"
+        ><template #default="{ row }">{{
+          row.mandatoryAfter ? formatDate(row.mandatoryAfter) : '未设置'
+        }}</template></ReleaseColumn
+      >
+      <ReleaseColumn label="安装包" width="180">
         <template #default="{ row }"
           >{{ formatBytes(row.size) }} · {{ row.platform }}/{{ row.arch }}</template
         >
-      </el-table-column>
-      <el-table-column label="SHA-256" min-width="190" show-overflow-tooltip>
+      </ReleaseColumn>
+      <ReleaseColumn label="SHA-256" min-width="190" show-overflow-tooltip>
         <template #default="{ row }">
           <span class="release-hash" :title="row.sha256">{{ row.sha256 }}</span>
         </template>
-      </el-table-column>
-      <el-table-column label="发布时间" width="180">
+      </ReleaseColumn>
+      <ReleaseColumn label="发布时间" width="180">
         <template #default="{ row }">{{ formatDate(row.publishedAt) }}</template>
-      </el-table-column>
-      <el-table-column label="操作" width="150" fixed="right">
+      </ReleaseColumn>
+      <ReleaseColumn label="操作" width="114" fixed="right">
         <template #default="{ row }">
-          <el-button text type="primary" :icon="Edit" @click="openEdit(row)">编辑</el-button>
-          <el-button text type="danger" :icon="Delete" @click="remove(row)">删除</el-button>
+          <el-button link type="primary" :disabled="saving" @click="openEdit(row)">编辑</el-button>
+          <el-button link type="danger" :disabled="saving" @click="remove(row)">删除</el-button>
         </template>
-      </el-table-column>
-    </el-table>
+      </ReleaseColumn> </el-table
+    ><ListPagination v-model:page="page" v-model:size="size" :total="releases.length" />
   </el-card>
 
-  <el-dialog v-model="dialogVisible" :title="dialogTitle" width="620px" destroy-on-close>
-    <el-form ref="formRef" :model="form" :rules="rules" label-position="top">
+  <el-dialog
+    v-model="dialogVisible"
+    :title="dialogTitle"
+    width="620px"
+    destroy-on-close
+    :close-on-click-modal="false"
+    :close-on-press-escape="!saving"
+    :show-close="!saving"
+    @closed="onFileRemove"
+  >
+    <el-alert v-if="failure" type="error" :title="failure" :closable="false" />
+    <el-form
+      ref="formRef"
+      :model="form"
+      :rules="rules"
+      label-position="top"
+      :disabled="saving"
+      @submit.prevent="save"
+    >
       <el-row :gutter="16">
-        <el-col :span="12">
+        <el-col :xs="24" :sm="12">
           <el-form-item label="版本号" prop="version">
             <el-input v-model="form.version" placeholder="0.3.0" :disabled="isEditing || saving" />
           </el-form-item>
         </el-col>
-        <el-col :span="12">
+        <el-col :xs="24" :sm="12">
           <el-form-item label="最低支持版本" prop="minSupportedVersion">
             <el-input
               v-model="form.minSupportedVersion"
@@ -208,13 +268,14 @@ onMounted(() => void load());
         </el-col>
       </el-row>
       <el-form-item label="强制更新时间（可选）">
-        <el-input
+        <el-date-picker
           v-model="form.mandatoryAfter"
-          placeholder="RFC3339，例如 2026-12-01T00:00:00Z"
-          :disabled="saving"
+          value-format="YYYY-MM-DDTHH:mm:ssZ"
+          type="datetime"
+          placeholder="选择本地生效时间"
         />
       </el-form-item>
-      <el-form-item label="更新日志" help="每行一条，客户端弹窗会原样展示">
+      <el-form-item label="更新日志">
         <el-input
           v-model="form.releaseNotes"
           type="textarea"
@@ -253,9 +314,6 @@ onMounted(() => void load());
 </template>
 
 <style scoped>
-.release-card {
-  min-height: 440px;
-}
 .release-tip {
   margin-bottom: 16px;
 }

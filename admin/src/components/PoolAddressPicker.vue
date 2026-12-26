@@ -1,7 +1,13 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue';
 import { addressPoolsApi, type AddressPage } from '../api/addressPools';
-const props = defineProps<{ poolId: string; family: number; userId: string; disabled?: boolean }>();
+const props = defineProps<{
+  poolId: string;
+  family: number;
+  userId: string;
+  revision: number;
+  disabled?: boolean;
+}>();
 const model = defineModel<string | null>({ required: true });
 const page = ref<AddressPage | null>(null);
 const loading = ref(false);
@@ -12,8 +18,10 @@ async function load(cursor?: string) {
   const request = ++generation;
   if (!props.poolId) {
     page.value = null;
+    loading.value = false;
     return;
   }
+  if (!cursor) page.value = null;
   loading.value = true;
   error.value = '';
   try {
@@ -21,6 +29,7 @@ async function load(cursor?: string) {
     if (search.value.trim()) query.address = search.value.trim();
     if (cursor) query.cursor = cursor;
     const result = await addressPoolsApi.addresses(props.poolId, query);
+    if (result.revision !== props.revision) throw new Error('地址池已变更，请重新打开地址分配');
     if (request === generation)
       page.value =
         cursor && page.value
@@ -34,7 +43,7 @@ async function load(cursor?: string) {
   }
 }
 watch(
-  () => [props.poolId, props.family],
+  () => [props.poolId, props.family, props.userId, props.revision],
   () => {
     search.value = '';
     page.value = null;
@@ -49,7 +58,8 @@ watch(
       v-model="search"
       :disabled="disabled || loading"
       placeholder="输入完整 IP 查找，留空浏览可用地址"
-      @keyup.enter="load()"
+      aria-label="按完整 IP 查找"
+      @keydown.enter.prevent.stop="load()"
       ><template #append
         ><el-button :disabled="loading || disabled" @click="load()">查找</el-button></template
       ></el-input
@@ -58,6 +68,7 @@ watch(
       v-model="model"
       :loading="loading"
       :disabled="disabled || !poolId"
+      aria-label="选择具体地址"
       placeholder="选择具体地址"
       filterable
     >

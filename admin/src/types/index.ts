@@ -24,6 +24,7 @@ export interface User extends Capabilities {
   reserved_ipv6: string | null;
   leased_ipv4: string | null;
   leased_ipv6: string | null;
+  port_forward_policy?: PortForwardPolicy;
   address_policy?: {
     ipv4: import('../api/addressPools').FamilyPolicy;
     ipv6: import('../api/addressPools').FamilyPolicy;
@@ -71,6 +72,16 @@ export interface NodeAccessEntry {
   enabled: boolean;
   sortOrder: number;
   isDefault: boolean;
+}
+export interface NodeAccessDraft {
+  name: string;
+  region: string | null;
+  wireguard_endpoint: string;
+  probe_endpoint: string;
+  probe_mode: NodeAccessEntry['probeMode'];
+  enabled: boolean;
+  sort_order: number;
+  is_default: boolean;
 }
 export interface NodeNetworkConfig {
   pmmandns_geosite_enabled?: boolean;
@@ -168,6 +179,7 @@ export interface CreateNode {
   wireguard_interface?: string | null;
 }
 export interface Device {
+  entry_id?: string | null;
   device_id: string;
   username: string;
   user_id: string;
@@ -211,6 +223,10 @@ export interface PortForwardEntry {
   allocated_ports: number;
   available_ports: number;
 }
+export type PortForwardEntryDraft = Omit<
+  PortForwardEntry,
+  'node_healthy' | 'total_ports' | 'allocated_ports' | 'available_ports'
+>;
 export interface PortForward {
   forward_id: string;
   user_id: string;

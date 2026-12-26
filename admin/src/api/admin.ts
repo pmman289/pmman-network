@@ -1,4 +1,4 @@
-import { get, getBlob, post, remove } from './client';
+import { endSession, get, getBlob, post, remove } from './client';
 import type {
   Session,
   User,
@@ -13,6 +13,8 @@ import type {
   NodeRelease,
   NodeBirdConfig,
   NodeAccessEntry,
+  NodeAccessDraft,
+  PortForwardEntryDraft,
   ClientRelease,
   GeositeInfo,
   AddressLease,
@@ -30,7 +32,7 @@ export const api = {
   saveGeosite: (data: FormData) => post<GeositeInfo>('/admin/geosite', data),
   login: (username: string, password: string) =>
     post<Session>('/auth/login', { username, password }),
-  logout: () => post('/auth/logout'),
+  logout: endSession,
   changePassword: (current_password: string, new_password: string) =>
     post('/auth/password', { current_password, new_password }),
   users: () => get<User[]>('/admin/users'),
@@ -57,9 +59,9 @@ export const api = {
     get<NodeBirdConfig>(`/admin/nodes/${encodeURIComponent(id)}/bird-config`),
   nodeEntries: (id: string) =>
     get<NodeAccessEntry[]>(`/admin/nodes/${encodeURIComponent(id)}/entries`),
-  createNodeEntry: (id: string, data: unknown) =>
+  createNodeEntry: (id: string, data: NodeAccessDraft) =>
     post<NodeAccessEntry>(`/admin/nodes/${encodeURIComponent(id)}/entries`, data),
-  editNodeEntry: (id: string, entryId: string, data: unknown) =>
+  editNodeEntry: (id: string, entryId: string, data: NodeAccessDraft) =>
     post<NodeAccessEntry>(
       `/admin/nodes/${encodeURIComponent(id)}/entries/${encodeURIComponent(entryId)}`,
       data,
@@ -69,19 +71,19 @@ export const api = {
   nodeRelease: () => get<NodeRelease | null>('/admin/node-release'),
   clientReleases: (channel: 'stable' | 'beta') =>
     get<ClientRelease[]>(`/admin/client-releases/${channel}`),
-  createClientRelease: (channel: string, data: FormData) =>
+  createClientRelease: (channel: ClientRelease['channel'], data: FormData) =>
     post<ClientRelease>(`/admin/client-releases/${channel}`, data),
-  editClientRelease: (channel: string, version: string, data: FormData) =>
+  editClientRelease: (channel: ClientRelease['channel'], version: string, data: FormData) =>
     post<ClientRelease>(`/admin/client-releases/${channel}/${encodeURIComponent(version)}`, data),
-  deleteClientRelease: (channel: string, version: string) =>
+  deleteClientRelease: (channel: ClientRelease['channel'], version: string) =>
     remove(`/admin/client-releases/${channel}/${encodeURIComponent(version)}`),
   revoke: (id: string) => post(`/admin/devices/${encodeURIComponent(id)}/revoke`),
   savePool: (ipv4_pool: string, ipv6_pool: string, internal_cidrs: string[]) =>
     post<Pool>('/admin/settings/address-pool', { ipv4_pool, ipv6_pool, internal_cidrs }),
   portForwardEntries: () => get<PortForwardEntry[]>('/admin/port-forward/entries'),
-  savePortForwardEntry: (data: unknown) =>
+  savePortForwardEntry: (data: PortForwardEntryDraft) =>
     post<PortForwardEntry>('/admin/port-forward/entries', data),
-  editPortForwardEntry: (id: string, data: unknown) =>
+  editPortForwardEntry: (id: string, data: PortForwardEntryDraft) =>
     post<PortForwardEntry>(`/admin/port-forward/entries/${encodeURIComponent(id)}`, data),
   deletePortForwardEntry: (id: string) =>
     remove(`/admin/port-forward/entries/${encodeURIComponent(id)}`),

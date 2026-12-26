@@ -5,6 +5,7 @@ import type { User } from '../types';
 import { addressPoolsApi, type AddressPolicy, type PoolList } from '../api/addressPools';
 import { confirmAction } from '../composables/useAdmin';
 import { useAdminStore } from '../stores/admin';
+import { validIP } from '../utils/validation';
 import PoolAddressPicker from './PoolAddressPicker.vue';
 const props = defineProps<{ user: User | null }>();
 const emit = defineEmits<{ close: [] }>();
@@ -67,6 +68,14 @@ function selectPool(key: 'ipv4' | 'ipv6', value: string) {
 }
 async function save() {
   if (saving.value || !draft.value || !props.user || !valid.value) return;
+  for (const { key, family, title } of families) {
+    const policy = draft.value[key];
+    if (policy.mode !== 'automatic' && !validIP(policy.address?.trim() ?? '', family)) {
+      error.value = `请填写有效的 ${title} 单个地址`;
+      return;
+    }
+    if (policy.address) policy.address = policy.address.trim();
+  }
   if (!(await confirmAction('保存地址分配？当前连接保持不变，新配置在下次连接时生效。'))) return;
   saving.value = true;
   error.value = '';
@@ -132,6 +141,7 @@ async function save() {
                   draft[f.key].pool_id ?? pools[f.key === 'ipv4' ? 'ipv4_pool_id' : 'ipv6_pool_id']
                 "
                 :family="f.family"
+                :revision="draft.revision"
                 :user-id="user.user_id"
                 :disabled="saving"
             /></el-form-item>

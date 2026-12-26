@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { reactive, ref } from 'vue';
 import type { FormInstance, FormRules } from 'element-plus';
+import zhCn from 'element-plus/es/locale/lang/zh-cn';
 import { registerAccount } from '../api/registration';
-// Public registration deliberately has no admin auth store/interceptors.
+import AuthLayout from '../layouts/AuthLayout.vue';
+import { usernameRules, passwordRules, repeatPassword } from '../composables/credentials';
+
 const form = reactive({
   code: new URLSearchParams(window.location.hash.slice(1)).get('invite') ?? '',
   username: '',
@@ -17,59 +20,37 @@ const done = ref(false);
 const rules: FormRules = {
   code: [
     { required: true, message: '请输入邀请码', trigger: 'blur' },
-    { pattern: /^[a-fA-F0-9]{64}$/, message: '邀请码格式无效', trigger: 'blur' },
+    { pattern: /^[a-fA-F0-9]{64}$/, message: '邀请码应包含 64 位十六进制字符', trigger: 'blur' },
   ],
-  username: [
-    { required: true, message: '请输入用户名', trigger: 'blur' },
-    {
-      pattern: /^[A-Za-z0-9_.-]{1,64}$/,
-      message: '使用字母、数字、点、短横线或下划线，最长 64 位',
-      trigger: 'blur',
-    },
-  ],
-  password: [
-    { required: true, message: '请输入密码', trigger: 'blur' },
-    { min: 6, max: 256, message: '密码长度为 6 至 256 位', trigger: 'blur' },
-  ],
-  confirm: [
-    {
-      validator: (_r, _v, cb) =>
-        cb(form.confirm === form.password ? undefined : new Error('两次输入的密码不一致')),
-      trigger: 'blur',
-    },
-  ],
+  username: usernameRules,
+  password: passwordRules,
+  confirm: repeatPassword(() => form.password),
 };
 async function submit() {
-  if (pending.value || !(await formRef.value?.validate().catch(() => false))) return;
+  if (pending.value || done.value) return;
   pending.value = true;
   error.value = '';
   try {
-    await registerAccount({
-      code: form.code.trim(),
-      username: form.username.trim(),
-      password: form.password,
-    });
+    if (!(await formRef.value?.validate().catch(() => false))) return;
+    await registerAccount({ code: form.code, username: form.username, password: form.password });
     done.value = true;
-    form.code = '';
-    form.password = '';
-    form.confirm = '';
-  } catch (e) {
-    error.value = e instanceof Error ? e.message : '注册结果未确认，请在客户端尝试登录';
+    form.code = form.password = form.confirm = '';
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : '注册结果未确认，请先在客户端尝试登录';
   } finally {
     pending.value = false;
   }
 }
 </script>
 <template>
-  <main class="register-page">
-    <section class="register-card">
-      <h1>Pmman Network</h1>
-      <h2>使用邀请码注册</h2>
+  <el-config-provider :locale="zhCn">
+    <AuthLayout title="使用邀请码注册" description="注册后，请在 Pmman Network 客户端登录。">
       <el-result
         v-if="done"
         icon="success"
         title="注册成功"
-        :sub-title="`请在 Pmman Network 客户端登录 ${form.username}`"
+        :sub-title="`登录用户名为 ${form.username}`"
+        role="status"
       />
       <el-form
         v-else
@@ -81,10 +62,20 @@ async function submit() {
         @submit.prevent="submit"
       >
         <el-form-item label="邀请码" prop="code"
-          ><el-input v-model="form.code" autocomplete="off" maxlength="64"
+          ><el-input
+            v-model.trim="form.code"
+            autocomplete="off"
+            type="password"
+            show-password
+            placeholder="输入完整邀请码"
         /></el-form-item>
         <el-form-item label="用户名" prop="username"
-          ><el-input v-model="form.username" autocomplete="username" maxlength="64"
+          ><el-input
+            v-model.trim="form.username"
+            autocomplete="username"
+            autocapitalize="none"
+            maxlength="64"
+            placeholder="字母、数字、点、短横线或下划线"
         /></el-form-item>
         <el-form-item label="密码" prop="password"
           ><el-input
@@ -102,59 +93,11 @@ async function submit() {
             autocomplete="new-password"
             maxlength="256"
         /></el-form-item>
-        <el-alert
-          v-if="error"
-          :title="error"
-          type="error"
-          :closable="false"
-          role="alert"
-        /><el-button native-type="submit" type="primary" :loading="pending">{{
+        <el-alert v-if="error" :title="error" type="error" :closable="false" role="alert" />
+        <el-button native-type="submit" type="primary" size="large" :loading="pending">{{
           pending ? '正在注册…' : '注册'
         }}</el-button>
       </el-form>
-    </section>
-  </main>
+    </AuthLayout>
+  </el-config-provider>
 </template>
-<style scoped>
-:global(body) {
-  margin: 0;
-}
-.register-page {
-  min-height: 100dvh;
-  display: grid;
-  place-items: center;
-  background: #f4f6fa;
-  padding: 24px;
-  box-sizing: border-box;
-  font-family: system-ui, sans-serif;
-  color: #253047;
-}
-.register-card {
-  width: min(100%, 420px);
-  padding: 32px;
-  background: white;
-  border: 1px solid #e2e7ef;
-  border-radius: 16px;
-  box-sizing: border-box;
-}
-h1 {
-  font-size: 22px;
-}
-h2 {
-  font-size: 17px;
-  margin-bottom: 24px;
-}
-.el-button {
-  width: 100%;
-  margin-top: 16px;
-}
-@media (prefers-color-scheme: dark) {
-  .register-page {
-    background: #111827;
-  }
-  .register-card {
-    background: #192230;
-    color: #edf2fb;
-  }
-}
-</style>

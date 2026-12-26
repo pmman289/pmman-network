@@ -1,99 +1,131 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
+import { ref, watch, nextTick } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { Fold, Refresh, ArrowDown } from '@element-plus/icons-vue';
+import { Fold, Expand, Refresh, ArrowDown, Lock, SwitchButton } from '@element-plus/icons-vue';
+import BrandMark from '../components/BrandMark.vue';
 import AdminMenu from '../components/AdminMenu.vue';
+import AppearanceSwitch from '../components/AppearanceSwitch.vue';
 import { useAuthStore } from '../stores/auth';
 import { useAdminStore } from '../stores/admin';
-import { formatDate } from '../composables/useAdmin';
+import { formatDate } from '../utils/dates';
 const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
 const store = useAdminStore();
 const collapsed = ref(false);
 const mobileMenu = ref(false);
+const workspace = ref<HTMLElement>();
 function toggleMenu() {
-  if (window.innerWidth <= 768) mobileMenu.value = true;
+  if (window.matchMedia('(max-width: 840px)').matches) mobileMenu.value = true;
   else collapsed.value = !collapsed.value;
 }
-async function logout() {
-  await auth.logoutRemote();
+function handleAccount(command: string) {
+  if (command === 'account') return router.push('/account');
+  void auth.logoutRemote();
   store.clear();
-  await router.replace('/login');
+  return router.replace('/login');
 }
-async function handleAccountCommand(command: string) {
-  if (command === 'account') await router.push('/account');
-  else await logout();
-}
-onMounted(() => {
-  void store.refresh();
-});
+watch(
+  () => route.path,
+  async () => {
+    mobileMenu.value = false;
+    await nextTick();
+    workspace.value?.focus({ preventScroll: true });
+  },
+);
 </script>
 <template>
-  <el-container class="admin-shell">
-    <el-aside :width="collapsed ? '64px' : '224px'" class="desktop-sidebar">
-      <div class="brand">
-        <span class="brand-symbol">P</span
-        ><span v-if="!collapsed">Pmman <small>NETWORK</small></span>
-      </div>
+  <el-container class="admin-shell" :class="{ 'is-collapsed': collapsed }">
+    <a class="skip-link" href="#main" @click.prevent="workspace?.focus()">跳至主要内容</a>
+    <el-aside class="desktop-sidebar" width="var(--nav-width)">
+      <BrandMark :collapsed="collapsed" />
       <AdminMenu :collapsed="collapsed" />
-      <div v-if="!collapsed" class="sidebar-footer">网络接入管理</div>
     </el-aside>
-    <el-container class="workspace">
+    <el-container class="workspace" direction="vertical">
       <el-header class="admin-header">
         <div class="header-left">
-          <el-button text :icon="Fold" aria-label="展开或收起导航" @click="toggleMenu" />
-          <el-breadcrumb separator="/"
-            ><el-breadcrumb-item :to="{ path: '/overview' }">工作台</el-breadcrumb-item
-            ><el-breadcrumb-item>{{ route.meta.title }}</el-breadcrumb-item></el-breadcrumb
-          >
+          <el-button
+            text
+            :icon="collapsed ? Expand : Fold"
+            aria-label="展开或收起导航"
+            title="展开或收起导航"
+            @click="toggleMenu"
+          />
+          <el-breadcrumb separator="/">
+            <el-breadcrumb-item>{{ route.meta.section }}</el-breadcrumb-item>
+            <el-breadcrumb-item>{{ route.meta.title }}</el-breadcrumb-item>
+          </el-breadcrumb>
         </div>
         <div class="header-right">
-          <el-tag class="admin-role" size="small" type="info" effect="plain">管理员</el-tag>
-          <el-dropdown @command="handleAccountCommand">
-            <el-button text
-              ><el-avatar :size="28">{{
-                auth.session?.username.slice(0, 1).toUpperCase()
-              }}</el-avatar
-              ><span class="identity">{{ auth.session?.username }}</span
-              ><el-icon><ArrowDown /></el-icon
-            ></el-button>
-            <template #dropdown
-              ><el-dropdown-menu
-                ><el-dropdown-item command="account">账号安全</el-dropdown-item
-                ><el-dropdown-item command="logout">退出登录</el-dropdown-item></el-dropdown-menu
-              ></template
+          <template v-if="store.connected">
+            <span class="last-update" :title="formatDate(store.updatedAt)">{{
+              store.updatedAt
+                ? '更新于 ' +
+                  new Date(store.updatedAt).toLocaleTimeString('zh-CN', { hour12: false })
+                : store.loading
+                  ? '读取中'
+                  : '尚未更新'
+            }}</span>
+            <el-button
+              text
+              :icon="Refresh"
+              :loading="store.loading"
+              aria-label="刷新当前页面"
+              title="刷新当前页面"
+              @click="store.refresh()"
+              ><span class="refresh-label">刷新</span></el-button
             >
+          </template>
+          <AppearanceSwitch />
+          <el-dropdown trigger="click" @command="handleAccount">
+            <el-button
+              text
+              class="identity"
+              :aria-label="`管理员 ${auth.session?.username}，账户菜单`"
+            >
+              <el-avatar :size="28">{{
+                auth.session?.username.slice(0, 1).toUpperCase()
+              }}</el-avatar>
+              <span class="identity-name">{{ auth.session?.username }}</span>
+              <el-icon><ArrowDown /></el-icon>
+            </el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item command="account" :icon="Lock">账号安全</el-dropdown-item>
+                <el-dropdown-item command="logout" :icon="SwitchButton">退出登录</el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
           </el-dropdown>
         </div>
       </el-header>
       <el-main class="admin-main">
-        <div class="update-bar">
-          <span>更新于 {{ formatDate(store.updatedAt) }}</span
-          ><el-button :icon="Refresh" :loading="store.loading" size="small" @click="store.refresh"
-            >刷新</el-button
-          >
+        <div id="main" ref="workspace" class="main-content" tabindex="-1">
+          <el-alert
+            v-if="store.error"
+            :title="store.error"
+            :description="
+              store.updatedAt
+                ? '显示上次成功读取的数据，内容可能已过期。请刷新重试。'
+                : '无法载入本页数据，请刷新重试。'
+            "
+            type="error"
+            show-icon
+            :closable="false"
+            role="alert"
+          />
+          <router-view :key="route.path" />
         </div>
-        <el-alert
-          v-if="store.error"
-          :title="store.error"
-          description="数据可能已过期，请刷新重试。"
-          type="error"
-          show-icon
-          :closable="false"
-          class="read-error"
-        />
-        <router-view />
-        <footer class="content-footer">Pmman Network · 网络接入管理</footer>
       </el-main>
     </el-container>
     <el-drawer
       v-model="mobileMenu"
       direction="ltr"
-      size="240px"
+      size="252px"
       title="Pmman Network"
       class="navigation-drawer"
-      ><AdminMenu @navigate="mobileMenu = false"
-    /></el-drawer>
+      destroy-on-close
+    >
+      <AdminMenu @navigate="mobileMenu = false" />
+    </el-drawer>
   </el-container>
 </template>

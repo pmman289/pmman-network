@@ -57,11 +57,15 @@ export const addressPoolsApi = {
   policy: (username: string) =>
     get<AddressPolicy>(`/admin/users/${encodeURIComponent(username)}/address-policy`),
   savePolicy: (username: string, policy: AddressPolicy) =>
-    post<AddressPolicy>(`/admin/users/${encodeURIComponent(username)}/address-policy`, policy),
+    post<AddressPolicy>(`/admin/users/${encodeURIComponent(username)}/address-policy`, {
+      revision: policy.revision,
+      ipv4: policy.ipv4,
+      ipv6: policy.ipv6,
+    }),
   addresses: (id: string, query: Record<string, string>) =>
     get<AddressPage>(
       `/admin/address-pools/${encodeURIComponent(id)}/addresses?${new URLSearchParams(query)}`,
     ),
   saveRoutes: (internal_cidrs: string[]) =>
-    post('/admin/settings/internal-routes', { internal_cidrs }),
+    post<import('../types').Pool>('/admin/settings/internal-routes', { internal_cidrs }),
 };

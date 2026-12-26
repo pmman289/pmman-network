@@ -1,0 +1,186 @@
+@import 'element-plus/theme-chalk/base.css';
+@import 'element-plus/theme-chalk/el-message.css';
+@import 'element-plus/theme-chalk/el-message-box.css';
+@import 'element-plus/theme-chalk/el-loading.css';
+@import 'element-plus/theme-chalk/dark/css-vars.css';
+
+:root {
+  color-scheme: light;
+  font-family: 'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', system-ui, sans-serif;
+  font-synthesis: none;
+  --canvas: #f4f6f8;
+  --surface: #fff;
+  --soft: #f6f8fa;
+  --ink: #152738;
+  --muted: #596c7c;
+  --line: #dce3e8;
+  --el-color-primary: #006e69;
+  --el-color-primary-dark-2: #005b56;
+  --el-color-success: #14734c;
+  --el-color-warning: #935900;
+  --el-color-danger: #bc3c3a;
+  --el-color-error: var(--el-color-danger);
+  --el-color-info: #586c7b;
+}
+html.dark {
+  --canvas: #10181f;
+  --surface: #17232d;
+  --soft: #1e2c38;
+  --ink: #e5f0f6;
+  --muted: #abc0ce;
+  --line: #314451;
+  --el-color-primary: #58d3c3;
+  --el-color-primary-dark-2: #89e3da;
+  --el-color-success: #77dcae;
+  --el-color-warning: #f4bd66;
+  --el-color-danger: #ff928c;
+  --el-color-error: var(--el-color-danger);
+  --el-color-info: #abc0ce;
+}
+:root,
+html.dark {
+  --el-font-family: inherit;
+  --el-border-radius-base: 5px;
+  --el-text-color-primary: var(--ink);
+  --el-text-color-regular: var(--ink);
+  --el-text-color-secondary: var(--muted);
+  --el-text-color-placeholder: color-mix(in srgb, var(--muted) 85%, var(--surface));
+  --el-bg-color: var(--surface);
+  --el-bg-color-overlay: var(--surface);
+  --el-bg-color-page: var(--canvas);
+  --el-fill-color-blank: var(--surface);
+  --el-fill-color-light: var(--soft);
+  --el-fill-color-lighter: var(--soft);
+  --el-border-color: color-mix(in srgb, var(--line), var(--muted) 24%);
+  --el-border-color-light: var(--line);
+  --el-border-color-lighter: var(--line);
+  --el-color-primary-light-3: color-mix(
+    in srgb,
+    var(--el-color-primary),
+    var(--el-color-primary-dark-2) 74%
+  );
+  --el-color-primary-light-5: color-mix(in srgb, var(--el-color-primary) 52%, var(--surface));
+  --el-color-primary-light-7: color-mix(in srgb, var(--el-color-primary) 32%, var(--surface));
+  --el-color-primary-light-8: color-mix(in srgb, var(--el-color-primary) 20%, var(--surface));
+  --el-color-primary-light-9: color-mix(in srgb, var(--el-color-primary) 9%, var(--surface));
+  background: var(--canvas);
+  color: var(--ink);
+}
+* {
+  box-sizing: border-box;
+}
+body,
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+body {
+  font-size: 14px;
+  line-height: 1.55;
+}
+body,
+button,
+input,
+textarea {
+  font-family: inherit;
+}
+h1 {
+  font-size: 24px;
+  line-height: 1.4;
+  font-weight: 650;
+  letter-spacing: -0.018em;
+}
+h2,
+h3 {
+  font-size: 16px;
+  font-weight: 600;
+}
+a {
+  color: var(--el-color-primary);
+}
+button:focus-visible,
+a:focus-visible,
+[tabindex='0']:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: 3px;
+}
+code,
+.mono {
+  font:
+    13px/1.55 Consolas,
+    'SFMono-Regular',
+    monospace;
+  overflow-wrap: anywhere;
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 18px;
+  white-space: nowrap;
+  font-weight: 650;
+  letter-spacing: -0.03em;
+}
+.brand svg {
+  color: var(--el-color-primary);
+}
+.brand b {
+  font-weight: 450;
+}
+.el-card {
+  --el-card-border-radius: 8px;
+  --el-card-border-color: var(--line);
+}
+.el-form .el-form-item__label {
+  font-weight: 550;
+  color: var(--ink);
+}
+.el-form .el-form-item__error {
+  position: static;
+  line-height: 1.45;
+  flex-basis: 100%;
+}
+.el-form .el-form-item__content {
+  min-width: 0;
+}
+.el-form-item__content > .el-input-number {
+  max-width: 100%;
+}
+.el-alert {
+  margin-bottom: 16px;
+  overflow-wrap: anywhere;
+}
+.el-alert:last-child {
+  margin-bottom: 0;
+}
+.el-alert .el-alert__description {
+  line-height: 1.6;
+}
+.el-alert .el-alert__title {
+  font-weight: 550;
+}
+.el-button.is-text {
+  --el-button-hover-text-color: var(--el-color-primary);
+}
+.dark .el-button--primary:not(.is-text, .is-link, .is-plain),
+.dark .el-button--danger:not(.is-text, .is-link, .is-plain) {
+  --el-button-text-color: #102427;
+  --el-button-hover-text-color: #102427;
+  --el-button-active-text-color: #102427;
+}
+.el-message {
+  max-width: calc(100vw - 24px);
+  overflow-wrap: anywhere;
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.001ms !important;
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
+}
