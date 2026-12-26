@@ -27,6 +27,7 @@ mod address_pools;
 mod db;
 mod diagnostic_admin;
 mod http;
+mod installer;
 mod invitations;
 mod lifecycle;
 #[cfg(test)]
@@ -38,6 +39,8 @@ mod user_deletion;
 
 mod addressing;
 use addressing::*;
+mod account_record;
+use account_record::*;
 mod accounts;
 use accounts::*;
 mod gateway;
@@ -101,6 +104,7 @@ struct AppState {
     node_store: Option<PathBuf>,
     node_resource_dir: Option<PathBuf>,
     port_forward_store: port_forward::PortForwardStore,
+    orphan_targets: Arc<RwLock<lifecycle::OrphanTargets>>,
     geosite_dir: Option<PathBuf>,
     client_release_dir: Option<PathBuf>,
     client_release_private_key: Option<String>,

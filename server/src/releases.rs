@@ -228,8 +228,8 @@ fn read_client_release_manifests(
     }
     // Keep compatibility with the first publication format, which only had a
     // channel-level manifest. New writes always create the version manifest.
-    if releases.is_empty() {
-        if let Some(manifest) = current_client_release(state, channel)? {
+    if let Some(manifest) = current_client_release(state, channel)? {
+        if !releases.iter().any(|item| item.version == manifest.version) {
             releases.push(manifest);
         }
     }
@@ -422,11 +422,34 @@ fn validate_release_input(input: &UploadedClientRelease) -> Result<semver::Versi
     Ok(version)
 }
 
+/// Before the first version-directory mutation, preserve a verified legacy
+/// channel-only manifest so it remains eligible for sorting and rollback.
+fn preserve_channel_manifest(state: &AppState, channel: &str) -> Result<(), String> {
+    let Some(manifest) = current_client_release(state, channel)? else {
+        return Ok(());
+    };
+    validate_client_release_version(&manifest.version)?;
+    let root = state
+        .client_release_dir
+        .as_ref()
+        .ok_or("客户端发布目录缺失")?;
+    let path = root
+        .join(channel)
+        .join(&manifest.version)
+        .join("manifest.json");
+    if !path.try_exists().map_err(|_| "检查历史发布清单失败")? {
+        let bytes = serde_json::to_vec_pretty(&manifest).map_err(|_| "编码历史发布清单失败")?;
+        atomic_write(&path, &bytes, false)?;
+    }
+    Ok(())
+}
+
 fn write_client_release(
     state: &AppState,
     manifest: &ClientReleaseManifest,
     package: Option<&[u8]>,
 ) -> Result<(), String> {
+    preserve_channel_manifest(state, &manifest.channel)?;
     let directory = state
         .client_release_dir
         .as_ref()
@@ -519,6 +542,7 @@ pub(super) async fn create_admin_client_release(
     let _guard = client_release_mutation_lock()
         .lock()
         .map_err(|_| release_error(StatusCode::SERVICE_UNAVAILABLE, "发布锁不可用"))?;
+    require_admin(&state, &headers).map_err(|status| release_error(status, "需要管理员权限"))?;
     input.channel = channel;
     let version = validate_release_input(&input)
         .map_err(|error| release_error(StatusCode::BAD_REQUEST, error))?;
@@ -540,6 +564,8 @@ pub(super) async fn create_admin_client_release(
             "安装包必须是安全的 .exe 文件名",
         ));
     };
+    installer::validate(package, &input.version)
+        .map_err(|error| release_error(StatusCode::BAD_REQUEST, error))?;
     let channel_dir = state
         .client_release_dir
         .as_ref()
@@ -550,6 +576,7 @@ pub(super) async fn create_admin_client_release(
             )
         })?
         .join(&input.channel);
+    preserve_channel_manifest(&state, &input.channel).map_err(server_error)?;
     if channel_dir
         .join(version.to_string())
         .join("manifest.json")
@@ -576,6 +603,7 @@ pub(super) async fn create_admin_client_release(
         published_at: Utc::now().to_rfc3339(),
         release_notes: input.release_notes,
     };
+    require_admin(&state, &headers).map_err(|status| release_error(status, "需要管理员权限"))?;
     let manifest = sign_client_release(&state, manifest)
         .map_err(|error| release_error(StatusCode::SERVICE_UNAVAILABLE, error))?;
     write_client_release(&state, &manifest, Some(package))
@@ -584,6 +612,27 @@ pub(super) async fn create_admin_client_release(
         .map_err(|error| release_error(StatusCode::SERVICE_UNAVAILABLE, error))?
         .is_some_and(|release| release.version == manifest.version);
     Ok(Json(AdminClientRelease { manifest, active }))
+}
+
+/// Signature is the immutable generation identifier of a signed manifest.
+/// Recheck under the same mutex as edit/delete to avoid a read/write race.
+fn check_manifest_generation(
+    headers: &HeaderMap,
+    signature: &str,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    let mut values = headers.get_all(header::IF_MATCH).iter();
+    let Some(condition) = values.next() else {
+        return Ok(());
+    };
+    let expected = format!("\"{signature}\"");
+    if values.next().is_some() || !(condition == "*" || condition.as_bytes() == expected.as_bytes())
+    {
+        return Err(release_error(
+            StatusCode::PRECONDITION_FAILED,
+            "版本清单已变化，请刷新后重试",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) async fn edit_admin_client_release(
@@ -597,11 +646,13 @@ pub(super) async fn edit_admin_client_release(
     let _guard = client_release_mutation_lock()
         .lock()
         .map_err(|_| release_error(StatusCode::SERVICE_UNAVAILABLE, "发布锁不可用"))?;
+    require_admin(&state, &headers).map_err(|status| release_error(status, "需要管理员权限"))?;
     let old = read_client_release_manifests(&state, &channel)
         .map_err(|error| release_error(StatusCode::SERVICE_UNAVAILABLE, error))?
         .into_iter()
         .find(|release| release.version == version)
         .ok_or_else(|| release_error(StatusCode::NOT_FOUND, "发布版本不存在"))?;
+    check_manifest_generation(&headers, &old.signature)?;
     input.channel = channel.clone();
     input.version = version.clone();
     let _ = validate_release_input(&input)
@@ -628,6 +679,17 @@ pub(super) async fn edit_admin_client_release(
     } else {
         (old.installer_file.clone(), None)
     };
+    let previous;
+    let payload = if let Some(bytes) = package {
+        bytes
+    } else {
+        let path = client_release_path(&state, &channel, &old).map_err(server_error)?;
+        previous = fs::read(path)
+            .map_err(|_| release_error(StatusCode::SERVICE_UNAVAILABLE, "原安装包不可读取"))?;
+        &previous
+    };
+    installer::validate(payload, &version)
+        .map_err(|error| release_error(StatusCode::BAD_REQUEST, error))?;
     let manifest = ClientReleaseManifest {
         product: old.product,
         channel: channel.clone(),
@@ -645,6 +707,7 @@ pub(super) async fn edit_admin_client_release(
         published_at: old.published_at,
         release_notes: input.release_notes,
     };
+    require_admin(&state, &headers).map_err(|status| release_error(status, "需要管理员权限"))?;
     let manifest = sign_client_release(&state, manifest)
         .map_err(|error| release_error(StatusCode::SERVICE_UNAVAILABLE, error))?;
     write_client_release(&state, &manifest, package)
@@ -687,6 +750,12 @@ pub(super) async fn delete_admin_client_release(
         .map_err(|error| release_error(StatusCode::SERVICE_UNAVAILABLE, error))?;
     let releases = read_client_release_manifests(&state, &channel)
         .map_err(|error| release_error(StatusCode::SERVICE_UNAVAILABLE, error))?;
+    let target_manifest = releases
+        .iter()
+        .find(|item| item.version == version)
+        .ok_or_else(|| release_error(StatusCode::NOT_FOUND, "发布版本不存在"))?;
+    check_manifest_generation(&headers, &target_manifest.signature)?;
+    require_admin(&state, &headers).map_err(|status| release_error(status, "需要管理员权限"))?;
     let replacement = releases
         .iter()
         .filter(|release| release.version != version)
@@ -793,10 +862,83 @@ pub(super) async fn client_release_download(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::CONTENT_LENGTH, release.size)
-        .header(header::CACHE_CONTROL, "public, max-age=300")
+        .header(header::CACHE_CONTROL, "no-store")
         .header(header::ETAG, format!("\"{}\"", release.sha256))
         .header("x-pmman-client-version", release.version)
         .header("x-pmman-client-sha256", release.sha256)
         .body(Body::from_stream(tokio_util::io::ReaderStream::new(file)))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn published_manifest_generation_stops_stale_deletes_and_edits() {
+        let mut headers = HeaderMap::new();
+        assert!(check_manifest_generation(&headers, "signature").is_ok());
+        headers.insert(header::IF_MATCH, "\"signature\"".parse().unwrap());
+        assert!(check_manifest_generation(&headers, "signature").is_ok());
+        assert_eq!(
+            check_manifest_generation(&headers, "newer").unwrap_err().0,
+            StatusCode::PRECONDITION_FAILED
+        );
+        headers.append(header::IF_MATCH, "*".parse().unwrap());
+        assert_eq!(
+            check_manifest_generation(&headers, "signature")
+                .unwrap_err()
+                .0,
+            StatusCode::PRECONDITION_FAILED
+        );
+    }
+
+    #[test]
+    fn legacy_pointer_survives_a_lower_version_and_remains_a_rollback_candidate() {
+        let mut state = crate::tests::test_state();
+        let root = env::temp_dir().join(format!("pmman-release-history-{}", Uuid::new_v4()));
+        let channel = root.join("stable");
+        let payload = b"fixture-update";
+        state.client_release_dir = Some(root.clone());
+        let release = |version: &str| ClientReleaseManifest {
+            product: "pmman-network-client".into(),
+            channel: "stable".into(),
+            platform: "windows".into(),
+            arch: "x64".into(),
+            version: version.into(),
+            min_supported_version: "0.0.1-alpha".into(),
+            mandatory_after: None,
+            installer_file: format!("{version}/installer.exe"),
+            size: payload.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(payload)),
+            signature: "fixture".into(),
+            published_at: Utc::now().to_rfc3339(),
+            release_notes: Vec::new(),
+        };
+        let old = release("1.0.0");
+        fs::create_dir_all(channel.join(&old.version)).unwrap();
+        fs::write(channel.join(&old.installer_file), payload).unwrap();
+        fs::write(
+            channel.join("manifest.json"),
+            serde_json::to_vec(&old).unwrap(),
+        )
+        .unwrap();
+        write_client_release(&state, &release("0.9.0"), Some(payload)).unwrap();
+        assert!(channel.join("1.0.0/manifest.json").is_file());
+        assert_eq!(
+            current_client_release(&state, "stable")
+                .unwrap()
+                .unwrap()
+                .version,
+            "1.0.0"
+        );
+        write_client_release(&state, &release("1.1.0"), Some(payload)).unwrap();
+        let versions = read_client_release_manifests(&state, "stable")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.version)
+            .collect::<Vec<_>>();
+        assert_eq!(versions, ["1.1.0", "1.0.0", "0.9.0"]);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

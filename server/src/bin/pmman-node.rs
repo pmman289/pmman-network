@@ -221,19 +221,35 @@ struct SyncError {
     error: String,
 }
 
+fn initialize_network(
+    config: &NodeConfig,
+    relay: Arc<RwLock<RelayRegistry>>,
+) -> Result<Probe, String> {
+    // Reserve the local probe port before touching any existing gateway.
+    // The public probe endpoint may be translated to a different local port.
+    if config.probe_listen.port() == 0
+        || config.probe_listen.port() == config.listen_port
+        || endpoint_port(&config.probe_endpoint)? == config.listen_port
+    {
+        return Err("UDP probe requires a dedicated, nonzero port".into());
+    }
+    let probe = start_udp_probe(config.probe_listen, relay)?;
+    ensure_wireguard_interface(config)?;
+    Ok(probe)
+}
+
 fn main() -> Result<(), String> {
     let config = config_from_environment();
     network_config(&config)?;
-    ensure_wireguard_interface(&config)?;
+    let shutdown = shutdown_receiver()?;
     let relay = Arc::new(RwLock::new(RelayRegistry::default()));
+    let _probe = initialize_network(&config, Arc::clone(&relay))?;
     let state = NodeState {
         pmmandns: Arc::new(PmmanDnsRuntime::default()),
         config: Arc::new(RwLock::new(config.clone())),
         peers: Arc::new(RwLock::new(HashMap::new())),
         authorization: Arc::new(Mutex::new(AuthorizationState::default())),
     };
-    let shutdown = shutdown_receiver()?;
-    let _probe = start_udp_probe(config.probe_listen, Arc::clone(&relay))?;
     // Expiry has its own worker even while the master is not responding.
     let expiry_state = state.clone();
     let expiry_relay = Arc::clone(&relay);

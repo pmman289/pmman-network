@@ -120,7 +120,7 @@ OpenWrt 的 DHCP/DNS 配置负责把路由器地址下发给客户端。若需�
 - DNS 协议库：`github.com/miekg/dns`。
 - 配置：JSON，避免引入 TOML 解析依赖。
 - 日志：标准库 `log`，默认只输出启动、配置错误、上游故障和周期统计。
-- 缓存：标准库 `map` + `sync.RWMutex`；第一版不引入外部缓存库。
+- 缓存使用标准库 `map`、`container/list` 和 `sync.Mutex` 实现 LRU。
 
 推荐构建命令：
 
@@ -278,7 +278,7 @@ handleDomestic(name, requestedType):
     return response(requestedType, empty answer, entry.RCode)
 ```
 
-实现时要区分“没有 A 记录”和“A 查询失败”。如果 A 查询失败但 AAAA 成功，应允许返回 AAAA，同时记录一次上游异常；如果 AAAA 查询失败但 A 成功，应返回 A。只有两种地址族查询都无法获得合法 DNS 结果时才返回 `SERVFAIL`。
+实现时要区分“没有 A 记录”和“A 查询失败”。如果有一族失败，查询该族时返回 `SERVFAIL`，另一族仍可返回其有效答复，同时记录部分失败并跳过缓存。如果两族均为负答，各自保留对应的 RCODE 和 SOA，共享缓存寿命取两者最短值。任一为零或两者 RCODE 不一致时不共享缓存。
 
 ## 8. 安全与资源限制
 

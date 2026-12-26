@@ -48,6 +48,7 @@ pub(super) async fn delete_user(
     let mut devices = state.devices.write().expect("device registry poisoned");
     let mut users = state.users.write().expect("user registry poisoned");
     let expected_id = guard(&users, &username, &actor.user_id).map_err(|(s, m)| error(s, m))?;
+    expected_user(&headers, &expected_id).map_err(expected_user_error)?;
     let database = state.database.as_ref().ok_or_else(|| {
         error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -139,7 +140,7 @@ pub(super) async fn delete_user(
 }
 
 pub(super) fn prior_device_cleanup_confirmed(state: &AppState, device: &Device) -> bool {
-    if device.node_id == "legacy" {
+    if device.local_gateway() {
         return state.gateway.interface.as_ref().is_none_or(|interface| {
             remove_gateway_peer(&state.gateway, interface, &device.public_key).is_ok()
         });
@@ -178,7 +179,7 @@ fn retry_legacy_cleanup_with(
     let users = state.users.read().expect("user registry poisoned");
     let mut removed = Vec::new();
     for device in devices.values().filter(|device| {
-        device.node_id == "legacy"
+        device.local_gateway()
             && device.status == "revoked"
             && !users.values().any(|user| user.user_id == device.user_id)
     }) {
@@ -243,7 +244,7 @@ pub(super) fn confirm_device_cleanup(
     let candidates: Vec<_> = devices
         .values()
         .filter(|device| {
-            device.node_id == node_id
+            device.belongs_to_node(node_id)
                 && device.status == "revoked"
                 && !users.values().any(|user| user.user_id == device.user_id)
                 && !report.applied.iter().any(|peer| {

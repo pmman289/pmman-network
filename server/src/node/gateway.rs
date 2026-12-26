@@ -161,6 +161,11 @@ pub(super) fn apply_master_gateway_addresses(
 }
 
 pub(super) fn ensure_wireguard_interface(config: &NodeConfig) -> Result<(), String> {
+    for (address, v6) in [(&config.ipv4_address, false), (&config.ipv6_address, true)] {
+        if let Some(address) = address {
+            checked_address(address, v6)?;
+        }
+    }
     let ip = |args: &[&str]| {
         kernel_output(
             Command::new(&config.ip_binary).args(args),
@@ -168,15 +173,22 @@ pub(super) fn ensure_wireguard_interface(config: &NodeConfig) -> Result<(), Stri
         )
     };
     let name = &config.interface;
-    if ip(&["link", "show", "dev", name])?.status.success() {
-        if !kernel_output(
+    let existing = ip(&["link", "show", "dev", name])?.status.success();
+    if existing {
+        // A familiar interface name is not proof of ownership. Older releases
+        // have no alias marker, but already use the same persisted private key.
+        let public_key = kernel_output(
             Command::new(&config.wg_binary).args(["show", name, "public-key"]),
             None,
-        )?
-        .status
-        .success()
-        {
+        )?;
+        if !public_key.status.success() {
             return Err("configured interface is not a WireGuard link".into());
+        }
+        if String::from_utf8_lossy(&public_key.stdout).trim() != config.server_public_key {
+            return Err(
+                "refusing to modify an existing WireGuard interface with a different identity"
+                    .into(),
+            );
         }
     } else if !ip(&["link", "add", "dev", name, "type", "wireguard"])?
         .status
@@ -184,10 +196,25 @@ pub(super) fn ensure_wireguard_interface(config: &NodeConfig) -> Result<(), Stri
     {
         return Err("cannot create WireGuard interface".into());
     }
+    let result = configure_wireguard_interface(config);
+    if !existing
+        && result.is_err()
+        && !ip(&["link", "del", "dev", name]).is_ok_and(|o| o.status.success())
+    {
+        eprintln!("could not remove newly created WireGuard interface after startup failure");
+    }
+    result
+}
+
+fn configure_wireguard_interface(config: &NodeConfig) -> Result<(), String> {
+    let name = &config.interface;
     // Never briefly forward retained peers on restart.
-    if !ip(&["link", "set", "dev", name, "mtu", "1380", "down"])?
-        .status
-        .success()
+    if !kernel_output(
+        Command::new(&config.ip_binary).args(["link", "set", "dev", name, "mtu", "1380", "down"]),
+        config.command_deadline,
+    )?
+    .status
+    .success()
     {
         return Err("cannot quarantine WireGuard interface".into());
     }

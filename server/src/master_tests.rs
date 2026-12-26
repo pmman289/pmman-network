@@ -534,3 +534,442 @@ fn postgres_node_credentials_upgrade_and_durable_enrollment_rollback() {
     assert!(!state.nodes.read().unwrap()["node-a"].registered);
     assert!(database.list_node_access_entries().unwrap().is_empty());
 }
+
+async fn request_for_orphan_target(state: &AppState) -> StatusCode {
+    let revision = state
+        .address_pools
+        .read()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .revision;
+    let reserve = request(
+        "POST",
+        "/v1/admin/users/u1/address-policy",
+        "admin",
+        json!({"revision":revision,"ipv4":{"mode":"pool_fixed","address":"10.88.0.10"},"ipv6":{"mode":"automatic"}}),
+    );
+    app(state.clone()).oneshot(reserve).await.unwrap().status()
+}
+
+fn legacy_device() -> Device {
+    serde_json::from_value(json!({
+        "device_id":Uuid::new_v4(),"user_id":"u1","username":"u1","public_key":STANDARD.encode([77u8;32]),
+        "node_id":"legacy","ipv4":"10.88.0.10","ipv6":"fd88:1000::a","ipv4_mode":"internal","ipv6_mode":"internal",
+        "status":"active","config_version":1,"last_seen_at":Utc::now()
+    })).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn historical_legacy_node_is_physical_and_cleanup_errors_never_confirm_removal() {
+    let state = fixture();
+    let router = app(state.clone());
+    let create = request(
+        "POST",
+        "/v1/admin/nodes",
+        "admin",
+        json!({"node_id":"legacy","name":"reserved"}),
+    );
+    assert_eq!(
+        router.clone().oneshot(create).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mut device = legacy_device();
+    let id = device.device_id;
+    device.entry_id = Some("legacy-default".into());
+    {
+        let mut nodes = state.nodes.write().unwrap();
+        let mut node = nodes.remove("node-a").unwrap();
+        node.node_id = "legacy".into();
+        node.registered = true;
+        node.wireguard_endpoint = "service.example:21101".into();
+        node.probe_endpoint = "service.example:21102".into();
+        node.server_public_key = STANDARD.encode([42u8; 32]);
+        node.last_seen_at = Utc::now();
+        node.applied = vec![AppliedNodePeer {
+            device_id: id,
+            public_key: device.public_key.clone(),
+            config_version: 1,
+        }];
+        state
+            .node_access_entries
+            .write()
+            .unwrap()
+            .insert("legacy-default".into(), default_access_entry(&node));
+        nodes.insert("legacy".into(), node);
+    }
+    state.devices.write().unwrap().insert(id, device.clone());
+    let req = request(
+        "GET",
+        &format!("/v1/devices/{id}/config"),
+        "u1",
+        Value::Null,
+    );
+    let response = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let config = json_body(response).await;
+    assert_eq!(config["endpoint"], "service.example:21101");
+    assert_eq!(config["physical_node_id"], "legacy");
+    state
+        .devices
+        .write()
+        .unwrap()
+        .get_mut(&id)
+        .unwrap()
+        .last_seen_at = Utc::now() - Duration::seconds(61);
+    expire_client_leases(&state, Utc::now()).unwrap();
+    assert_eq!(state.devices.read().unwrap()[&id].status, "revoked");
+    state.devices.write().unwrap().insert(id, device.clone());
+    let task = tokio::spawn(router.oneshot(request(
+        "POST",
+        &format!("/v1/devices/{id}/revoke"),
+        "u1",
+        json!({"public_key":device.public_key}),
+    )));
+    tokio::task::yield_now().await;
+    {
+        let mut nodes = state.nodes.write().unwrap();
+        let node = nodes.get_mut("legacy").unwrap();
+        node.cleanup_ok = true;
+        node.applied.clear();
+        node.last_seen_at = Utc::now();
+        node.sync_errors = vec![NodeSyncError {
+            device_id: id,
+            public_key: device.public_key.clone(),
+            config_version: 1,
+            error: "pending".into(),
+        }];
+    }
+    assert_eq!(task.await.unwrap().unwrap().status(), StatusCode::ACCEPTED);
+    assert!(!user_deletion::prior_device_cleanup_confirmed(
+        &state, &device
+    ));
+}
+
+#[tokio::test]
+async fn node_partial_update_preserves_route_table_and_null_clears_it() {
+    let state = fixture();
+    state
+        .nodes
+        .write()
+        .unwrap()
+        .get_mut("node-a")
+        .unwrap()
+        .route_table = Some("51888".into());
+    let router = app(state.clone());
+    for (input, expected) in [
+        (
+            json!({"enabled":true,"name":"updated","wireguard_endpoint":"","probe_endpoint":""}),
+            Some("51888"),
+        ),
+        (json!({"enabled":true,"route_table":null}), None),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(request("POST", "/v1/admin/nodes/node-a", "admin", input))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            state.nodes.read().unwrap()["node-a"].route_table.as_deref(),
+            expected
+        );
+    }
+}
+
+#[test]
+#[ignore = "dedicated PostgreSQL"]
+fn postgres_gateway_failure_compensates_kernel_and_stale_forwards_are_never_granted() {
+    use std::cell::RefCell;
+    let db = TestDatabase::new();
+    let database = Arc::new(db::PgStore::connect(&db.url).unwrap());
+    let mut state = fixture();
+    state.database = Some(database.clone());
+    state.port_forward_store = port_forward::PortForwardStore::from_database(&database);
+    persist_users(&state, &state.users.read().unwrap()).unwrap();
+    address_pools::initialize(&state).unwrap();
+    let unavailable = request(
+        "POST",
+        "/v1/devices/register",
+        "u1",
+        json!({"public_key":STANDARD.encode([50u8;32])}),
+    );
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    assert_eq!(
+        runtime
+            .block_on(app(state.clone()).oneshot(unavailable))
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(state.devices.read().unwrap().is_empty());
+    let previous = legacy_device();
+    let mut next = previous.clone();
+    next.public_key = STANDARD.encode([55u8; 32]);
+    next.config_version += 1;
+    let replacement = HashMap::from([(next.device_id, next.clone())]);
+    let mut client = db.client();
+    client.batch_execute("CREATE FUNCTION reject_write() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'injected'; END$$;
+        CREATE TRIGGER reject_gateway BEFORE INSERT OR UPDATE ON pmman_documents FOR EACH ROW EXECUTE FUNCTION reject_write()").unwrap();
+    for reject_install in [false, true] {
+        let peers = RefCell::new(HashSet::from([previous.public_key.clone()]));
+        let mut snapshot = state.address_pools.read().unwrap().clone().unwrap();
+        let publish = publish_peer(
+            Some(&previous),
+            &next,
+            |device| {
+                peers.borrow_mut().insert(device.public_key.clone());
+                if reject_install && next.public_key == device.public_key {
+                    return Err("injected".into());
+                }
+                Ok(())
+            },
+            |key| {
+                peers.borrow_mut().remove(key);
+                Ok(())
+            },
+            || {
+                address_pools::save_generation(
+                    &state,
+                    snapshot.revision,
+                    &mut snapshot,
+                    &state.users.read().unwrap(),
+                    &replacement,
+                    true,
+                    None,
+                )
+            },
+        );
+        assert!(publish.is_err());
+        assert_eq!(
+            peers.into_inner(),
+            HashSet::from([previous.public_key.clone()])
+        );
+        assert!(database.get_document("devices").unwrap().is_none());
+        assert_eq!(
+            client
+                .query_one("SELECT count(*) FROM address_leases", &[])
+                .unwrap()
+                .get::<_, i64>(0),
+            0
+        );
+    }
+    client
+        .batch_execute("DROP TRIGGER reject_gateway ON pmman_documents")
+        .unwrap();
+    let store = &state.port_forward_store;
+    let e = entry("orphan", 20000);
+    store.save_entry(&e).unwrap();
+    store.save_policy("u1", &policy(&["orphan"])).unwrap();
+    let lease = store
+        .allocate(
+            "u1",
+            "u1",
+            next.device_id,
+            &e,
+            &[Tcp],
+            "10.88.0.10:80".parse().unwrap(),
+        )
+        .unwrap();
+    store
+        .set_state(&lease.forward_id, "active", None, None)
+        .unwrap();
+    load_device_registry(&state).unwrap();
+    let (desired, revoked) = store.desired("node-a").unwrap();
+    assert!(desired.is_empty());
+    assert_eq!(revoked, vec![lease.forward_id]);
+    assert_eq!(store.active_count("u1").unwrap(), 1);
+    let reserve = || request_for_orphan_target(&state);
+    // A repeated restart cannot release the address of an absent device.
+    load_device_registry(&state).unwrap();
+    lifecycle::confirm_orphans(&state, "node-b", &revoked);
+    assert_eq!(runtime.block_on(reserve()), StatusCode::CONFLICT);
+    let token = {
+        let mut nodes = state.nodes.write().unwrap();
+        let node = nodes.get_mut("node-a").unwrap();
+        node.registered = true;
+        node.node_token.clone()
+    };
+    let mut heartbeat = request(
+        "POST",
+        "/v1/nodes/node-a/heartbeat",
+        "",
+        json!({"released_forward_ids":revoked}),
+    );
+    heartbeat
+        .headers_mut()
+        .insert("x-pmman-node-token", token.parse().unwrap());
+    assert_eq!(
+        runtime
+            .block_on(app(state.clone()).oneshot(heartbeat))
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(store.active_count("u1").unwrap(), 0);
+    assert_eq!(runtime.block_on(reserve()), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn replacing_invalid_geosite_does_not_require_reading_the_old_payload() {
+    let mut state = fixture();
+    let temp = env::temp_dir().join(format!("pmman-geosite-test-{}", Uuid::new_v4()));
+    fs::create_dir(&temp).unwrap();
+    fs::write(temp.join("manifest.json"), b"{}").unwrap();
+    state.geosite_dir = Some(temp.clone());
+    let mut body = Vec::new();
+    for (name, value) in [
+        ("version", "2026-test"),
+        ("domestic", "cn"),
+        ("foreign", "us"),
+    ] {
+        body.extend(
+            format!(
+                "--upload\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend(b"--upload\r\nContent-Disposition: form-data; name=\"file\"; filename=\"geosite.dat\"\r\n\r\n");
+    body.extend(
+        b"\x0a\x0b\x0a\x02cn\x12\x05\x08\x02\x12\x01a\x0a\x0b\x0a\x02us\x12\x05\x08\x02\x12\x01b",
+    );
+    body.extend(b"\r\n--upload--\r\n");
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/admin/geosite")
+        .header(header::AUTHORIZATION, "Bearer admin")
+        .header(header::CONTENT_TYPE, "multipart/form-data; boundary=upload")
+        .body(Body::from(body))
+        .unwrap();
+    let response = app(state.clone()).oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(current_geosite(&state).unwrap().is_some());
+    fs::remove_dir_all(temp).unwrap();
+}
+
+#[tokio::test]
+async fn expected_account_id_protects_all_sensitive_reads_and_writes() {
+    let state = fixture();
+    let router = app(state.clone());
+    let original = state.users.read().unwrap()["u1"].password_hash.clone();
+    for (method, suffix, body) in [
+        ("DELETE", "", Value::Null),
+        ("POST", "/status", json!({"enabled":false})),
+        ("POST", "/password", json!({"password":"stale-password"})),
+        (
+            "POST",
+            "/capabilities",
+            json!({"allow_ipv4_global":true,"allow_ipv6_global":false,
+            "allow_ipv4_split":false,"allow_ipv6_split":false}),
+        ),
+        ("GET", "/address-policy", Value::Null),
+        (
+            "POST",
+            "/address-policy",
+            json!({"revision":1,"ipv4":{"mode":"automatic"},"ipv6":{"mode":"automatic"}}),
+        ),
+        ("GET", "/invitation-policy", Value::Null),
+        (
+            "POST",
+            "/invitation-policy",
+            json!(pmman_protocol::invitations::InvitationPolicy::default()),
+        ),
+        ("GET", "/port-forward-policy", Value::Null),
+        ("POST", "/port-forward-policy", json!(policy(&[]))),
+    ] {
+        let mut req = request(
+            method,
+            &format!("/v1/admin/users/u1{suffix}"),
+            "admin",
+            body,
+        );
+        req.headers_mut().insert(
+            "x-pmman-expected-user-id",
+            header::HeaderValue::from_static("former-user"),
+        );
+        let response = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{method} {suffix}");
+    }
+    let user = &state.users.read().unwrap()["u1"];
+    assert!(user.enabled && !user.allow_ipv4_global && user.password_hash == original);
+}
+
+#[tokio::test]
+async fn password_error_does_not_invalidate_an_authorized_session() {
+    let state = fixture();
+    let router = app(state);
+    let req = request(
+        "POST",
+        "/v1/auth/password",
+        "admin",
+        json!({"current_password":"wrong","new_password":"replacement"}),
+    );
+    let response = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(response.headers()["x-pmman-password-incorrect"], "true");
+    assert_eq!(
+        router
+            .oneshot(request("GET", "/v1/admin/users", "admin", Value::Null))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+}
+
+#[test]
+fn enrollment_cannot_target_loopback_or_invalid_gateway_addresses() {
+    assert!(validate_optional_linux_interface(Some("lo")).is_err());
+    for ip in [
+        "0.0.0.0/24",
+        "203.0.113.10/0",
+        "224.0.0.1/32",
+        "::/128",
+        "ff02::1/64",
+        "2001:db8::1/0",
+    ] {
+        let mut network = NodeNetworkConfig::default();
+        if ip.contains(':') {
+            network.gateway_ipv6 = Some(ip.into());
+        } else {
+            network.gateway_ipv4 = Some(ip.into());
+        }
+        assert!(validate_node_network(&network).is_err());
+    }
+}
+
+#[test]
+#[ignore = "dedicated PostgreSQL"]
+fn conditional_entry_upsert_has_one_creator_and_does_not_reuse_archives() {
+    use port_forward::EntryPrecondition::{Absent, Present};
+    let db = TestDatabase::new();
+    let database = db::PgStore::connect(&db.url).unwrap();
+    let store = port_forward::PortForwardStore::from_database(&database);
+    let initial = entry("exclusive", 27000);
+    assert!(!store.save_entry_if(&initial, Present).unwrap());
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let count = std::thread::scope(|scope| {
+        let mut handles = vec![];
+        for index in 0..8 {
+            let mut candidate = initial.clone();
+            candidate.name = format!("test-{index}");
+            let gate = barrier.clone();
+            let store = &store;
+            handles.push(scope.spawn(move || {
+                gate.wait();
+                store.save_entry_if(&candidate, Absent).unwrap()
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| usize::from(h.join().unwrap()))
+            .sum::<usize>()
+    });
+    assert_eq!(count, 1);
+    assert!(store.save_entry_if(&initial, Present).unwrap());
+    store.delete_entry(&initial.entry_id).unwrap();
+    assert!(!store.save_entry_if(&initial, Present).unwrap());
+    assert!(!store.save_entry_if(&initial, Absent).unwrap());
+    assert!(store.entries().unwrap().is_empty());
+}

@@ -60,6 +60,7 @@ pub(super) fn new_state_with_database(
     AppState {
         database,
         address_pools: Arc::new(RwLock::new(None)),
+        orphan_targets: Arc::default(),
         p2p: Arc::new(RwLock::new(HashMap::new())),
         devices: Arc::new(RwLock::new(HashMap::new())),
         users: Arc::new(RwLock::new(users)),

@@ -10,6 +10,8 @@ mod db;
 #[path = "../port_forward.rs"]
 mod port_forward;
 
+#[path = "../account_record.rs"]
+mod account_record;
 use chrono::{DateTime, Utc};
 use port_forward::{
     allocation_from_row, load_entry, load_policy, validate_entry, validate_policy,
@@ -30,6 +32,10 @@ fn read_document(path: &PathBuf) -> Result<Option<String>, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("读取 {} 失败：{error}", path.display())),
     };
+    if path.file_name().is_some_and(|v| v == "user-registry.json") {
+        let users = serde_json::from_slice(&bytes).map_err(|_| "旧账户记录格式错误")?;
+        account_record::validate_accounts(&users)?;
+    }
     let mut incoming: Value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("{} 格式错误：{error}", path.display()))?;
     if !incoming.is_object() {
@@ -507,6 +513,32 @@ mod migration_tests {
     use test_database::TestDatabase;
 
     #[test]
+    fn invalid_registry_is_rejected_before_opening_a_database() {
+        let dir = env::temp_dir().join(format!("pmman-account-import-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("user-registry.json");
+        let admin = json!({"user_id":"admin","username":"admin","role":"admin","enabled":true,
+            "password_hash":"f".repeat(64),"allow_ipv4_global":true,"allow_ipv6_global":true,
+            "allow_ipv4_split":true,"allow_ipv6_split":true,"created_at":"2026-10-01T00:00:00Z"});
+        let mut disabled = admin.clone();
+        disabled["enabled"] = json!(false);
+        let mut alias = admin.clone();
+        alias["username"] = json!("duplicate");
+        for invalid in [
+            json!({}),
+            json!({"other":admin}),
+            json!({"admin":disabled}),
+            json!({"admin":admin,"duplicate":alias}),
+        ] {
+            fs::write(&path, invalid.to_string()).unwrap();
+            assert!(read_document(&path).is_err());
+        }
+        fs::write(&path, json!({"admin":admin}).to_string()).unwrap();
+        assert!(read_document(&path).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     #[ignore = "dedicated PostgreSQL"]
     fn legacy_sqlite_is_read_only_and_repeated_imports_are_consistent() {
         let db = TestDatabase::new();
@@ -568,7 +600,10 @@ mod migration_tests {
             1
         );
         // A late conflict must roll back all earlier writes in this attempt.
-        fs::write(dir.join("user-registry.json"), "{}").unwrap();
+        let user = json!({"admin":{"user_id":"admin","username":"admin","role":"admin","enabled":true,
+            "password_hash":"f".repeat(64),"allow_ipv4_global":true,"allow_ipv6_global":true,
+            "allow_ipv4_split":true,"allow_ipv6_split":true,"created_at":"2026-10-01T00:00:00Z"}});
+        fs::write(dir.join("user-registry.json"), user.to_string()).unwrap();
         client
             .batch_execute("UPDATE port_forward_allocations SET target_port=444")
             .unwrap();

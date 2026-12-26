@@ -288,6 +288,7 @@ impl PmmanDnsRuntime {
         self.stop();
         let ready = directory.join(format!("ready-{}", Uuid::new_v4()));
         let mut child = Command::new(&binary)
+            .env_remove("PMMAN_NODE_TOKEN")
             .arg("-config")
             .arg(&config_path)
             .arg("-ready-file")

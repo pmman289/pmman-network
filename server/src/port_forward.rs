@@ -90,6 +90,23 @@ pub struct AllocationRecord {
     pub error_message: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryPrecondition {
+    Absent,
+    Present,
+    Any,
+}
+
+impl EntryPrecondition {
+    fn permits(self, exists: bool, archived: bool) -> bool {
+        match self {
+            Self::Absent => !exists,
+            Self::Present => exists && !archived,
+            Self::Any => true,
+        }
+    }
+}
+
 impl PortForwardStore {
     pub fn from_database(database: &PgStore) -> Self {
         Self {
@@ -154,7 +171,19 @@ impl PortForwardStore {
         }
     }
 
+    #[cfg(test)]
     pub fn save_entry(&self, entry: &EntryRecord) -> Result<(), String> {
+        self.save_entry_if(entry, EntryPrecondition::Any)
+            .map(|_| ())
+    }
+
+    /// A false result indicates a failed HTTP precondition. Check it under
+    /// the same catalog lock as the upsert to serialize concurrent creators.
+    pub fn save_entry_if(
+        &self,
+        entry: &EntryRecord,
+        condition: EntryPrecondition,
+    ) -> Result<bool, String> {
         validate_entry(entry)?;
         match &self.backend {
             Backend::Postgres(database) => {
@@ -163,6 +192,9 @@ impl PortForwardStore {
                     let mut tx = client.transaction().map_err(|e| e.to_string())?;
                     lock_catalog(&mut tx)?;
                     let existing = tx.query_opt("SELECT node_id,public_address,family,enabled,archived_at IS NOT NULL FROM forward_entries WHERE entry_id=$1 FOR UPDATE", &[&entry.entry_id]).map_err(|e| e.to_string())?;
+                    if !condition.permits(existing.is_some(),existing.as_ref().is_some_and(|row|row.get::<_,bool>(4))){
+                        return Ok(false)
+                    }
                     if let Some(row) = existing {
                         if row.get::<_,bool>(4){return Err("该入口 ID 已归档，请使用新的 ID".into());}
                         let active = tx.query("SELECT public_port,protocols FROM port_forward_allocations WHERE entry_id=$1 AND state NOT IN ('released','expired')", &[&entry.entry_id]).map_err(|e| e.to_string())?;
@@ -211,12 +243,15 @@ impl PortForwardStore {
                         SELECT $1,unnest($2::int[])",&[&entry.entry_id,&reserved])
                         .map_err(|_|"保存入口保留端口失败")?;
                     tx.commit().map_err(|e| e.to_string())?;
-                    Ok(())
+                    Ok(true)
                 })
             }
             #[cfg(test)]
             Backend::Memory(state) => {
                 let mut state = state.lock().map_err(|_| "端口转发内存锁损坏".to_string())?;
+                if !condition.permits(state.entries.contains_key(&entry.entry_id), false) {
+                    return Ok(false);
+                }
                 if let Some(old) = state.entries.get(&entry.entry_id) {
                     let active = state
                         .allocations
@@ -244,7 +279,7 @@ impl PortForwardStore {
                     }
                 }
                 state.entries.insert(entry.entry_id.clone(), entry.clone());
-                Ok(())
+                Ok(true)
             }
         }
     }
@@ -571,7 +606,7 @@ impl PortForwardStore {
                     .filter(|a| user_id.is_none_or(|u| a.user_id == u))
                     .cloned()
                     .collect::<Vec<_>>();
-                v.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+                v.sort_by_key(|item| std::cmp::Reverse(item.created_at));
                 Ok(v)
             }
         }
@@ -641,7 +676,7 @@ impl PortForwardStore {
                 if !transition_allowed(&a.state, &state) {
                     return Err(format!("端口转发状态不能从 {} 转换为 {state}", a.state));
                 }
-                a.state = state.into();
+                a.state = state;
                 a.updated_at = Utc::now();
                 a.expires_at = expires_at;
                 a.error_message = error.map(str::to_string);
@@ -1220,6 +1255,18 @@ fn is_live(state: &str) -> bool {
 }
 
 #[cfg(test)]
+fn transition_allowed(from: &str, to: &str) -> bool {
+    match to {
+        "active" | "error" => matches!(from, "pending" | "applying" | "active"),
+        "applying" => matches!(from, "pending" | "applying" | "error"),
+        "pending" => from == "pending",
+        "releasing" => !matches!(from, "released" | "expired" | "releasing"),
+        "expired" => matches!(from, "error" | "releasing"),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1281,16 +1328,5 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.contains("已经存在"));
-    }
-}
-#[cfg(test)]
-fn transition_allowed(from: &str, to: &str) -> bool {
-    match to {
-        "active" | "error" => matches!(from, "pending" | "applying" | "active"),
-        "applying" => matches!(from, "pending" | "applying" | "error"),
-        "pending" => from == "pending",
-        "releasing" => !matches!(from, "released" | "expired" | "releasing"),
-        "expired" => matches!(from, "error" | "releasing"),
-        _ => false,
     }
 }

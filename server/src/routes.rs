@@ -254,7 +254,7 @@ pub(super) fn app(state: AppState) -> Router {
         .route("/v1/devices/{id}/heartbeat", post(heartbeat))
         .route("/v1/devices/{id}/p2p", post(p2p::advertise))
         .route("/v1/devices/{id}/revoke", post(revoke))
-        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(65 * 1024 * 1024))
         .layer(axum::Extension(metrics.clone()))
         .layer(axum::middleware::from_fn_with_state(
             (state.clone(), metrics),

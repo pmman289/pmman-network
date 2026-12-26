@@ -159,6 +159,20 @@ pub(super) fn configured_wireguard_ipv4(config: &NodeConfig) -> Option<String> {
         .and_then(|value| validate_forward_snat_ipv4(value).ok())
 }
 
+/// Stop new connections independently per family, even when the routing
+/// journal is unreadable or not enough lease time remains for a full rebuild.
+/// Leave reply marks for already established connections intact.
+pub(super) fn stop_new_forwards(config: &NodeConfig) {
+    for family in ["ip", "ip6"] {
+        let script = format!("flush chain {family} {} prerouting\n", config.forward_table);
+        if let Err(error) = nft_script(config, &script) {
+            if !error.contains("No such file or directory") {
+                eprintln!("cannot quarantine {family} ingress: {error}");
+            }
+        }
+    }
+}
+
 pub(super) fn reconcile_port_forwards(
     config: &NodeConfig,
     desired: &[NodePortForward],
@@ -181,14 +195,7 @@ pub(super) fn reconcile_port_forwards(
             }
             eprintln!("port-forward return routing unavailable: {error}");
             // Stop new mappings if ownership/options cannot be validated.
-            for family in ["ip", "ip6"] {
-                if ensure_nft_chain(config, family).is_ok() {
-                    let _ = nft_script(
-                        config,
-                        &format!("flush chain {family} {} prerouting\n", config.forward_table),
-                    );
-                }
-            }
+            stop_new_forwards(config);
             return false;
         }
     };
@@ -250,6 +257,7 @@ pub(super) fn reconcile_port_forwards(
         // an invalid route, flush this node's project table so a released or
         // stale rule cannot continue accepting traffic.
         if let Err(error) = ensure_nft_chain(config, family) {
+            eprintln!("cannot prepare {family} forwarding chains: {error}");
             cleanup_ok = false;
             for (forward, _, _) in family_forwards {
                 report.port_forward_errors.push(PortForwardSyncError {
@@ -285,6 +293,7 @@ pub(super) fn reconcile_port_forwards(
             }
         }
         if let Err(error) = nft_script(config, &script) {
+            eprintln!("cannot apply {family} forwarding rules: {error}");
             cleanup_ok = false;
             for (forward, _, _) in family_forwards {
                 report.port_forward_errors.push(PortForwardSyncError {

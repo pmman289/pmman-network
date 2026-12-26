@@ -10,6 +10,13 @@ pub(super) struct GatewayConfig {
 }
 
 impl GatewayConfig {
+    pub(super) fn available(&self) -> bool {
+        self.interface.as_deref().is_some_and(|name| {
+            validate_optional_linux_interface(Some(name)).is_ok_and(|v| v.is_some())
+        }) && valid_wireguard_key(&self.server_public_key)
+            && valid_wireguard_endpoint(&self.endpoint)
+            && !self.wg_binary.trim().is_empty()
+    }
     pub(super) fn from_environment() -> Self {
         Self {
             interface: env::var("PMMAN_WG_INTERFACE")
@@ -73,4 +80,40 @@ pub(super) fn remove_gateway_peer(
     public_key: &str,
 ) -> Result<(), String> {
     run_gateway(gateway, &["set", interface, "peer", public_key, "remove"])
+}
+
+/// The kernel and PostgreSQL cannot share a transaction. Install first, then
+/// compensate every failure while the device write lock still serializes
+/// reconnects. Only an active local peer can be restored.
+pub(super) fn publish_peer<T>(
+    previous: Option<&Device>,
+    candidate: &Device,
+    mut install: impl FnMut(&Device) -> Result<(), String>,
+    mut remove: impl FnMut(&str) -> Result<(), String>,
+    publish: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let old = previous.filter(|peer| peer.local_gateway() && peer.status == "active");
+    let old_key = old.map(|peer| peer.public_key.as_str());
+    let same_key = old_key == Some(&candidate.public_key);
+    let result = (|| {
+        install(candidate)?;
+        if let Some(key) = old_key.filter(|_| !same_key) {
+            remove(key)?;
+        }
+        publish()
+    })();
+    if result.is_err() {
+        // A failed command may have partially applied. Undo the candidate
+        // before restoring the old AllowedIPs, even if the key was reused.
+        let removed = same_key || remove(&candidate.public_key).is_ok();
+        let restored = old.is_none_or(|peer| install(peer).is_ok());
+        if !removed || !restored {
+            eprintln!(
+                "{}",
+                serde_json::json!({"event":"legacy_gateway_compensation_failed"})
+            );
+            return Err("旧网关回滚失败，请检查项目接口与授权状态".into());
+        }
+    }
+    result
 }

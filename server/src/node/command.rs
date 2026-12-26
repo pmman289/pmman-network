@@ -2,40 +2,66 @@
 use super::{Command, Duration, Instant, Output, Stdio, KERNEL_COMMAND_TIMEOUT};
 use std::{
     io::{self, Read, Write},
+    os::unix::{io::OwnedFd, net::UnixStream, process::CommandExt},
     process::Child,
-    sync::mpsc,
     thread,
 };
 
-const MAX_STDOUT: u64 = 8 * 1024 * 1024;
-const MAX_STDERR: u64 = 64 * 1024;
+const MAX_STDOUT: usize = 8 * 1024 * 1024;
+const MAX_STDERR: usize = 64 * 1024;
 
-fn capture(stream: impl Read + Send + 'static, limit: u64) -> mpsc::Receiver<io::Result<Vec<u8>>> {
-    let (tx, rx) = mpsc::sync_channel(1);
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = stream
-            .take(limit + 1)
-            .read_to_end(&mut bytes)
-            .and_then(|n| {
-                if n as u64 > limit {
-                    Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "command output exceeded limit",
-                    ))
-                } else {
-                    Ok(bytes)
+// The parent drains both descriptors without blocking. A utility's descendants
+// can inherit output descriptors, but cannot keep a reader thread alive.
+struct Capture {
+    stream: UnixStream,
+    bytes: Vec<u8>,
+    limit: usize,
+    closed: bool,
+}
+
+impl Capture {
+    fn open(limit: usize) -> io::Result<(Self, Stdio)> {
+        let (stream, writer) = UnixStream::pair()?;
+        stream.set_nonblocking(true)?;
+        Ok((
+            Self {
+                stream,
+                bytes: Vec::new(),
+                limit,
+                closed: false,
+            },
+            OwnedFd::from(writer).into(),
+        ))
+    }
+
+    fn drain(&mut self) -> Result<(), String> {
+        let mut buffer = [0; 16 * 1024];
+        while !self.closed {
+            match self.stream.read(&mut buffer) {
+                Ok(0) => self.closed = true,
+                Ok(n) if self.bytes.len() + n > self.limit => {
+                    return Err("command output exceeded limit".into())
                 }
-            });
-        let _ = tx.send(result);
-    });
-    rx
+                Ok(n) => self.bytes.extend_from_slice(&buffer[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("cannot read kernel command output: {e}")),
+            }
+        }
+        Ok(())
+    }
 }
 
 fn terminate(child: &mut Child) {
-    if let Err(e) = child.kill() {
-        if e.kind() != io::ErrorKind::InvalidInput {
-            eprintln!("kernel command termination failed: {}", e.kind());
+    // SAFETY: process_group(0) makes this child its own group leader. We
+    // never reap it before both streams close, so its PID cannot be reused
+    // while signalling the group. Never signal our own process group.
+    let group = child.id() as libc::pid_t;
+    if group <= 1 || unsafe { libc::killpg(group, libc::SIGKILL) } != 0 {
+        if let Err(e) = child.kill() {
+            if e.kind() != io::ErrorKind::InvalidInput {
+                eprintln!("kernel command termination failed: {}", e.kind());
+            }
         }
     }
     if let Err(e) = child.wait() {
@@ -66,18 +92,22 @@ pub(super) fn kernel_input(
     if input.is_some_and(|i| i.len() > 256) {
         return Err("oversized kernel command input".into());
     }
-    let mut child = cmd
+    let (mut stdout, out) = Capture::open(MAX_STDOUT).map_err(|e| e.to_string())?;
+    let (mut stderr, err) = Capture::open(MAX_STDERR).map_err(|e| e.to_string())?;
+    let spawned = cmd
+        .env_remove("PMMAN_NODE_TOKEN")
+        .process_group(0)
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
         })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let stdout = capture(child.stdout.take().expect("piped stdout"), MAX_STDOUT);
-    let stderr = capture(child.stderr.take().expect("piped stderr"), MAX_STDERR);
+        .stdout(out)
+        .stderr(err)
+        .spawn();
+    // Command is reusable and otherwise retains both writing ends.
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = spawned.map_err(|e| e.to_string())?;
     if let Some(data) = input {
         let write = child.stdin.take().expect("piped stdin").write_all(data);
         if let Err(e) = write {
@@ -86,32 +116,34 @@ pub(super) fn kernel_input(
         }
     }
     let mut pause = Duration::from_micros(250);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < end => {
-                thread::sleep(pause.min(end.saturating_duration_since(Instant::now())));
-                pause = (pause * 2).min(Duration::from_millis(10));
-            }
-            result => {
-                terminate(&mut child);
-                return Err(match result {
-                    Err(e) => e.to_string(),
-                    _ => "node kernel command timed out".into(),
-                });
+    loop {
+        if let Err(error) = stdout.drain().and_then(|_| stderr.drain()) {
+            terminate(&mut child);
+            return Err(error);
+        }
+        if stdout.closed && stderr.closed {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return Ok(Output {
+                        status,
+                        stdout: stdout.bytes,
+                        stderr: stderr.bytes,
+                    })
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    terminate(&mut child);
+                    return Err(e.to_string());
+                }
             }
         }
-    };
-    let read = |rx: mpsc::Receiver<io::Result<Vec<u8>>>| {
-        rx.recv_timeout(end.saturating_duration_since(Instant::now()))
-            .map_err(|_| "node kernel output timed out".to_string())?
-            .map_err(|e| e.to_string())
-    };
-    Ok(Output {
-        status,
-        stdout: read(stdout)?,
-        stderr: read(stderr)?,
-    })
+        if Instant::now() >= end {
+            terminate(&mut child);
+            return Err("node kernel command timed out".into());
+        }
+        thread::sleep(pause.min(end.saturating_duration_since(Instant::now())));
+        pause = (pause * 2).min(Duration::from_millis(10));
+    }
 }
 
 #[cfg(test)]
@@ -131,5 +163,30 @@ mod tests {
                 .stdout,
             b"short"
         );
+        let mut helper = Command::new("sh");
+        helper
+            .env("PMMAN_NODE_TOKEN", "synthetic")
+            .args(["-c", "test -z \"$PMMAN_NODE_TOKEN\""]);
+        assert!(kernel_output(&mut helper, None).unwrap().status.success());
+    }
+
+    #[test]
+    fn timeout_terminates_descendants_even_after_the_parent_exits() {
+        let fixture = crate::tests::KernelFixture::new();
+        // A shell wrapper can exit successfully while a subprocess still
+        // holds a pipe and intends to change the network after our deadline.
+        let mut cmd = Command::new("sh");
+        cmd.current_dir(&fixture.path).args([
+            "-c",
+            "(sleep 0.5; touch late-write) & echo $! > pid; exit 0",
+        ]);
+        let deadline = Instant::now() + Duration::from_millis(200);
+        assert_eq!(
+            kernel_output(&mut cmd, Some(deadline)).unwrap_err(),
+            "node kernel command timed out"
+        );
+        assert!(fixture.path.join("pid").is_file());
+        thread::sleep(Duration::from_millis(550));
+        assert!(!fixture.path.join("late-write").exists());
     }
 }

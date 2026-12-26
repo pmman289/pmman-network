@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+
 	"github.com/miekg/dns"
 	"pmmandns/internal/cache"
 )
@@ -59,12 +60,17 @@ func (s *Server) queryDomestic(ctx context.Context, req *dns.Msg) cache.Answer {
 		}
 		return cache.Answer{Message: m, Family: candidate.typ, Partial: partial}
 	}
-	// Preserve an authoritative NODATA or NXDOMAIN response. A contradictory
-	// answer must not be cached as a shared cross-family decision.
-	msg := a
-	if (req.Question[0].Qtype == dns.TypeAAAA && aaaa != nil) || msg == nil {
-		msg = aaaa
+	// The key is shared by A and AAAA, including concurrent misses. The
+	// leader's question must never decide a follower's failure or denial.
+	if a == nil {
+		return cache.Answer{Message: aaaa, Family: dns.TypeAAAA, Partial: true}
 	}
-	partial = partial || a.Rcode != aaaa.Rcode || len(msg.Answer) != 0
-	return cache.Answer{Message: msg, Partial: partial}
+	if aaaa == nil {
+		return cache.Answer{Message: a, Family: dns.TypeA, Partial: true}
+	}
+	return cache.Answer{
+		Message:      a,
+		NegativeAAAA: aaaa,
+		Partial:      a.Rcode != aaaa.Rcode || len(a.Answer) != 0 || len(aaaa.Answer) != 0,
+	}
 }

@@ -158,6 +158,7 @@ pub(crate) fn test_state() -> AppState {
     let state = AppState {
         database: None,
         address_pools: Arc::new(RwLock::new(None)),
+        orphan_targets: Arc::default(),
         p2p: Arc::new(RwLock::new(HashMap::new())),
         devices: Arc::new(RwLock::new(HashMap::new())),
         users: Arc::new(RwLock::new(test_users())),

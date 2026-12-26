@@ -1141,3 +1141,18 @@ fn postgres_concurrent_automatic_allocations_are_unique() {
         .get(0);
     assert_eq!(n, 4);
 }
+
+#[tokio::test]
+async fn global_exclusions_cannot_hide_another_pools_fixed_lease_or_exhaust_a_default() {
+    let state = initialized();
+    let (status,_)=request(&state,"POST","/v1/admin/users/u1/address-policy","admin-token",
+        json!({"revision":revision(&state),"ipv4":{"mode":"pool_fixed","address":"10.88.0.50"},"ipv6":{"mode":"automatic"}})).await;
+    assert_eq!(status, StatusCode::OK);
+    let before = revision(&state);
+    for exclusion in ["10.88.0.50/32", "fd88:1000::/64"] {
+        let (status,_)=request(&state,"POST","/v1/admin/address-pools","admin-token",
+            json!({"revision":before,"name":"secondary","segments":["192.0.2.2/32"],"exclusions":[exclusion]})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(revision(&state), before);
+    }
+}

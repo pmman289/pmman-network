@@ -190,6 +190,7 @@ pub async fn admin_policy(
     let user = users
         .get(&username)
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "用户不存在"))?;
+    expected_user(&headers, &user.user_id).map_err(expected_user_error)?;
     let (id, enabled) = (user.user_id.clone(), user.enabled);
     transaction(&db(&state)?, move |tx| {
         Ok(Json(policy_view(tx, &id, enabled)?))
@@ -216,6 +217,7 @@ pub async fn save_policy(
     let user = users
         .get(&username)
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "用户不存在"))?;
+    expected_user(&headers, &user.user_id).map_err(expected_user_error)?;
     let (id, enabled) = (user.user_id.clone(), user.enabled);
     transaction(&db(&state)?, move |tx| {
         ensure_policy(tx, &id)?;

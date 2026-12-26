@@ -37,7 +37,11 @@ d=${0%/*}
 printf '%s\n' "$*" >> "$d/wg-log"
 [ "$2" = pmman-test ] || exit 97
 if [ "$5" = allowed-ips ] && [ -f "$d/slow-install" ]; then sleep 0.15; fi
-if [ "$1" = show ]; then
+if [ "$1" = show ] && [ "$3" = public-key ]; then
+    cat "$d/public-key"
+elif [ "$1" = set ] && [ "$3" = private-key ]; then
+    [ ! -f "$d/fail-configure" ] || exit 98
+elif [ "$1" = show ]; then
     cat "$d/kernel"
 elif [ "$5" = remove ]; then
     if [ -f "$d/fail-remove" ]; then echo 'mock removal failure' >&2; exit 1; fi
@@ -68,7 +72,10 @@ printf '%s\n' "$*" >> "$d/ip-log"
         else echo '[]'; fi
     elif [ "$1" = link ]; then
         [ "$4" = pmman-test ] || exit 97
-        printf '%s\n' "$5" > "$d/link-state"
+        case "$2" in
+            show) [ -f "$d/public-key" ] || exit 1 ;;
+            set) printf '%s\n' "$5" > "$d/link-state" ;;
+        esac
     elif { [ "$1" = -4 ] || [ "$1" = -6 ]; } && [ "$2" = address ]; then
         # Address reconciliation is intentionally accepted by the fixture so
         # quarantine tests cover the real node's address re-application path.
@@ -422,6 +429,105 @@ fn failed_expiry_quarantines_retries_and_recovers_only_after_fresh_heartbeat() {
     }
 }
 
+#[test]
+fn continuous_heartbeats_cannot_extend_a_failed_revocation() {
+    use pmman_protocol::p2p::{encode, unix_ms, REGISTER};
+    for failure in ["fail-remove", "fail-route"] {
+        let f = KernelFixture::new();
+        let mut first = f.heartbeat("old-key");
+        first.port_forwards.push(fixture_forward(false));
+        accept_heartbeat(&f.state, &f.relay, first);
+        assert_eq!(f.read("link-state").trim(), "up");
+        assert!(f.read("nft-log").contains("dnat to"));
+        fs::write(f.path.join(failure), "fail").unwrap();
+        fs::write(f.path.join("nft-log"), "").unwrap();
+        for _ in 0..2 {
+            let mut next = f.heartbeat("new-key");
+            next.route_table = Some("51821".into());
+            next.port_forwards.push(fixture_forward(false));
+            accept_heartbeat(&f.state, &f.relay, next);
+            let auth = f.state.authorization.lock().unwrap();
+            assert!(!auth.report.cleanup_ok);
+            assert_eq!(auth.report.route_table.as_deref(), Some("51820"));
+            assert!(auth.report.applied.is_empty() && auth.report.applied_port_forwards.is_empty());
+            assert!(f.read("wg-log").contains("peer old-key remove"));
+            assert!(!f.read("kernel").contains("new-key"));
+            if failure == "fail-route" {
+                assert!(f.read("kernel").is_empty());
+            }
+            assert_eq!(f.read("link-state").trim(), "down");
+            let nft = f.read("nft-log");
+            assert!(nft.contains("flush chain ip pmman_network_port_forward prerouting"));
+            assert!(nft.contains("flush chain ip6 pmman_network_port_forward prerouting"));
+            assert!(!nft.contains("dnat to"));
+            let register = encode(REGISTER, f.id, Uuid::nil(), unix_ms(), &[], "test-relay");
+            assert!(f
+                .relay
+                .write()
+                .unwrap()
+                .handle(&register, "192.0.2.10:3000".parse().unwrap())
+                .is_none());
+        }
+        fs::remove_file(f.path.join(failure)).unwrap();
+        accept_heartbeat(&f.state, &f.relay, f.heartbeat("new-key"));
+        assert_eq!(f.read("link-state").trim(), "up");
+        assert!(!f.read("kernel").contains("old-key"));
+        assert_eq!(
+            f.state.authorization.lock().unwrap().report.applied[0].public_key,
+            "new-key"
+        );
+    }
+}
+
+#[test]
+fn failed_policy_or_gateway_neither_installs_nor_acknowledges_a_peer() {
+    for dns_failure in [false, true] {
+        let f = KernelFixture::new();
+        accept_heartbeat(&f.state, &f.relay, f.heartbeat("old-key"));
+        let mut snapshot = f.heartbeat("replacement-key");
+        if dns_failure {
+            snapshot.network.gateway_ipv4 = Some("10.88.0.1/24".into());
+            snapshot.network.dns_servers = vec!["10.88.0.1".into()];
+        } else {
+            snapshot.network.gateway_ipv6 = Some("10.88.0.1/24".into());
+        }
+        snapshot.port_forwards.push(fixture_forward(false));
+        snapshot.revoked_forward_ids.push("revoked-id".into());
+        accept_heartbeat(&f.state, &f.relay, snapshot);
+        {
+            let auth = f.state.authorization.lock().unwrap();
+            assert!(!auth.report.cleanup_ok);
+            assert!(auth.report.applied.is_empty() && auth.report.applied_port_forwards.is_empty());
+            assert!(auth.report.released_forward_ids.is_empty());
+            assert_eq!(auth.report.errors.len(), 1);
+            assert_eq!(auth.report.errors[0].public_key, "replacement-key");
+            assert_eq!(auth.report.port_forward_errors.len(), 1);
+            assert_eq!(f.read("link-state").trim(), "down");
+            assert!(f.read("kernel").is_empty());
+            assert!(!f
+                .read("wg-log")
+                .contains("peer replacement-key allowed-ips"));
+        }
+        accept_heartbeat(&f.state, &f.relay, f.heartbeat("replacement-key"));
+        assert!(f.state.authorization.lock().unwrap().report.cleanup_ok);
+        assert!(f.read("kernel").contains("replacement-key"));
+    }
+}
+
+#[test]
+fn failed_nft_update_withholds_peer_and_release_confirmation() {
+    let f = KernelFixture::new();
+    accept_heartbeat(&f.state, &f.relay, f.heartbeat("old-key"));
+    fs::write(f.path.join("fail-nft"), "").unwrap();
+    let mut snapshot = f.heartbeat("old-key");
+    snapshot.revoked_forward_ids.push("revoked-id".into());
+    accept_heartbeat(&f.state, &f.relay, snapshot);
+    let auth = f.state.authorization.lock().unwrap();
+    assert!(!auth.report.cleanup_ok && auth.report.applied.is_empty());
+    assert!(auth.report.released_forward_ids.is_empty());
+    assert_eq!(f.read("link-state").trim(), "down");
+}
+
 #[cfg(unix)]
 #[test]
 fn expiry_runs_while_master_request_is_still_blocked() {
@@ -451,6 +557,51 @@ fn udp_probe_echoes_only_fixed_size_protocol_packets() {
     assert!(probe_response(&packet[..8]).is_none());
     assert!(probe_response(&[0u8; UDP_PING_SIZE]).is_none());
     assert!(probe_response(&[0u8; UDP_PING_SIZE + 1]).is_none());
+}
+
+#[test]
+fn startup_refuses_a_foreign_interface_before_any_kernel_write() {
+    let fixture = KernelFixture::new();
+    let config = fixture.state.config.read().unwrap();
+    for identity in ["different-key", "(none)", ""] {
+        fs::write(fixture.path.join("public-key"), identity).unwrap();
+        assert!(ensure_wireguard_interface(&config).is_err());
+    }
+    assert!(!fixture.read("ip-log").contains("link set"));
+    assert!(!fixture.read("ip-log").contains("link del"));
+    assert!(!fixture.read("wg-log").contains("set pmman-test"));
+    assert!(fixture.read("kernel").contains("old-key"));
+    fs::write(
+        fixture.path.join("public-key"),
+        format!("{}\n", config.server_public_key),
+    )
+    .unwrap();
+    ensure_wireguard_interface(&config).unwrap();
+    assert!(fixture.read("ip-log").contains("mtu 1380 down"));
+}
+
+#[test]
+fn failed_new_interface_configuration_is_rolled_back() {
+    let fixture = KernelFixture::new();
+    let config = fixture.state.config.read().unwrap();
+    fs::write(fixture.path.join("fail-configure"), "").unwrap();
+    assert!(ensure_wireguard_interface(&config).is_err());
+    assert!(fixture.read("ip-log").contains("link add dev pmman-test"));
+    assert!(fixture.read("ip-log").contains("link del dev pmman-test"));
+}
+
+#[test]
+fn a_busy_or_colliding_probe_port_must_not_touch_the_gateway() {
+    let fixture = KernelFixture::new();
+    let mut config = fixture.state.config.read().unwrap().clone();
+    let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    config.probe_listen = occupied.local_addr().unwrap();
+    let relay = Arc::new(RwLock::new(RelayRegistry::default()));
+    assert!(initialize_network(&config, Arc::clone(&relay)).is_err());
+    config.probe_listen.set_port(config.listen_port);
+    assert!(initialize_network(&config, relay).is_err());
+    assert!(fixture.read("ip-log").is_empty());
+    assert!(fixture.read("wg-log").is_empty());
 }
 
 #[test]

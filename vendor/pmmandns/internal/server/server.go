@@ -54,26 +54,25 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, req *dns.Msg) {
 	q := req.Question[0]
 	name := strings.TrimSuffix(strings.ToLower(q.Name), ".")
 	result := s.resolve(req, name)
-	if result.Message == nil {
+	if result.Partial {
+		s.partial.Add(1)
+	}
+	if result.Message == nil || (result.Partial && result.Family != 0 && result.Family != q.Qtype) {
 		s.failures.Add(1)
 		s.write(w, req, new(dns.Msg).SetRcode(req, dns.RcodeServerFailure))
 		return
 	}
-	if result.Partial {
-		s.partial.Add(1)
-	}
 	// The singleflight value is shared. Never edit its message or RR slices.
-	m := result.Message.Copy()
+	response := result.Message
+	if q.Qtype == dns.TypeAAAA && result.NegativeAAAA != nil {
+		response = result.NegativeAAAA
+	}
+	m := response.Copy()
 	m.Id = req.Id
 	m.Question[0] = q
 	if result.Family != 0 && q.Qtype != result.Family {
-		m.SetReply(req)
-		m.RecursionAvailable = result.Message.RecursionAvailable
-		m.Authoritative = false
-		m.AuthenticatedData = false
-		m.Answer = nil
-		m.Ns = nil
-		m.Extra = nil
+		m = new(dns.Msg).SetReply(req)
+		m.RecursionAvailable = response.RecursionAvailable
 	}
 	s.write(w, req, m)
 }
@@ -133,12 +132,17 @@ func (s *Server) resolve(req *dns.Msg, name string) cache.Answer {
 		}
 		result := lookup()
 		ttl := cache.TTL(result.Message, s.MaxTTL, s.NegativeTTL)
+		if other := result.NegativeAAAA; other != nil {
+			ttl = min(ttl, cache.TTL(other, s.MaxTTL, s.NegativeTTL))
+		}
 		if result.Message != nil && !result.Partial {
 			if ttl > 0 {
-				cache.LimitTTL(result.Message, ttl)
+				result.LimitTTL(ttl)
 				s.Cache.Put(key, result, ttl)
+			} else if result.NegativeAAAA != nil {
+				result.LimitTTL(0)
 			} else if result.Message.Rcode == dns.RcodeSuccess {
-				cache.LimitTTL(result.Message, s.MaxTTL)
+				result.LimitTTL(s.MaxTTL)
 			}
 		}
 		return result, nil

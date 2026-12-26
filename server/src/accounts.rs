@@ -1,34 +1,6 @@
 //! Account credentials, bearer sessions and administrator policy changes.
 use super::*;
 
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct UserAccount {
-    pub(super) user_id: String,
-    pub(super) username: String,
-    pub(super) password_hash: String,
-    pub(super) role: String,
-    pub(super) enabled: bool,
-    pub(super) allow_ipv4_global: bool,
-    pub(super) allow_ipv6_global: bool,
-    pub(super) allow_ipv4_split: bool,
-    pub(super) allow_ipv6_split: bool,
-    pub(super) created_at: DateTime<Utc>,
-    #[serde(default)]
-    pub(super) must_change_password: bool,
-    #[serde(default = "default_address_mode")]
-    pub(super) address_mode: String,
-    #[serde(default)]
-    pub(super) reserved_ipv4: Option<String>,
-    #[serde(default)]
-    pub(super) reserved_ipv6: Option<String>,
-    // Automatic leases survive master restarts without persisting live keys
-    // or treating a previously connected device as currently authorized.
-    #[serde(default)]
-    pub(super) leased_ipv4: Option<String>,
-    #[serde(default)]
-    pub(super) leased_ipv6: Option<String>,
-}
-
 #[derive(Clone)]
 pub(super) struct Session {
     pub(super) user_id: String,
@@ -504,17 +476,17 @@ pub(super) async fn change_password(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(input): Json<ChangePasswordRequest>,
-) -> StatusCode {
+) -> Response {
     let token = token_from_headers(&headers).ok_or(StatusCode::UNAUTHORIZED);
     let Ok(token) = token else {
-        return StatusCode::UNAUTHORIZED;
+        return StatusCode::UNAUTHORIZED.into_response();
     };
     let principal = match authenticate_any(&state, &headers) {
         Ok(principal) => principal,
-        Err(status) => return status,
+        Err(status) => return status.into_response(),
     };
     if !(6..=256).contains(&input.new_password.len()) || input.current_password.len() > 256 {
-        return StatusCode::BAD_REQUEST;
+        return StatusCode::BAD_REQUEST.into_response();
     }
     let Some(old) = state
         .users
@@ -524,7 +496,7 @@ pub(super) async fn change_password(
         .filter(|u| u.user_id == principal.user_id && u.enabled)
         .map(|u| u.password_hash.clone())
     else {
-        return StatusCode::UNAUTHORIZED;
+        return StatusCode::UNAUTHORIZED.into_response();
     };
     let expected = old.clone();
     let hash = match password_job(move || {
@@ -535,8 +507,17 @@ pub(super) async fn change_password(
     .await
     {
         Ok(Some(value)) => value,
-        Ok(None) => return StatusCode::UNAUTHORIZED,
-        Err(status) => return status,
+        Ok(None) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [("x-pmman-password-incorrect", "true")],
+                Json(ErrorResponse {
+                    error: "当前密码不正确".into(),
+                }),
+            )
+                .into_response()
+        }
+        Err(status) => return status.into_response(),
     };
     let mut users = state.users.write().expect("user registry poisoned");
     let mut sessions = state.sessions.write().expect("session registry poisoned");
@@ -544,25 +525,46 @@ pub(super) async fn change_password(
         .get(&token)
         .is_some_and(|s| s.user_id == principal.user_id && s.expires_at > Utc::now())
     {
-        return StatusCode::UNAUTHORIZED;
+        return StatusCode::UNAUTHORIZED.into_response();
     }
     let mut next = users.clone();
     let Some(user) = next
         .get_mut(&principal.username)
         .filter(|u| u.user_id == principal.user_id && u.enabled && u.password_hash == old)
     else {
-        return StatusCode::UNAUTHORIZED;
+        return StatusCode::UNAUTHORIZED.into_response();
     };
     user.password_hash = hash;
     user.must_change_password = false;
     if persist_users(&state, &next).is_err() {
-        return StatusCode::INTERNAL_SERVER_ERROR;
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     *users = next;
     sessions.retain(|session_token, session| {
         session_token == &token || session.user_id != principal.user_id
     });
-    StatusCode::NO_CONTENT
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// New admin clients bind a username operation to the immutable account ID
+/// selected in their list. Older clients can omit the precondition. Call this
+/// while holding the user registry lock, before any data read or mutation.
+pub(super) fn expected_user(headers: &HeaderMap, actual: &str) -> Result<(), StatusCode> {
+    let mut entries = headers.get_all("x-pmman-expected-user-id").iter();
+    let Some(value) = entries.next() else {
+        return Ok(());
+    };
+    if entries.next().is_some() || value.as_bytes().is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if value.as_bytes() != actual.as_bytes() {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(())
+}
+
+pub(super) fn expected_user_error(status: StatusCode) -> (StatusCode, Json<ErrorResponse>) {
+    release_error(status, "目标账号已变化，请刷新用户列表后重试")
 }
 
 pub(super) async fn list_users(
@@ -652,6 +654,9 @@ pub(super) async fn set_user_status(
     let Some(existing) = users.get(&username) else {
         return StatusCode::NOT_FOUND;
     };
+    if let Err(status) = expected_user(&headers, &existing.user_id) {
+        return status;
+    }
     let user_id = existing.user_id.clone();
     if !input.enabled
         && (actor.user_id == user_id
@@ -681,7 +686,9 @@ pub(super) async fn set_user_status(
             device.status = "revoked".into();
             device.last_seen_at = Utc::now();
             ids.push(device.device_id);
-            keys.push(device.public_key.clone());
+            if device.local_gateway() {
+                keys.push(device.public_key.clone());
+            }
         }
     }
     let mut change = lifecycle::Revocation::new(&next_devices, ids);
@@ -720,6 +727,9 @@ pub(super) async fn reset_password(
     let Some(id) = previous else {
         return StatusCode::NOT_FOUND;
     };
+    if let Err(status) = expected_user(&headers, &id) {
+        return status;
+    }
     let hash = match password_job(move || hash_password(&input.password)).await {
         Ok(hash) => hash,
         Err(status) => return status,
@@ -728,13 +738,13 @@ pub(super) async fn reset_password(
         return status;
     }
     let mut users = state.users.write().expect("user registry poisoned");
-    let Some(user_id) = users
-        .get(&username)
-        .filter(|u| u.user_id == id)
-        .map(|user| user.user_id.clone())
-    else {
+    let Some(current) = users.get(&username) else {
         return StatusCode::NOT_FOUND;
     };
+    if current.user_id != id {
+        return StatusCode::CONFLICT;
+    }
+    let user_id = current.user_id.clone();
     let mut next = users.clone();
     if let Some(user) = next.get_mut(&username) {
         user.password_hash = hash;
@@ -765,6 +775,9 @@ pub(super) async fn set_user_capabilities(
     let Some(existing) = users.get(&username) else {
         return StatusCode::NOT_FOUND;
     };
+    if let Err(status) = expected_user(&headers, &existing.user_id) {
+        return status;
+    }
     let user_id = existing.user_id.clone();
     let mut next = users.clone();
     if let Some(user) = next.get_mut(&username) {
@@ -788,11 +801,15 @@ pub(super) async fn set_user_capabilities(
         }) {
             device.status = "revoked".into();
             device.last_seen_at = Utc::now();
-            revoked.push((device.device_id, device.public_key.clone()));
+            revoked.push((
+                device.device_id,
+                device.local_gateway().then(|| device.public_key.clone()),
+            ));
         }
         (next, revoked)
     };
-    let (ids, keys) = revoked.into_iter().unzip();
+    let (ids, keys): (Vec<_>, Vec<_>) = revoked.into_iter().unzip();
+    let keys = keys.into_iter().flatten().collect();
     let mut change = lifecycle::Revocation::new(&next_devices, ids);
     change.users = Some(&next);
     if change.commit(&state).is_err() {
@@ -827,6 +844,7 @@ pub(super) fn load_user_registry(state: &AppState) -> Result<(), String> {
         serde_json::from_slice(&fs::read(path).map_err(|_| "无法读取账户记录")?)
             .map_err(|_| "账户记录格式错误")?
     };
+    validate_accounts(&users)?;
     let mut reserved_ipv4 = HashSet::new();
     let mut reserved_ipv6 = HashSet::new();
     for user in users.values_mut() {

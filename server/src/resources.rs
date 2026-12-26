@@ -229,10 +229,18 @@ pub(super) async fn save_admin_geosite(
         let _lock = client_release_mutation_lock()
             .lock()
             .map_err(|_| release_error(StatusCode::SERVICE_UNAVAILABLE, "资源发布锁错误"))?;
-        let old = current_geosite(&state).map_err(server_error)?;
-        let bytes = package
-            .or_else(|| old.as_ref().and_then(|(_, path)| fs::read(path).ok()))
-            .ok_or_else(|| release_error(StatusCode::BAD_REQUEST, "请上传 geosite.dat"))?;
+        require_admin(&state, &headers)
+            .map_err(|status| release_error(status, "需要管理员权限"))?;
+        let bytes = match package {
+            Some(bytes) => bytes,
+            None => {
+                let (_, path) = current_geosite(&state)
+                    .map_err(server_error)?
+                    .ok_or_else(|| release_error(StatusCode::BAD_REQUEST, "请上传 geosite.dat"))?;
+                fs::read(path)
+                    .map_err(|_| server_error("读取现有 geosite 数据失败，请重新上传文件".into()))?
+            }
+        };
         let get = |key: &str| fields.get(key).cloned().unwrap_or_default();
         let version = get("version");
         if version.is_empty()

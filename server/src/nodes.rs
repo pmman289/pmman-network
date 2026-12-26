@@ -257,12 +257,20 @@ pub(super) struct NodeHeartbeatRequest {
     pub(super) released_forward_ids: Vec<String>,
 }
 
+// Missing = leave unchanged. An explicit JSON null clears the route table.
+fn route_change<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 pub(super) struct NodeSettingsRequest {
     #[serde(default)]
     // Older callers changing routing must not silently remove a bandwidth cap.
     pub(super) rate_limit: Option<NodeRateLimit>,
-    pub(super) route_table: Option<String>,
+    #[serde(default, deserialize_with = "route_change")]
+    pub(super) route_table: Option<Option<String>>,
     pub(super) enabled: bool,
     #[serde(default)]
     pub(super) connectable: Option<bool>,
@@ -529,6 +537,7 @@ pub(super) fn gateway_for_node(node: &Node) -> GatewayConfig {
 
 fn valid_linux_interface(value: &str) -> bool {
     !value.is_empty()
+        && value != "lo"
         && !value.starts_with(['-', '.'])
         && value.len() <= 15
         && value.bytes().all(|character| {
@@ -614,7 +623,7 @@ pub(super) async fn register_node(
 ) -> Result<Json<NodeSummary>, StatusCode> {
     input.network.apply_managed_dns_defaults();
     let token = node_token_from_headers(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    if !valid_node_id(&input.node_id)
+    if (input.node_id != "legacy" && !valid_node_id(&input.node_id))
         || input.name.trim().is_empty()
         || input.name.len() > 128
         || input.name.chars().any(char::is_control)
@@ -717,7 +726,8 @@ pub(super) async fn register_node(
 }
 
 pub(super) fn valid_node_id(value: &str) -> bool {
-    !value.is_empty()
+    value != "legacy"
+        && !value.is_empty()
         && value.len() <= 64
         && value
             .bytes()
@@ -841,27 +851,16 @@ fn parse_dns_upstream(value: &str) -> Result<std::net::SocketAddr, String> {
 fn validate_interface_cidr(value: &str, ipv6: bool) -> Result<(), String> {
     let (address, prefix) = value
         .split_once('/')
-        .ok_or_else(|| "节点 WireGuard 网关地址必须包含 CIDR 前缀".to_string())?;
-    if ipv6 {
-        address
-            .parse::<Ipv6Addr>()
-            .map_err(|_| "节点 IPv6 WireGuard 网关地址无效")?;
-        let prefix = prefix
-            .parse::<u8>()
-            .map_err(|_| "节点 IPv6 WireGuard 网关前缀无效")?;
-        if prefix > 128 {
-            return Err("节点 IPv6 WireGuard 网关前缀必须在 0 到 128 之间".into());
-        }
-    } else {
-        address
-            .parse::<Ipv4Addr>()
-            .map_err(|_| "节点 IPv4 WireGuard 网关地址无效")?;
-        let prefix = prefix
-            .parse::<u8>()
-            .map_err(|_| "节点 IPv4 WireGuard 网关前缀无效")?;
-        if prefix > 32 {
-            return Err("节点 IPv4 WireGuard 网关前缀必须在 0 到 32 之间".into());
-        }
+        .ok_or("节点 WireGuard 网关地址必须包含 CIDR 前缀")?;
+    let ip = address
+        .parse::<IpAddr>()
+        .map_err(|_| "节点 WireGuard 网关地址无效")?;
+    if ip.is_ipv6() != ipv6 || ip.is_unspecified() || ip.is_multicast() {
+        return Err("节点 WireGuard 网关地址族错误或地址不可用于单播".into());
+    }
+    let max = if ipv6 { 128 } else { 32 };
+    if !prefix.parse::<u8>().is_ok_and(|n| (1..=max).contains(&n)) {
+        return Err(format!("节点 WireGuard 网关前缀必须在 1 到 {max} 之间"));
     }
     Ok(())
 }
@@ -1104,7 +1103,7 @@ pub(super) fn pending_node(
             .is_some_and(|v| v.len() > 128 || v.chars().any(char::is_control))
     {
         return Err(
-            "节点 ID 仅允许字母、数字、短横线和下划线（1–64 位），名称和区域最长 128 位".into(),
+            "节点 ID 仅允许字母、数字、短横线和下划线（1–64 位，legacy 为保留名称），名称和区域最长 128 位".into(),
         );
     }
     validate_node_network(&input.network)?;
@@ -1361,6 +1360,7 @@ pub(super) async fn node_heartbeat(
             &input.port_forward_errors,
         )
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    lifecycle::confirm_orphans(&state, &node_id, &input.released_forward_ids);
     address_pools::acknowledge_forward_cleanup(&state, &node_id, &input.released_forward_ids)
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     expire_client_leases(&state, Utc::now()).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -1404,7 +1404,8 @@ pub(super) async fn node_heartbeat(
     let revoked = devices
         .values()
         .filter(|device| {
-            device.node_id == node_id && !matches!(device.status.as_str(), "active" | "released")
+            device.belongs_to_node(&node_id)
+                && !matches!(device.status.as_str(), "active" | "released")
         })
         .map(|device| NodePeer {
             device_id: device.device_id,
@@ -1415,7 +1416,7 @@ pub(super) async fn node_heartbeat(
         .collect();
     let active = devices
         .values()
-        .filter(|device| enabled && device.node_id == node_id && device.status == "active")
+        .filter(|device| enabled && device.belongs_to_node(&node_id) && device.status == "active")
         .map(|device| ActiveNodePeer {
             device_id: device.device_id,
             public_key: device.public_key.clone(),
@@ -1740,12 +1741,16 @@ pub(super) async fn update_node_settings(
     }
     let route_table = input
         .route_table
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(validate_route_table)
+        .map(|value| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(validate_route_table)
+                .transpose()
+        })
         .transpose()
-        .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })))?;
+        .map_err(|error| release_error(StatusCode::BAD_REQUEST, error))?;
     let name = input
         .name
         .as_deref()
@@ -1777,11 +1782,10 @@ pub(super) async fn update_node_settings(
     if input
         .wireguard_endpoint
         .as_deref()
-        .is_some_and(|value| !valid_wireguard_endpoint(value.trim()))
-        || input
-            .probe_endpoint
-            .as_deref()
-            .is_some_and(|value| !valid_wireguard_endpoint(value.trim()))
+        .is_some_and(|value| !value.trim().is_empty() && !valid_wireguard_endpoint(value.trim()))
+        || input.probe_endpoint.as_deref().is_some_and(|value| {
+            !value.trim().is_empty() && !valid_wireguard_endpoint(value.trim())
+        })
     {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1843,12 +1847,12 @@ pub(super) async fn update_node_settings(
         node.region_override = Some(region.trim().to_owned());
         node.region = node.region_override.clone();
     }
-    if let Some(endpoint) = input.wireguard_endpoint {
+    if let Some(endpoint) = input.wireguard_endpoint.filter(|s| !s.trim().is_empty()) {
         let endpoint = endpoint.trim().to_owned();
         node.wireguard_endpoint_override = Some(endpoint.clone());
         node.wireguard_endpoint = endpoint;
     }
-    if let Some(endpoint) = input.probe_endpoint {
+    if let Some(endpoint) = input.probe_endpoint.filter(|s| !s.trim().is_empty()) {
         let endpoint = endpoint.trim().to_owned();
         node.probe_endpoint_override = Some(endpoint.clone());
         node.probe_endpoint = endpoint;
@@ -1860,7 +1864,9 @@ pub(super) async fn update_node_settings(
     if let Some(address) = snat_ipv4_update {
         node.port_forward_snat_ipv4 = address;
     }
-    node.route_table = route_table;
+    if let Some(route_table) = route_table {
+        node.route_table = route_table;
+    }
     if let Some(limit) = input.rate_limit {
         node.rate_limit = limit;
     }
@@ -1880,7 +1886,7 @@ pub(super) async fn update_node_settings(
     if was_enabled && (!input.enabled || (was_connectable && !node.connectable)) {
         for device in next_devices
             .values_mut()
-            .filter(|d| d.node_id == node_id && d.status == "active")
+            .filter(|d| d.belongs_to_node(&node_id) && d.status == "active")
         {
             device.status = "revoked".into();
             device.last_seen_at = Utc::now();

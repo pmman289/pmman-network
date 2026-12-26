@@ -542,6 +542,23 @@ pub(super) async fn save_admin_forward_entry(
             }),
         )
     })?;
+    use port_forward::EntryPrecondition;
+    let condition = match (
+        headers.get(header::IF_NONE_MATCH),
+        headers.get(header::IF_MATCH),
+    ) {
+        (None, None) => EntryPrecondition::Any,
+        (Some(v), None) if v == "*" => EntryPrecondition::Absent,
+        (None, Some(v)) if v == "*" => EntryPrecondition::Present,
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "入口请求条件无效，请刷新后重试".into(),
+                }),
+            ))
+        }
+    };
     if let Some(Path(id)) = path {
         if id != input.entry_id {
             return Err((
@@ -598,10 +615,22 @@ pub(super) async fn save_admin_forward_entry(
     };
     validate_entry_service_ports(&entry, &node)
         .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })))?;
-    state
+    let saved = state
         .port_forward_store
-        .save_entry(&entry)
+        .save_entry_if(&entry, condition)
         .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })))?;
+    if !saved {
+        let error = match condition {
+            EntryPrecondition::Absent => "入口 ID 已存在或已被归档，请使用新的 ID",
+            _ => "入口已删除或被归档，请刷新列表后重试",
+        };
+        return Err((
+            StatusCode::PRECONDITION_FAILED,
+            Json(ErrorResponse {
+                error: error.into(),
+            }),
+        ));
+    }
     let counts = state.port_forward_store.counts().map_err(server_error)?;
     Ok(Json(entry_view(&state, &entry, &counts)))
 }
@@ -657,6 +686,7 @@ pub(super) async fn get_user_forward_policy(
     require_admin(&state, &headers)?;
     let users = state.users.read().expect("user registry poisoned");
     let user = users.get(&username).ok_or(StatusCode::NOT_FOUND)?;
+    expected_user(&headers, &user.user_id)?;
     Ok(Json(
         state
             .port_forward_store
@@ -686,6 +716,7 @@ pub(super) async fn set_user_forward_policy(
             error: "用户不存在".into(),
         }),
     ))?;
+    expected_user(&headers, &user.user_id).map_err(expected_user_error)?;
     let policy = port_forward::PolicyRecord {
         enabled: input.enabled,
         max_active_forwards: input.max_active_forwards,

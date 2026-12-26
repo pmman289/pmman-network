@@ -25,6 +25,15 @@ pub(super) struct Device {
     pub(super) session_traffic: pmman_protocol::TrafficStats,
 }
 
+impl Device {
+    pub(super) fn local_gateway(&self) -> bool {
+        self.node_id == "legacy" && self.entry_id.is_none()
+    }
+    pub(super) fn belongs_to_node(&self, node_id: &str) -> bool {
+        self.node_id == node_id && !self.local_gateway()
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct RegisterRequest {
     pub(super) public_key: String,
@@ -114,7 +123,7 @@ fn config_with_routes(
         server_public_key: gateway.server_public_key.clone(),
         endpoint: gateway.endpoint.clone(),
         entry_id: device.entry_id.clone(),
-        physical_node_id: (device.node_id != "legacy").then(|| device.node_id.clone()),
+        physical_node_id: (!device.local_gateway()).then(|| device.node_id.clone()),
         config_version: device.config_version,
         previous_public_key,
         gateway_ipv4: None,
@@ -138,20 +147,34 @@ pub(super) fn load_device_registry(state: &AppState) -> Result<(), String> {
     let Some(database) = &state.database else {
         return Ok(());
     };
-    let Some(payload) = database.get_document("devices")? else {
-        return Ok(());
-    };
-    let mut devices: HashMap<Uuid, Device> =
-        serde_json::from_str(&payload).map_err(|_| "设备记录格式错误")?;
-    let disconnected: Vec<_> = devices
-        .values()
-        .filter(|d| d.status != "released")
-        .map(|d| d.device_id)
-        .collect();
-    revoke_restored_devices(&mut devices);
-    if !disconnected.is_empty() {
-        lifecycle::Revocation::new(&devices, disconnected).commit(state)?;
+    let payload = database.get_document("devices")?;
+    let mut devices: HashMap<Uuid, Device> = payload
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| "设备记录格式错误")?
+        .unwrap_or_default();
+    for (id, device) in &mut devices {
+        if *id != device.device_id {
+            return Err("设备 ID 与记录索引不一致".into());
+        }
+        // Very old physical-node records may predate the access directory.
+        if device.local_gateway() && state.gateway.interface.is_none() {
+            if let Some(default) = state
+                .node_access_entries
+                .read()
+                .expect("access entry registry poisoned")
+                .values()
+                .find(|e| e.node_id == "legacy" && e.is_default)
+            {
+                device.entry_id = Some(default.entry_id.clone());
+            }
+        }
     }
+    revoke_restored_devices(&mut devices);
+    // A pre-PostgreSQL database can contain mappings without a device file.
+    // Reconcile even an empty device set before authorizing the first node.
+    lifecycle::recover(database, state, &devices, payload.is_some())?;
     *state.devices.write().expect("device registry poisoned") = devices;
     Ok(())
 }
@@ -380,8 +403,12 @@ fn register_selected_device(
                 ));
             }
         }
+        let gateway_changed = existing.local_gateway() != (node_id == "legacy" && entry.is_none());
         if existing.status == "active"
-            && (existing.ipv4 != pair.0 || existing.ipv6 != pair.1 || existing.node_id != node_id)
+            && (existing.ipv4 != pair.0
+                || existing.ipv6 != pair.1
+                || existing.node_id != node_id
+                || gateway_changed)
         {
             return Err((
                 StatusCode::CONFLICT,
@@ -391,7 +418,7 @@ fn register_selected_device(
             ));
         }
         if existing.status == "revoked"
-            && existing.node_id != node_id
+            && (existing.node_id != node_id || gateway_changed)
             && !user_deletion::prior_device_cleanup_confirmed(state, existing)
         {
             return Err((
@@ -433,25 +460,6 @@ fn register_selected_device(
             .unwrap_or_default(),
         session_traffic: pmman_protocol::TrafficStats::default(),
     };
-    // Persist only address ownership, never active authorizations or keys.
-    // A failed save cannot install a peer or publish a new in-memory lease.
-    if address_registry.is_none()
-        && (account.leased_ipv4.as_deref() != Some(pair.0.as_str())
-            || account.leased_ipv6.as_deref() != Some(pair.1.as_str()))
-    {
-        let mut next = users.clone();
-        let user = next.get_mut(&principal.username).expect("user disappeared");
-        user.leased_ipv4 = Some(pair.0.clone());
-        user.leased_ipv6 = Some(pair.1.clone());
-        persist_users(state, &next).map_err(server_error)?;
-        *users = next;
-    }
-    if apply_gateway_peer {
-        if let (Some(interface), Some(key)) = (&state.gateway.interface, &previous_public_key) {
-            remove_gateway_peer(&state.gateway, interface, key).map_err(server_error)?;
-        }
-        add_gateway_peer(&state.gateway, &device).map_err(server_error)?;
-    }
     let routes = address_pools::internal_routes_with_registry(state, address_registry.as_ref());
     let response = config_with_routes(&device, gateway, routes, previous_public_key);
     let restore_forwards = existing.as_ref().is_some_and(|old| {
@@ -462,30 +470,54 @@ fn register_selected_device(
     });
     let device_id = device.device_id;
     let mut next_devices = devices.clone();
-    next_devices.insert(device_id, device);
-    if let Some(current) = address_registry.as_ref() {
-        let mut next_users = users.clone();
-        let user = next_users
-            .get_mut(&principal.username)
-            .expect("user disappeared");
-        user.leased_ipv4 = Some(pair.0.clone());
-        user.leased_ipv6 = Some(pair.1.clone());
-        let mut next = current.clone();
-        address_pools::save_generation(
-            state,
-            current.revision,
-            &mut next,
-            &next_users,
-            &next_devices,
-            true,
-            restore_forwards.then_some(device_id),
+    next_devices.insert(device_id, device.clone());
+    let mut next_users = users.clone();
+    let user = next_users
+        .get_mut(&principal.username)
+        .expect("user disappeared");
+    let lease_changed = user.leased_ipv4.as_deref() != Some(pair.0.as_str())
+        || user.leased_ipv6.as_deref() != Some(pair.1.as_str());
+    user.leased_ipv4 = Some(pair.0.clone());
+    user.leased_ipv6 = Some(pair.1.clone());
+    let mut next_registry = address_registry.clone();
+    let mut save = || -> Result<(), String> {
+        if let Some(next) = next_registry.as_mut() {
+            address_pools::save_generation(
+                state,
+                next.revision,
+                next,
+                &next_users,
+                &next_devices,
+                true,
+                restore_forwards.then_some(device_id),
+            )?;
+        } else {
+            if lease_changed {
+                persist_users(state, &next_users)?;
+            }
+            persist_devices(state, &next_devices)?;
+        }
+        Ok(())
+    };
+    if let Some(interface) = state
+        .gateway
+        .interface
+        .as_deref()
+        .filter(|_| apply_gateway_peer)
+    {
+        publish_peer(
+            existing.as_ref(),
+            &device,
+            |peer| add_gateway_peer(&state.gateway, peer),
+            |key| remove_gateway_peer(&state.gateway, interface, key),
+            save,
         )
         .map_err(server_error)?;
-        *users = next_users;
-        *address_registry = Some(next);
     } else {
-        persist_devices(state, &next_devices).map_err(server_error)?;
+        save().map_err(server_error)?;
     }
+    *users = next_users;
+    *address_registry = next_registry;
     *devices = next_devices;
     // Rotating a device generation always rotates its P2P authorization,
     // even when a compatibility client reuses the public key.
@@ -516,6 +548,13 @@ pub(super) async fn register(
             }),
         )
     })?;
+    if (state.database.is_some() || state.gateway.interface.is_some()) && !state.gateway.available()
+    {
+        return Err(release_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "未配置单机网关，请使用客户端节点连接接口",
+        ));
+    }
     if (state.gateway.interface.is_some() || state.database.is_some())
         && !valid_wireguard_key(&input.public_key)
     {
@@ -816,7 +855,7 @@ pub(super) async fn get_config(
             }),
         ))?;
     drop(devices);
-    if device.node_id == "legacy" {
+    if device.local_gateway() {
         let routes = address_pools::internal_routes(&state);
         return Ok(Json(config_with_routes(
             &device,
@@ -962,7 +1001,7 @@ pub(super) fn expire_client_leases(state: &AppState, now: DateTime<Utc>) -> Resu
         .read()
         .expect("device registry poisoned")
         .values()
-        .any(|d| d.node_id != "legacy" && d.status == "active" && d.last_seen_at <= deadline)
+        .any(|d| !d.local_gateway() && d.status == "active" && d.last_seen_at <= deadline)
     {
         return Ok(());
     }
@@ -970,9 +1009,7 @@ pub(super) fn expire_client_leases(state: &AppState, now: DateTime<Utc>) -> Resu
     let expired: Vec<_> = devices
         .values()
         .filter(|device| {
-            device.node_id != "legacy"
-                && device.status == "active"
-                && device.last_seen_at <= deadline
+            !device.local_gateway() && device.status == "active" && device.last_seen_at <= deadline
         })
         .map(|device| device.device_id)
         .collect();
@@ -1025,15 +1062,8 @@ pub(super) async fn revoke(
         *devices = next;
         (existing, node_id)
     };
-    let gateway_cleanup_failed = state.gateway.interface.as_ref().is_some_and(|interface| {
-        remove_gateway_peer(&state.gateway, interface, &device.public_key).is_err()
-    });
-    if node_id == "legacy" {
-        return if gateway_cleanup_failed {
-            StatusCode::BAD_GATEWAY
-        } else {
-            StatusCode::NO_CONTENT
-        };
+    if device.local_gateway() {
+        return lifecycle::cleanup_gateway(&state, vec![device.public_key]);
     }
     let requested_at = Utc::now();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -1049,21 +1079,17 @@ pub(super) async fn revoke(
                     && !node
                         .applied
                         .iter()
-                        .any(|peer| peer.device_id == id && peer.public_key == input.public_key)
+                        .any(|peer| peer.device_id == id || peer.public_key == input.public_key)
+                    && !node
+                        .sync_errors
+                        .iter()
+                        .any(|peer| peer.device_id == id || peer.public_key == input.public_key)
             });
         if cleaned {
-            return if gateway_cleanup_failed {
-                StatusCode::BAD_GATEWAY
-            } else {
-                StatusCode::NO_CONTENT
-            };
+            return StatusCode::NO_CONTENT;
         }
         if tokio::time::Instant::now() >= deadline {
-            return if gateway_cleanup_failed {
-                StatusCode::BAD_GATEWAY
-            } else {
-                StatusCode::ACCEPTED
-            };
+            return StatusCode::ACCEPTED;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
@@ -1104,11 +1130,8 @@ pub(super) async fn admin_revoke(
         *devices = next;
         existing
     };
-    let mut result = StatusCode::NO_CONTENT;
-    if let Some(interface) = &state.gateway.interface {
-        if remove_gateway_peer(&state.gateway, interface, &device.public_key).is_err() {
-            result = StatusCode::BAD_GATEWAY;
-        }
+    if device.local_gateway() {
+        return lifecycle::cleanup_gateway(&state, vec![device.public_key]);
     }
-    result
+    StatusCode::NO_CONTENT
 }

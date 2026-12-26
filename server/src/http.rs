@@ -49,8 +49,8 @@ pub(super) struct Metrics {
     limited: AtomicU64,
     latency_ms: AtomicU64,
     logins: Mutex<LoginWindow>,
-    uploads: Semaphore,
-    files: Semaphore,
+    uploads: Arc<Semaphore>,
+    files: Arc<Semaphore>,
 }
 
 impl Metrics {
@@ -64,8 +64,8 @@ impl Metrics {
             limited: AtomicU64::default(),
             latency_ms: AtomicU64::default(),
             logins: Mutex::new(LoginWindow::default()),
-            uploads: Semaphore::new(2),
-            files: Semaphore::new(8),
+            uploads: Arc::new(Semaphore::new(2)),
+            files: Arc::new(Semaphore::new(8)),
         }
     }
 }
@@ -135,7 +135,7 @@ fn body_limit(route: &str) -> usize {
         | "/v1/nodes/{node_id}/heartbeat"
         | "/v1/admin/nodes"
         | "/v1/admin/nodes/{node_id}" => 16 * MIB,
-        _ if upload(route) => 64 * MIB,
+        _ if upload(route) => 65 * MIB,
         _ => 2 * MIB,
     }
 }
@@ -166,8 +166,8 @@ async fn dispatch(
         return response;
     }
     let post = request.method() == axum::http::Method::POST;
-    let _upload = if post && upload(route) {
-        let Ok(slot) = counters.uploads.try_acquire() else {
+    let upload_slot = if post && upload(route) {
+        let Ok(slot) = counters.uploads.clone().try_acquire_owned() else {
             return error(StatusCode::SERVICE_UNAVAILABLE);
         };
         Some(slot)
@@ -202,13 +202,18 @@ async fn dispatch(
     if files {
         // File handlers verify digests and signatures and atomically replace
         // generation pointers. Keep those blocking operations off HTTP workers.
-        let Ok(_permit) = counters.files.try_acquire() else {
+        let Ok(file_slot) = counters.files.clone().try_acquire_owned() else {
             return error(StatusCode::SERVICE_UNAVAILABLE);
         };
         let runtime = tokio::runtime::Handle::current();
-        return tokio::task::spawn_blocking(move || runtime.block_on(next.run(request)))
-            .await
-            .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR));
+        return tokio::task::spawn_blocking(move || {
+            // Cancellation of the HTTP future cannot free a slot while its
+            // detached file operation still owns buffers or a mutation lock.
+            let _slots = (file_slot, upload_slot);
+            runtime.block_on(next.run(request))
+        })
+        .await
+        .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR));
     }
     next.run(request).await
 }

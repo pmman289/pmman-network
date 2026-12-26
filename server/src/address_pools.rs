@@ -366,6 +366,21 @@ fn gateways(state: &AppState) -> Vec<Interval> {
 fn allocation_exclusions(state: &AppState, registry: &Registry) -> Vec<Interval> {
     let mut blocked = gateways(state);
     blocked.extend(
+        state
+            .orphan_targets
+            .read()
+            .expect("orphan targets poisoned")
+            .values()
+            .map(|(_, ip)| {
+                let (family, n) = ip_value(*ip);
+                Interval {
+                    family,
+                    start: n,
+                    end: n,
+                }
+            }),
+    );
+    blocked.extend(
         registry
             .pools
             .values()
@@ -1023,6 +1038,57 @@ pub(super) async fn edit(
 ) -> Result<Json<PoolList>, ApiError> {
     edit_pool(state, headers, Some(id), input)
 }
+/// Exclusions are global. Changing a different pool must not invalidate
+/// an address reservation or exhaust either primary address family.
+fn validate_effective_ranges(
+    state: &AppState,
+    registry: &Registry,
+    users: &HashMap<String, UserAccount>,
+) -> Result<(), ApiError> {
+    let excluded = allocation_exclusions(state, registry);
+    let mut ranges = HashMap::new();
+    for (family, id) in [(4, &registry.default4), (6, &registry.default6)] {
+        let pool = registry.pools.get(id).ok_or_else(|| bad("主池不存在"))?;
+        let effective = pool.ranges(family, &excluded);
+        if effective.is_empty() {
+            return Err(conflict(format!(
+                "保留项或节点网关会耗尽 IPv{family} 主地址池"
+            )));
+        }
+        ranges.insert((family, id.as_str()), effective);
+    }
+    for user in users.values() {
+        let Some(policy) = registry.policies.get(&user.user_id) else {
+            continue;
+        };
+        for (family, fp) in [(4, &policy.ipv4), (6, &policy.ipv6)] {
+            if fp.mode == "automatic" {
+                continue;
+            }
+            let ip = valid_host(
+                fp.address.as_deref().ok_or_else(|| bad("固定地址缺失"))?,
+                family,
+            )
+            .map_err(bad)?;
+            let allowed = if fp.mode == "manual" {
+                !in_ranges(ip, &excluded)
+            } else {
+                let pool = registry.pool_for(fp, family).map_err(bad)?;
+                let effective = ranges
+                    .entry((family, pool.pool_id.as_str()))
+                    .or_insert_with(|| pool.ranges(family, &excluded));
+                in_ranges(ip, effective)
+            };
+            if !allowed {
+                return Err(conflict(format!(
+                    "修改会移除用户 {} 的固定地址 {ip}，请先调整其策略",
+                    user.username
+                )));
+            }
+        }
+    }
+    Ok(())
+}
 fn edit_pool(
     state: AppState,
     headers: HeaderMap,
@@ -1061,28 +1127,7 @@ fn edit_pool(
     let mut next = current.clone();
     next.pools.insert(p.pool_id.clone(), p.clone());
     validate(&next).map_err(bad)?;
-    for u in users.values() {
-        let policy = next.policy(u);
-        for (family, fp) in [(4, &policy.ipv4), (6, &policy.ipv6)] {
-            if fp.mode == "pool_fixed"
-                && next.pool_for(fp, family).map_err(bad)?.pool_id == p.pool_id
-            {
-                let ip = valid_host(
-                    fp.address
-                        .as_deref()
-                        .ok_or_else(|| bad("固定策略缺少地址"))?,
-                    family,
-                )
-                .map_err(bad)?;
-                if !in_ranges(ip, &p.ranges(family, &allocation_exclusions(&state, &next))) {
-                    return Err(conflict(format!(
-                        "修改会移除用户 {} 的池内固定地址 {}",
-                        u.username, ip
-                    )));
-                }
-            }
-        }
-    }
+    validate_effective_ranges(&state, &next, &users)?;
     save(&state, current.revision, &mut next, &users, &devices, false).map_err(storage)?;
     let result = list_view(&state, &next);
     *guard = Some(next);
@@ -1111,28 +1156,7 @@ pub(super) async fn defaults(
     next.default4 = input.ipv4_pool_id;
     next.default6 = input.ipv6_pool_id;
     validate(&next).map_err(bad)?;
-    // Following-primary fixed addresses must remain valid after a default change.
-    for u in users.values() {
-        let p = next.policy(u);
-        for (f, p) in [(4, &p.ipv4), (6, &p.ipv6)] {
-            if p.mode == "pool_fixed"
-                && p.pool_id.is_none()
-                && !in_ranges(
-                    valid_host(p.address.as_deref().ok_or_else(|| bad("固定地址缺失"))?, f)
-                        .map_err(bad)?,
-                    &next
-                        .pool_for(p, f)
-                        .map_err(bad)?
-                        .ranges(f, &allocation_exclusions(&state, &next)),
-                )
-            {
-                return Err(conflict(format!(
-                    "用户 {} 的固定地址不在新主池中，请先调整其策略",
-                    u.username
-                )));
-            }
-        }
-    }
+    validate_effective_ranges(&state, &next, &users)?;
     save(&state, current.revision, &mut next, &users, &devices, false).map_err(storage)?;
     let view = list_view(&state, &next);
     *guard = Some(next);
@@ -1212,6 +1236,7 @@ pub(super) async fn get_policy(
     let u = users
         .get(&username)
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "用户不存在"))?;
+    expected_user(&headers, &u.user_id).map_err(expected_user_error)?;
     let guard = state.address_pools.read().unwrap();
     let r = guard.as_ref().ok_or_else(|| storage("地址池尚未初始化"))?;
     Ok(Json(PolicyView {
@@ -1240,6 +1265,7 @@ pub(super) async fn set_policy(
     let u = users
         .get(&username)
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "用户不存在"))?;
+    expected_user(&headers, &u.user_id).map_err(expected_user_error)?;
     let current = guard.as_ref().ok_or_else(|| storage("地址池尚未初始化"))?;
     if current.revision != input.revision {
         return Err(conflict("配置已变更，请刷新后重试"));

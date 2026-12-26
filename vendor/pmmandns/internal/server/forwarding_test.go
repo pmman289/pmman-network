@@ -59,6 +59,66 @@ func TestDomesticNonAddressAndPartialResults(t *testing.T) {
 	}
 }
 
+func TestDomesticFailedFamilyCannotBorrowANegativeOrPositiveAnswer(t *testing.T) {
+	for _, failed := range []uint16{dns.TypeA, dns.TypeAAAA} {
+		for _, positive := range []bool{false, true} {
+			addr := responder(t, func(m *dns.Msg) {
+				q := m.Question[0]
+				h := dns.RR_Header{Name: q.Name, Rrtype: q.Qtype, Class: q.Qclass, Ttl: 60}
+				switch {
+				case q.Qtype == failed:
+					m.Rcode = dns.RcodeServerFailure
+				case !positive:
+					m.Rcode = dns.RcodeSuccess
+				case q.Qtype == dns.TypeA:
+					m.Answer = []dns.RR{&dns.A{Hdr: h, A: net.ParseIP("192.0.2.3")}}
+				default:
+					m.Answer = []dns.RR{&dns.AAAA{Hdr: h, AAAA: net.ParseIP("2001:db8::3")}}
+				}
+			})
+			s := newTestServer(t, addr.String())
+			if m := query(t, s, failed); m.Rcode != dns.RcodeServerFailure || len(m.Answer) != 0 {
+				t.Fatalf("%s upstream failure returned as a valid answer: %v", dns.TypeToString[failed], m)
+			}
+			other := uint16(dns.TypeAAAA)
+			if failed == other {
+				other = dns.TypeA
+			}
+			if m := query(t, s, other); m.Rcode != dns.RcodeSuccess || (len(m.Answer) != 0) != positive {
+				t.Fatalf("lost valid %s result: %v", dns.TypeToString[other], m)
+			}
+		}
+	}
+}
+
+func TestJointDenialsPreservePerFamilySOAAndRespectShorterTTL(t *testing.T) {
+	for _, lifetime := range []uint32{0, 2} {
+		var calls atomic.Int32
+		addr := responder(t, func(m *dns.Msg) {
+			calls.Add(1)
+			q := m.Question[0]
+			ttl := uint32(60)
+			if q.Qtype == dns.TypeAAAA {
+				ttl = lifetime
+			}
+			m.Ns = []dns.RR{&dns.SOA{
+				Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeSOA, Class: q.Qclass, Ttl: 60},
+				Ns:  "ns.example.test.", Mbox: "mail.example.test.", Serial: uint32(q.Qtype), Minttl: ttl,
+			}}
+		})
+		s := newTestServer(t, addr.String())
+		for _, typ := range []uint16{dns.TypeA, dns.TypeAAAA} {
+			m := query(t, s, typ)
+			if len(m.Ns) != 1 || m.Ns[0].(*dns.SOA).Serial != uint32(typ) || m.Ns[0].Header().Ttl > lifetime {
+				t.Fatalf("wrong denial for %s: %v", dns.TypeToString[typ], m)
+			}
+		}
+		if (lifetime == 0 && calls.Load() != 4) || (lifetime != 0 && calls.Load() != 2) {
+			t.Fatalf("unexpected reuse of joint denial with TTL %d (%d calls)", lifetime, calls.Load())
+		}
+	}
+}
+
 func TestForeignDoesNotCacheFailuresAndRebindsQuestion(t *testing.T) {
 	var calls atomic.Int32
 	addr := responder(t, func(m *dns.Msg) {

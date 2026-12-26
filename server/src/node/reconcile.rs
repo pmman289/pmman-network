@@ -21,29 +21,6 @@ pub(super) fn reconcile(
     let mut config = live_config.clone();
     config.command_deadline = Some(deadline);
     let mut peers = state.peers.write().expect("node peer registry poisoned");
-    if heartbeat.route_table != config.route_table {
-        let mut failed = false;
-        for peer in peers.values().chain(pending_cleanup.values()) {
-            if remove_routes(&config, peer).is_err() {
-                failed = true;
-            }
-        }
-        if failed {
-            report.route_table = config.route_table.clone();
-            for desired in heartbeat.active {
-                report.errors.push(SyncError {
-                    device_id: desired.device_id,
-                    public_key: desired.public_key,
-                    config_version: desired.config_version,
-                    error: "old return-route cleanup failed".into(),
-                });
-            }
-            return report;
-        }
-        config.route_table = heartbeat.route_table;
-        live_config.route_table = config.route_table.clone();
-    }
-    report.route_table = config.route_table.clone();
     let desired_keys: HashSet<_> = heartbeat
         .active
         .iter()
@@ -121,6 +98,20 @@ pub(super) fn reconcile(
             Err(error) => cleanup_error = Some(error),
         }
     }
+    // Revocation always runs against the old table first. A failed table
+    // migration must neither skip stale keys nor enable the new forward list.
+    if heartbeat.route_table != config.route_table && cleanup_error.is_none() {
+        for peer in peers.values() {
+            if remove_routes(&config, peer).is_err() {
+                cleanup_error = Some("old return-route cleanup failed".into());
+            }
+        }
+        if cleanup_error.is_none() {
+            config.route_table = heartbeat.route_table;
+            live_config.route_table = config.route_table.clone();
+        }
+    }
+    report.route_table = config.route_table.clone();
     // Read at most one routing and one rule dump per family. When the
     // kernel differs, install the exact new generation and repair drift.
     let inventory = (!installed.is_empty()).then(|| ReturnInventory::read(&config));
@@ -169,16 +160,34 @@ pub(super) fn reconcile(
             }),
         }
     }
+    let peers_clean = cleanup_error.is_none() && pending_cleanup.is_empty();
     let forwards_clean = reconcile_port_forwards(
         &config,
-        &desired_port_forwards,
+        if peers_clean {
+            &desired_port_forwards
+        } else {
+            &[]
+        },
         heartbeat.port_forward_snat_ipv4.as_deref(),
         &mut report,
     );
+    if !peers_clean {
+        report
+            .port_forward_errors
+            .extend(
+                desired_port_forwards
+                    .into_iter()
+                    .map(|forward| PortForwardSyncError {
+                        forward_id: forward.forward_id,
+                        config_version: forward.config_version,
+                        error: "node gateway cleanup incomplete".into(),
+                    }),
+            );
+    }
     if forwards_clean {
         report.released_forward_ids = revoked_forward_ids.into_iter().collect();
     }
-    report.cleanup_ok = cleanup_error.is_none() && pending_cleanup.is_empty() && forwards_clean;
+    report.cleanup_ok = peers_clean && forwards_clean;
     report
 }
 
@@ -195,7 +204,7 @@ pub(super) fn accept_heartbeat(
 pub(super) fn accept_heartbeat_at(
     state: &NodeState,
     relay: &RwLock<RelayRegistry>,
-    heartbeat: NodeHeartbeatResponse,
+    mut heartbeat: NodeHeartbeatResponse,
     received: Instant,
 ) {
     if received.elapsed() >= MASTER_AUTH_LEASE {
@@ -262,22 +271,33 @@ pub(super) fn accept_heartbeat_at(
             *previous = sync_error.clone();
         }
     }
-    let dns_peers: Vec<_> = heartbeat
-        .active
-        .iter()
-        .filter(|_| sync_error.is_some())
-        .map(|peer| SyncError {
-            device_id: peer.device_id,
-            public_key: peer.public_key.clone(),
-            config_version: peer.config_version,
-            error: sync_error.clone().unwrap_or_default(),
-        })
-        .collect();
+    let relay_peers = std::mem::take(&mut heartbeat.relay_peers);
+    let mut rejected = NodeHeartbeatRequest::default();
+    if let Some(error) = &sync_error {
+        // Do not install a peer and merely erase its acknowledgement. Withdraw
+        // the old authorization, then retry from the next complete snapshot.
+        rejected
+            .errors
+            .extend(heartbeat.active.drain(..).map(|peer| SyncError {
+                device_id: peer.device_id,
+                public_key: peer.public_key,
+                config_version: peer.config_version,
+                error: error.clone(),
+            }));
+        rejected
+            .port_forward_errors
+            .extend(
+                heartbeat
+                    .port_forwards
+                    .drain(..)
+                    .map(|forward| PortForwardSyncError {
+                        forward_id: forward.forward_id,
+                        config_version: forward.config_version,
+                        error: "node gateway configuration failed".into(),
+                    }),
+            );
+    }
     authorization.last_heartbeat = Some(received);
-    relay
-        .write()
-        .expect("relay registry poisoned")
-        .update(heartbeat.relay_peers.clone());
     authorization.report = reconcile(
         state,
         heartbeat,
@@ -285,8 +305,67 @@ pub(super) fn accept_heartbeat_at(
         received + MASTER_AUTH_LEASE,
     );
     if sync_error.is_some() {
-        authorization.report.applied.clear();
-        authorization.report.errors.extend(dns_peers);
+        authorization.report.cleanup_ok = false;
+        authorization.report.errors.extend(rejected.errors);
+        authorization
+            .report
+            .port_forward_errors
+            .extend(rejected.port_forward_errors);
+    }
+    let deadline = received + MASTER_AUTH_LEASE;
+    if authorization.report.cleanup_ok && Instant::now() < deadline {
+        config.command_deadline = Some(deadline);
+        if let Err(e) = set_gateway_up(&config, true) {
+            authorization.report.cleanup_ok = false;
+            eprintln!("authorized node interface recovery failed: {e}");
+        }
+    }
+    // Only grant relay service after successful, in-time reconciliation.
+    // An already UP link must be actively fenced on *every* incomplete
+    // cleanup, including when fresh heartbeats keep arriving indefinitely.
+    if authorization.report.cleanup_ok && Instant::now() < deadline {
+        relay
+            .write()
+            .expect("relay registry poisoned")
+            .update(relay_peers);
+    } else {
+        relay
+            .write()
+            .expect("relay registry poisoned")
+            .update(Vec::new());
+        let report = &mut authorization.report;
+        report.cleanup_ok = false;
+        report.released_forward_ids.clear();
+        report
+            .errors
+            .extend(report.applied.drain(..).map(|peer| SyncError {
+                device_id: peer.device_id,
+                public_key: peer.public_key,
+                config_version: peer.config_version,
+                error: "node gateway quarantined".into(),
+            }));
+        report
+            .port_forward_errors
+            .extend(
+                report
+                    .applied_port_forwards
+                    .drain(..)
+                    .map(|forward| PortForwardSyncError {
+                        forward_id: forward.forward_id,
+                        config_version: forward.config_version,
+                        error: "node gateway quarantined".into(),
+                    }),
+            );
+        let config = state.config.read().expect("node config poisoned");
+        quarantine(&config);
+    }
+    // A large stderr must not make the master's next heartbeat reject every
+    // retry. The master enforces a 4096-byte ceiling on individual errors.
+    for message in authorization.report.errors.iter_mut().map(|e| &mut e.error) {
+        message.truncate(message.floor_char_boundary(4096));
+    }
+    for error in &mut authorization.report.port_forward_errors {
+        error.error.truncate(error.error.floor_char_boundary(4096));
     }
     if !authorization.report.errors.is_empty() {
         let detail = authorization
@@ -301,44 +380,17 @@ pub(super) fn accept_heartbeat_at(
             authorization.pending_cleanup.len()
         );
     }
-    if received.elapsed() >= MASTER_AUTH_LEASE {
-        let config = state.config.read().expect("node config poisoned");
-        let _ = set_gateway_up(&config, false);
-        relay
-            .write()
-            .expect("relay registry poisoned")
-            .update(Vec::new());
-        authorization.report.applied.clear();
-        authorization.report.cleanup_ok = false;
-        return;
+}
+
+fn quarantine(config: &NodeConfig) -> bool {
+    let down = set_gateway_up(config, false).is_ok();
+    if !down {
+        eprintln!("node interface quarantine failed");
     }
-    // Reconcile while down first: never briefly expose stale keys on recovery.
-    // Always restore after a fresh snapshot, including a process restart while
-    // the dedicated interface was quarantined by the previous process.
-    if authorization.report.cleanup_ok {
-        let mut config = state.config.read().expect("node config poisoned").clone();
-        config.command_deadline = Some(received + MASTER_AUTH_LEASE);
-        match set_gateway_up(&config, true) {
-            Ok(()) => {}
-            Err(_) => {
-                authorization.report.cleanup_ok = false;
-                authorization.report.applied.clear();
-                eprintln!("authorized node interface recovery failed; retrying on heartbeat");
-            }
-        }
-    }
-    // The final link-up command shares the same deadline too. If it completed
-    // at the boundary, fence it back down before releasing the mutation gate.
-    if received.elapsed() >= MASTER_AUTH_LEASE {
-        let config = state.config.read().expect("node config poisoned");
-        let _ = set_gateway_up(&config, false);
-        relay
-            .write()
-            .expect("relay registry poisoned")
-            .update(Vec::new());
-        authorization.report.applied.clear();
-        authorization.report.cleanup_ok = false;
-    }
+    // An ingress node can forward to a client attached to a *different*
+    // node. Taking the local WireGuard link down does not fence that DNAT.
+    stop_new_forwards(config);
+    down
 }
 
 pub(super) fn expire_authorization(state: &NodeState, relay: &RwLock<RelayRegistry>, now: Instant) {
@@ -365,10 +417,7 @@ pub(super) fn expire_authorization(state: &NodeState, relay: &RwLock<RelayRegist
     // Stop traffic before potentially slow per-peer cleanup. This affects only
     // this node's dedicated interface, never host/default routes or other VPNs.
     let config = state.config.read().expect("node config poisoned");
-    let down = set_gateway_up(&config, false).is_ok();
-    if !down {
-        eprintln!("expired authorization: node interface quarantine failed");
-    }
+    let down = quarantine(&config);
     drop(config);
     // Also scan the dedicated kernel interface: after a restart memory is empty,
     // but old WireGuard peers can remain. Keep failed removals for the next tick.

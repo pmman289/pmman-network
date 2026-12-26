@@ -10,12 +10,29 @@ import (
 	"github.com/miekg/dns"
 )
 
-// Answer carries a whole response for unmodified queries, or the preferred
-// address family for a domestic lookup. Partial results are never cached.
+// Answer carries one ordinary response or a joint domestic result. When both
+// families have no address keep the AAAA denial separately; its SOA and proof
+// of nonexistence need not be the same as those of the A response.
 type Answer struct {
-	Message *dns.Msg
-	Family  uint16
-	Partial bool
+	Message      *dns.Msg
+	NegativeAAAA *dns.Msg
+	Family       uint16
+	Partial      bool
+}
+
+func (a Answer) clone() Answer {
+	a.Message = a.Message.Copy()
+	if a.NegativeAAAA != nil {
+		a.NegativeAAAA = a.NegativeAAAA.Copy()
+	}
+	return a
+}
+
+func (a Answer) LimitTTL(ttl uint32) {
+	LimitTTL(a.Message, ttl)
+	if a.NegativeAAAA != nil {
+		LimitTTL(a.NegativeAAAA, ttl)
+	}
 }
 
 type item struct {
@@ -50,9 +67,8 @@ func (c *Cache) Get(key string) (Answer, bool) {
 		return Answer{}, false
 	}
 	c.order.MoveToFront(e)
-	result := v.result
-	result.Message = result.Message.Copy()
-	LimitTTL(result.Message, uint32((remaining+time.Second-1)/time.Second))
+	result := v.result.clone()
+	result.LimitTTL(uint32((remaining + time.Second - 1) / time.Second))
 	return result, true
 }
 
@@ -60,7 +76,7 @@ func (c *Cache) Put(key string, result Answer, ttl uint32) {
 	if c.max <= 0 || result.Message == nil || result.Partial || ttl == 0 {
 		return
 	}
-	result.Message = result.Message.Copy()
+	result = result.clone()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e := c.entries[key]; e != nil {

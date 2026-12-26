@@ -90,3 +90,97 @@ pub(super) fn cleanup_gateway(state: &AppState, keys: Vec<String>) -> StatusCode
     }
     result
 }
+
+/// A legacy forwarding rule may outlive its entire device document. While
+/// waiting for its entrance node to acknowledge removal, quarantine the
+/// target independently of the ordinary address-lease ledger.
+pub(super) type OrphanTargets = HashMap<String, (String, IpAddr)>;
+
+pub(super) fn confirm_orphans(state: &AppState, node: &str, released: &[String]) {
+    if released.is_empty() {
+        return;
+    }
+    let mut targets = state
+        .orphan_targets
+        .write()
+        .expect("orphan targets poisoned");
+    for id in released {
+        if targets.get(id).is_some_and(|(owner, _)| owner == node) {
+            targets.remove(id);
+        }
+    }
+}
+
+/// No peer remains authorized across a master restart. Matched device
+/// leases get a reconnect grace period. Unowned targets must wait for a
+/// release ACK and can never reappear in the desired snapshot.
+pub(super) fn recover(
+    database: &db::PgStore,
+    state: &AppState,
+    devices: &HashMap<Uuid, Device>,
+    persist: bool,
+) -> Result<(), String> {
+    let users = state.users.read().expect("user registry poisoned");
+    let owners=devices.values().filter(|d|d.status!="released" &&
+        users.get(&d.username).is_some_and(|user|user.enabled && user.user_id==d.user_id))
+        .map(|d|serde_json::json!({"device_id":d.device_id,"user_id":d.user_id,"ipv4":d.ipv4,"ipv6":d.ipv6})).collect::<Vec<_>>();
+    drop(users);
+    let owners = serde_json::to_string(&owners).map_err(|_| "设备归属编码失败")?;
+    let documents = persist
+        .then(|| serde_json::to_string(devices))
+        .transpose()
+        .map_err(|_| "设备记录编码失败")?;
+    let releasing = database.on_transaction(move |tx| {
+        if let Some(payload) = documents {
+            db::PgStore::put_document_in(tx, "devices", &payload)?;
+        }
+        tx.execute(
+            "WITH owners AS MATERIALIZED (
+                SELECT * FROM jsonb_to_recordset($1::text::jsonb)
+                    AS owner(device_id uuid,user_id text,ipv4 text,ipv6 text)
+             )
+             UPDATE port_forward_allocations a SET state='releasing',updated_at=CURRENT_TIMESTAMP,
+                expires_at=NULL,error_message='设备或地址归属已失效'
+             WHERE a.state IN ('pending','applying','active','error')
+                AND NOT EXISTS (SELECT 1 FROM owners o WHERE o.device_id=a.device_id
+                    AND o.user_id=a.user_id AND a.target_address IN (o.ipv4,o.ipv6))",
+            &[&owners],
+        )
+        .map_err(|_| "撤销失去设备归属的转发失败")?;
+        let expires = Utc::now() + Duration::seconds(port_forward::GRACE_SECONDS);
+        tx.execute(
+            "UPDATE port_forward_allocations SET state='error',updated_at=CURRENT_TIMESTAMP,
+                expires_at=$1,error_message='客户端已断开，等待重连恢复'
+             WHERE state IN ('pending','applying','active')",
+            &[&expires],
+        )
+        .map_err(|_| "暂停待重新连接的转发失败")?;
+        tx.query(
+            "SELECT forward_id,node_id,device_id,user_id,target_address
+            FROM port_forward_allocations WHERE state='releasing'",
+            &[],
+        )
+        .map_err(|_| "读取待清理转发地址失败".into())
+    })?;
+    let mut targets = HashMap::new();
+    for row in releasing {
+        let device_id: Uuid = row.get(2);
+        let target: IpAddr = row
+            .get::<_, &str>(4)
+            .parse()
+            .map_err(|_| "旧转发目标地址无效")?;
+        if devices.get(&device_id).is_some_and(|d| {
+            d.status != "released"
+                && d.user_id == row.get::<_, &str>(3)
+                && (d.ipv4.parse().ok() == Some(target) || d.ipv6.parse().ok() == Some(target))
+        }) {
+            continue;
+        }
+        targets.insert(row.get(0), (row.get(1), target));
+    }
+    *state
+        .orphan_targets
+        .write()
+        .expect("orphan targets poisoned") = targets;
+    Ok(())
+}

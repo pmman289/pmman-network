@@ -2,8 +2,11 @@
 //! transaction-scoped advisory lock before any HTTP handler can run.
 use postgres::{Client, Config, NoTls, Transaction};
 use std::{
-    sync::{mpsc, Arc, Mutex},
-    time::{Duration, Instant},
+    sync::{
+        atomic::{AtomicU8, Ordering::AcqRel, Ordering::Acquire},
+        mpsc, Arc, Mutex,
+    },
+    time::Duration,
 };
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -89,23 +92,48 @@ impl Workers {
         T: Send + 'static,
         F: FnOnce(&mut Option<Client>) -> Result<T, String> + Send + 'static,
     {
+        self.run_with_timeout(QUEUE_WAIT, operation)
+    }
+
+    fn run_with_timeout<T, F>(&self, deadline: Duration, operation: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Option<Client>) -> Result<T, String> + Send + 'static,
+    {
+        const QUEUED: u8 = 0;
+        const STARTED: u8 = 1;
+        const CANCELLED: u8 = 2;
         let (reply, result) = mpsc::sync_channel(1);
-        let enqueued = Instant::now();
+        let phase = Arc::new(AtomicU8::new(QUEUED));
+        let worker = phase.clone();
         self.0
             .try_send(Box::new(move |client| {
-                let value = if enqueued.elapsed() >= QUEUE_WAIT {
-                    Err("数据库队列等待超时".to_owned())
-                } else {
-                    operation(client)
-                };
-                // A cancelled HTTP request may no longer need a response.
-                drop(reply.send(value));
+                if worker
+                    .compare_exchange(QUEUED, STARTED, AcqRel, Acquire)
+                    .is_err()
+                {
+                    return;
+                }
+                drop(reply.send(operation(client)));
             }))
             .map_err(|_| "数据库暂时繁忙，请稍后重试")?;
         let wait = || {
-            result
-                .recv()
-                .map_err(|_| "PostgreSQL 工作线程异常退出".to_string())?
+            let lost = "PostgreSQL 工作线程异常退出";
+            match result.recv_timeout(deadline) {
+                Ok(outcome) => outcome,
+                Err(mpsc::RecvTimeoutError::Disconnected) => Err(lost.into()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if phase
+                        .compare_exchange(QUEUED, CANCELLED, AcqRel, Acquire)
+                        .is_ok()
+                    {
+                        return Err("数据库队列等待超时".into());
+                    }
+                    // The worker owns the operation. Wait for the actual
+                    // result, since its transaction may already be committing.
+                    result.recv().map_err(|_| lost.to_owned())?
+                }
+            }
         };
         if tokio::runtime::Handle::try_current()
             .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
@@ -139,6 +167,9 @@ impl PgStore {
         let mut config: Config = url.parse().map_err(|_| "PostgreSQL 连接配置无效")?;
         config
             .connect_timeout(Duration::from_secs(3))
+            .keepalives_idle(Duration::from_secs(10))
+            .keepalives_interval(Duration::from_secs(3))
+            .keepalives_retries(3)
             .tcp_user_timeout(Duration::from_secs(10))
             .application_name("pmman-control-plane");
         let size = match std::env::var("PMMAN_DATABASE_WORKERS") {
@@ -389,5 +420,39 @@ mod tests {
             Ok(())
         })
         .is_ok());
+    }
+
+    #[test]
+    fn a_queue_deadline_cancels_only_work_that_has_not_started() {
+        use std::{
+            sync::{
+                atomic::{AtomicBool, Ordering},
+                mpsc, Arc,
+            },
+            time::Duration,
+        };
+        let pool = Workers::new(1).unwrap();
+        let busy = pool.clone();
+        let (started, active) = mpsc::channel();
+        let (go, finish) = mpsc::channel();
+        let t = std::thread::spawn(move || {
+            busy.run_with_timeout(Duration::from_millis(200), move |_| {
+                started.send(()).unwrap();
+                finish.recv_timeout(Duration::from_secs(3)).unwrap();
+                Ok(7)
+            })
+        });
+        active.recv_timeout(Duration::from_secs(2)).unwrap();
+        let executed = Arc::new(AtomicBool::new(false));
+        let check = executed.clone();
+        let queued = pool.run_with_timeout(Duration::from_millis(250), move |_| {
+            check.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(queued.unwrap_err().contains("等待超时"));
+        go.send(()).unwrap();
+        assert_eq!(t.join().unwrap().unwrap(), 7);
+        pool.run(|_| Ok(())).unwrap();
+        assert!(!executed.load(Ordering::SeqCst));
     }
 }
