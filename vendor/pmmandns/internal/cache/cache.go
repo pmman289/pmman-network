@@ -1,79 +1,113 @@
+// Package cache stores immutable DNS responses. The least recently used key
+// is evicted at capacity. One domestic entry contains the joint A/AAAA choice.
 package cache
 
 import (
-	"github.com/miekg/dns"
+	"container/list"
 	"sync"
 	"time"
+
+	"github.com/miekg/dns"
 )
 
-type DomesticEntry struct {
-	// A/AAAA contain terminal address records used to choose the preferred
-	// address family. The Answer fields preserve CNAME chains for the selected
-	// family so clients receive a complete DNS answer.
-	A, AAAA    []dns.RR
-	AAnswer    []dns.RR
-	AAAAAnswer []dns.RR
-	RCode      int
-	ExpireAt   time.Time
+// Answer carries a whole response for unmodified queries, or the preferred
+// address family for a domestic lookup. Partial results are never cached.
+type Answer struct {
+	Message *dns.Msg
+	Family  uint16
+	Partial bool
 }
+
+type item struct {
+	key     string
+	result  Answer
+	expires time.Time
+}
+
 type Cache struct {
-	mu       sync.Mutex
-	domestic map[string]DomesticEntry
-	foreign  map[string]*dns.Msg
-	max      int
+	mu      sync.Mutex
+	entries map[string]*list.Element
+	order   list.List
+	max     int
+	now     func() time.Time
 }
 
 func New(max int) *Cache {
-	return &Cache{domestic: map[string]DomesticEntry{}, foreign: map[string]*dns.Msg{}, max: max}
+	return &Cache{entries: make(map[string]*list.Element), max: max, now: time.Now}
 }
-func (c *Cache) GetDomestic(k string) (DomesticEntry, bool) {
+
+func (c *Cache) Get(key string) (Answer, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	v, ok := c.domestic[k]
-	if !ok || time.Now().After(v.ExpireAt) {
-		delete(c.domestic, k)
-		return DomesticEntry{}, false
+	e := c.entries[key]
+	if e == nil {
+		return Answer{}, false
 	}
-	return cloneDomestic(v), true
+	v := e.Value.(item)
+	remaining := v.expires.Sub(c.now())
+	if remaining <= 0 {
+		c.remove(e)
+		return Answer{}, false
+	}
+	c.order.MoveToFront(e)
+	result := v.result
+	result.Message = result.Message.Copy()
+	LimitTTL(result.Message, uint32((remaining+time.Second-1)/time.Second))
+	return result, true
 }
-func (c *Cache) PutDomestic(k string, v DomesticEntry) {
+
+func (c *Cache) Put(key string, result Answer, ttl uint32) {
+	if c.max <= 0 || result.Message == nil || result.Partial || ttl == 0 {
+		return
+	}
+	result.Message = result.Message.Copy()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.domestic) >= c.max {
-		for x := range c.domestic {
-			delete(c.domestic, x)
-			break
+	if e := c.entries[key]; e != nil {
+		c.remove(e)
+	} else if c.order.Len() >= c.max {
+		c.remove(c.order.Back())
+	}
+	c.entries[key] = c.order.PushFront(item{key, result, c.now().Add(time.Duration(ttl) * time.Second)})
+}
+
+func (c *Cache) remove(e *list.Element) {
+	delete(c.entries, e.Value.(item).key)
+	c.order.Remove(e)
+}
+
+// TTL applies the minimum lifetime of all replayed records, including CNAME
+// chains. An OPT header carries EDNS flags in the TTL field. Never age it.
+func TTL(m *dns.Msg, maxTTL, negativeTTL uint32) uint32 {
+	if m == nil || m.Truncated || m.IsTsig() != nil ||
+		(m.Rcode != dns.RcodeSuccess && m.Rcode != dns.RcodeNameError) {
+		return 0
+	}
+	negative := len(m.Answer) == 0 || m.Rcode == dns.RcodeNameError
+	ttl := maxTTL
+	if negative {
+		ttl = min(ttl, negativeTTL)
+	}
+	for _, records := range [][]dns.RR{m.Answer, m.Ns, m.Extra} {
+		for _, rr := range records {
+			if rr.Header().Rrtype == dns.TypeOPT {
+				continue
+			}
+			ttl = min(ttl, rr.Header().Ttl)
+			if soa, ok := rr.(*dns.SOA); ok && negative {
+				ttl = min(ttl, soa.Minttl)
+			}
 		}
 	}
-	c.domestic[k] = cloneDomestic(v)
+	return ttl
 }
-func (c *Cache) GetForeign(k string) (*dns.Msg, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	v, ok := c.foreign[k]
-	if !ok {
-		return nil, false
-	}
-	return v.Copy(), true
-}
-func (c *Cache) PutForeign(k string, v *dns.Msg) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(c.foreign) >= c.max {
-		for x := range c.foreign {
-			delete(c.foreign, x)
-			break
+
+func LimitTTL(m *dns.Msg, ttl uint32) {
+	for _, records := range [][]dns.RR{m.Answer, m.Ns, m.Extra} {
+		for _, rr := range records {
+			if h := rr.Header(); h.Rrtype != dns.TypeOPT && h.Ttl > ttl {
+				h.Ttl = ttl
+			}
 		}
-	}
-	c.foreign[k] = v.Copy()
-}
-func cloneDomestic(v DomesticEntry) DomesticEntry {
-	return DomesticEntry{
-		A:          append([]dns.RR(nil), v.A...),
-		AAAA:       append([]dns.RR(nil), v.AAAA...),
-		AAnswer:    append([]dns.RR(nil), v.AAnswer...),
-		AAAAAnswer: append([]dns.RR(nil), v.AAAAAnswer...),
-		RCode:      v.RCode,
-		ExpireAt:   v.ExpireAt,
 	}
 }

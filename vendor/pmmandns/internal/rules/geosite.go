@@ -2,24 +2,42 @@ package rules
 
 import (
 	"fmt"
+	"io"
 	"os"
+	"regexp"
 	"strings"
 
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
-// loadGeosite reads the GeoSiteList protobuf used by v2ray/Xray geosite.dat
-// without importing the full v2ray core package. Only the domain types useful
-// for DNS classification are indexed: RootDomain and Full. Regex and keyword
-// entries are deliberately ignored because they cannot be represented safely
-// by the suffix trie.
+const maxGeositeSize = 32 << 20
+
+func categories(raw string) map[string]bool {
+	result := make(map[string]bool)
+	for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ';' || r == '\n' }) {
+		if name := strings.ToLower(strings.TrimSpace(part)); name != "" {
+			result[name] = true
+		}
+	}
+	return result
+}
+
+// Only compile the selected GeoSite categories. Avoid copying each unrelated
+// domain: slices into the file are retained only while parsing its entry.
 func loadGeosite(path, domesticName, foreignName string, domestic, foreign *domainTrie) error {
-	b, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return err
 	}
-	wantDomestic := strings.EqualFold(domesticName, "")
-	wantForeign := strings.EqualFold(foreignName, "")
+	defer file.Close()
+	b, err := io.ReadAll(io.LimitReader(file, maxGeositeSize+1))
+	if err != nil {
+		return err
+	}
+	if len(b) == 0 || len(b) > maxGeositeSize {
+		return fmt.Errorf("invalid geosite size")
+	}
+	wantDomestic, wantForeign := categories(domesticName), categories(foreignName)
 	for len(b) > 0 {
 		num, typ, n := protowire.ConsumeTag(b)
 		if n < 0 {
@@ -31,7 +49,7 @@ func loadGeosite(path, domesticName, foreignName string, domestic, foreign *doma
 			if used < 0 {
 				return fmt.Errorf("geosite: invalid site entry: %v", protowire.ParseError(used))
 			}
-			if err := loadGeoSiteEntry(entry, domesticName, foreignName, domestic, foreign, &wantDomestic, &wantForeign); err != nil {
+			if err := loadGeoSiteEntry(entry, domestic, foreign, wantDomestic, wantForeign); err != nil {
 				return err
 			}
 			b = b[used:]
@@ -46,7 +64,7 @@ func loadGeosite(path, domesticName, foreignName string, domestic, foreign *doma
 	return nil
 }
 
-func loadGeoSiteEntry(b []byte, domesticName, foreignName string, domestic, foreign *domainTrie, wantDomestic, wantForeign *bool) error {
+func loadGeoSiteEntry(b []byte, domestic, foreign *domainTrie, wantDomestic, wantForeign map[string]bool) error {
 	var name string
 	var domains [][]byte
 	for len(b) > 0 {
@@ -68,7 +86,7 @@ func loadGeoSiteEntry(b []byte, domesticName, foreignName string, domestic, fore
 			if used < 0 {
 				return fmt.Errorf("geosite: invalid domain: %v", protowire.ParseError(used))
 			}
-			domains = append(domains, append([]byte(nil), v...))
+			domains = append(domains, v)
 			b = b[used:]
 		default:
 			used := protowire.ConsumeFieldValue(num, typ, b)
@@ -79,8 +97,8 @@ func loadGeoSiteEntry(b []byte, domesticName, foreignName string, domestic, fore
 		}
 	}
 
-	toDomestic := strings.EqualFold(name, domesticName) || (*wantDomestic && name == "")
-	toForeign := strings.EqualFold(name, foreignName) || (*wantForeign && name == "")
+	toDomestic := wantDomestic[strings.ToLower(name)]
+	toForeign := wantForeign[strings.ToLower(name)]
 	if !toDomestic && !toForeign {
 		return nil
 	}
@@ -92,15 +110,29 @@ func loadGeoSiteEntry(b []byte, domesticName, foreignName string, domestic, fore
 		if !ok {
 			continue
 		}
-		value, err = normalize(value)
-		if err != nil {
-			continue
-		}
-		if toDomestic {
-			domestic.add(value, typ == 2, typ == 3)
-		}
-		if toForeign {
-			foreign.add(value, typ == 2, typ == 3)
+		for _, dst := range []*domainTrie{domestic, foreign} {
+			if (dst == domestic && !toDomestic) || (dst == foreign && !toForeign) {
+				continue
+			}
+			switch typ {
+			case 0:
+				word := strings.ToLower(strings.Trim(strings.TrimSpace(value), "."))
+				if word != "" {
+					dst.keywords = append(dst.keywords, word)
+				}
+			case 1:
+				re, err := regexp.Compile(value)
+				if err != nil {
+					return fmt.Errorf("invalid geosite regular expression in category %q", name)
+				}
+				dst.patterns = append(dst.patterns, re)
+			case 2, 3:
+				if domain, err := normalize(value); err == nil {
+					dst.add(domain, typ == 2, typ == 3)
+				}
+			default:
+				return fmt.Errorf("unsupported geosite rule type %d", typ)
+			}
 		}
 	}
 	return nil

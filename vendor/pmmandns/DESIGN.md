@@ -2,7 +2,7 @@
 
 ## 1. 背景与目标
 
-`pmmandns` 是运行在 OpenWrt ARM 设备上的轻量 DNS 代理。网络出口和策略路由由 OpenWrt 负责，本程序只负责 DNS 请求接收、域名分类、上游选择、响应裁剪和缓存。
+`pmmandns` 是供 Linux WireGuard 节点和 OpenWrt 使用的轻量 DNS 代理。网络出口和策略路由由调用方负责，本程序只负责 DNS 请求接收、域名分类、上游选择、响应裁剪和缓存。
 
 目标：
 
@@ -41,10 +41,10 @@ V2Ray/Xray 等常见代理软件广泛使用，源数据和更新机制独立于
 - 去除域名末尾的根点 `.`。
 - 支持注释行和空行。
 - 支持 IDNA/Punycode；内部使用 ASCII 形式匹配。
-- 国内规则优先于国外规则，避免分类冲突。
+- 管理员显式规则优先于二进制分类。同层依次按精确、最长后缀、最长关键字、正则匹配，同等优先级取国内。
 
 主分类库推荐直接使用 V2Ray/Xray 生态的 `geosite.dat` 二进制文件；程序启动时只读取
-其中配置的 `cn` 和 `geolocation-!cn` 两个 GeoSite，并构建内存反向标签树。TXT 文件
+两组配置中的分类，支持逗号、分号或换行分隔的多个 GeoSite，并构建内存反向标签树。TXT 文件
 仅作为人工补充规则，适合放置 `domestic_extra.txt` 一类本地覆盖项。
 
 规则文件同时兼容普通的一行一个域名格式，以及 geosite 文本导出的以下格式：
@@ -56,7 +56,7 @@ full:host.example.com:@cn
 
 `domain:` 和普通域名会进入反向标签树并匹配子域名，`full:` 只匹配完整域名。
 `keyword:`、`regexp:` 和 `include:` 不会在查询路径中解释；应在规则生成阶段展开，
-或被安全跳过。这样查询只需从右向左遍历域名标签，不会扫描规则文件。
+或被安全跳过。二进制文件的关键字和正则规则则在装载时解析、预编译，只在精确和后缀规则均未命中时查询。
 
 `geoip.dat` 的用途不同：它描述 IP/CIDR 的地区归属，不能在 DNS 上游选择之前替代
 `geosite.dat`。如启用 GeoIP 校验，只能用于记录或检查解析结果，不应把“先问海外 DNS
@@ -112,11 +112,11 @@ OpenWrt 的 DHCP/DNS 配置负责把路由器地址下发给客户端。若需�
 8. 写入缓存并恢复请求 Transaction ID。
 9. 返回 UDP/TCP 响应。
 
-默认只处理每个请求中的第一个 Question；对于多 Question 请求返回 `FORMERR`，避免缓存键和响应裁剪语义不明确。
+只接受一条 Question。对于多 Question 请求返回 `FORMERR`，避免缓存键和响应裁剪语义不明确。
 
 ## 4. 技术选型
 
-- Go：建议使用当前稳定版本，构建时关闭 CGO。
+- Go 1.26，工具链版本由 go.mod 固定。发布构建关闭 CGO，竞态检测单独启用。
 - DNS 协议库：`github.com/miekg/dns`。
 - 配置：JSON，避免引入 TOML 解析依赖。
 - 日志：标准库 `log`，默认只输出启动、配置错误、上游故障和周期统计。
@@ -212,7 +212,7 @@ type Resolver interface {
 行为：
 
 - 按配置顺序尝试上游。
-- 每次请求使用独立超时。
+- 每次请求使用统一上下文截止时间。按剩余上游数分配剩余预算，防止首个超时占满时限。
 - UDP 响应 `TC=1` 时自动使用 TCP 重试同一上游。
 - 传输错误、格式错误和超时触发下一个上游。
 - 收到合法 DNS 响应但 RCODE 为 `NXDOMAIN`、`NOERROR` 等，不应无条件切换上游。
@@ -221,7 +221,7 @@ type Resolver interface {
 
 ### 6.3 缓存
 
-国外缓存键：
+普通上游缓存键（国内非地址记录同样原样转发）：
 
 ```text
 qname + qtype + qclass
@@ -233,20 +233,7 @@ qname + qtype + qclass
 domestic + qname + qclass
 ```
 
-缓存条目保存：
-
-```go
-type DomesticEntry struct {
-    A          []dns.RR       // terminal A records used for preference
-    AAAA       []dns.RR       // terminal AAAA records used for fallback
-    AAnswer    []dns.RR       // CNAME chain plus A records
-    AAAAAnswer []dns.RR       // CNAME chain plus AAAA records
-    RCode      int
-    ExpireAt   time.Time
-}
-```
-
-缓存响应前必须深拷贝 DNS 消息或 RR，禁止多个请求共享可变对象。返回前始终替换 Transaction ID，并按请求 QTYPE 重新生成 Answer。
+缓存条目保存完整答复、被选中的地址族和失效时间。递归、检查禁用、验证标志和简单 EDNS 也属于键。客户端特有的 cookie、子网等 EDNS 选项、本地域名及 DN42 跳过共享。相同安全键的并发未命中只触发一次上游查询。缓存写入与返回均深拷贝，答复恢复本次 ID 和 Question 的大小写。
 
 国内域名生成响应时必须保留上游选定地址族的 CNAME 链：有 A 时返回 `CNAME + A`，
 仅有 AAAA 时返回 `CNAME + AAAA`。不能只提取终端地址记录，否则 Android `netd`/
@@ -254,10 +241,10 @@ type DomesticEntry struct {
 
 TTL 规则：
 
-- 成功结果使用 A/AAAA 中的最小 TTL。
-- 结果没有 Answer 时使用 `negative_ttl`。
+- 成功结果取返回记录和 CNAME 的最短寿命。只有 AAAA 的联合结果同时受 A 负答寿命限制。
+- 负答遵守 negative_ttl 上限及 SOA 的 TTL 和 MINIMUM。失败、部分失败和零 TTL 不缓存。
 - TTL 不超过 `max_ttl`。
-- 过期条目惰性删除即可；缓存满时删除最旧或最少使用条目。
+- 过期条目惰性删除即可；容量为所有组共享的 LRU，命中时衰减 TTL，保留 OPT 标志。
 
 ### 6.4 DNS 服务端
 
@@ -390,3 +377,10 @@ logread | grep pmmandns
 未知域名：按国外域名处理。
 DNS 代理：不参与任何 IPv4/IPv6 路由决策。
 ```
+
+
+## 节点运行契约
+
+配置指定的网关必须能够同时绑定 UDP 与 TCP，任一失败即退出并释放全部监听。启动参数 -check 仅验证配置和分类。-ready-file 指定的文件在全部监听就绪后创建，正常退出时移除。节点应使用独占路径。收到 SIGINT 或 SIGTERM 后最多等待 6 秒。运行时每 5 分钟记录请求、命中、失败、过载、部分结果和写错误计数，不含域名或来源。
+
+运行 go mod verify、go vet ./...、go test ./...、CGO_ENABLED=1 go test -race ./...。基准使用 go test ./internal/cache -bench . -benchmem，对照时固定 CPU 和缓存容量。
