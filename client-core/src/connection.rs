@@ -6,19 +6,14 @@ use crate::{
     },
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ConnectionState {
+    #[default]
     Disconnected,
     Connecting,
     Connected,
     Disconnecting,
     CleanupPending,
-}
-
-impl Default for ConnectionState {
-    fn default() -> Self {
-        Self::Disconnected
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -205,13 +200,15 @@ impl<'a> ConnectionOrchestrator<'a> {
             return Ok(ConnectionState::Disconnected);
         }
         self.state = ConnectionState::Disconnecting;
-        let result = self.rollback(ctx);
-        if result.is_ok() {
-            self.state = ConnectionState::Disconnected;
-            Ok(self.state)
-        } else {
-            self.state = ConnectionState::CleanupPending;
-            Err(result.unwrap_err())
+        match self.rollback(ctx) {
+            Ok(()) => {
+                self.state = ConnectionState::Disconnected;
+                Ok(self.state)
+            }
+            Err(error) => {
+                self.state = ConnectionState::CleanupPending;
+                Err(error)
+            }
         }
     }
 

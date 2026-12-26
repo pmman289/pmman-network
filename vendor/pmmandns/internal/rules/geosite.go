@@ -12,14 +12,58 @@ import (
 
 const maxGeositeSize = 32 << 20
 
-func categories(raw string) map[string]bool {
-	result := make(map[string]bool)
+// A bare selector matches every rule in the category. An @ attribute
+// selects only domains with that protobuf attribute key, as on the master.
+type selectors map[string]map[string]bool
+
+func categories(raw string) selectors {
+	result := make(selectors)
 	for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ';' || r == '\n' }) {
-		if name := strings.ToLower(strings.TrimSpace(part)); name != "" {
-			result[name] = true
+		name, attr, qualified := strings.Cut(strings.ToLower(strings.TrimSpace(part)), "@")
+		if name == "" || (qualified && attr == "") {
+			continue
 		}
+		if result[name] == nil {
+			result[name] = make(map[string]bool)
+		}
+		result[name][attr] = true
 	}
 	return result
+}
+
+func accepts(keys map[string]bool, attrs []string) bool {
+	if keys[""] {
+		return true
+	}
+	for _, attr := range attrs {
+		if keys[strings.ToLower(attr)] {
+			return true
+		}
+	}
+	return false
+}
+
+func attributeKey(b []byte) (string, error) {
+	for len(b) > 0 {
+		num, wire, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return "", protowire.ParseError(n)
+		}
+		b = b[n:]
+		if num == 1 && wire == protowire.BytesType {
+			key, used := protowire.ConsumeString(b)
+			if used < 0 {
+				return "", protowire.ParseError(used)
+			}
+			return key, nil
+		}
+		n = protowire.ConsumeFieldValue(num, wire, b)
+		if n < 0 {
+			return "", protowire.ParseError(n)
+		}
+		b = b[n:]
+	}
+	return "", nil
 }
 
 // Only compile the selected GeoSite categories. Avoid copying each unrelated
@@ -64,7 +108,7 @@ func loadGeosite(path, domesticName, foreignName string, domestic, foreign *doma
 	return nil
 }
 
-func loadGeoSiteEntry(b []byte, domestic, foreign *domainTrie, wantDomestic, wantForeign map[string]bool) error {
+func loadGeoSiteEntry(b []byte, domestic, foreign *domainTrie, wantDomestic, wantForeign selectors) error {
 	var name string
 	var domains [][]byte
 	for len(b) > 0 {
@@ -99,19 +143,19 @@ func loadGeoSiteEntry(b []byte, domestic, foreign *domainTrie, wantDomestic, wan
 
 	toDomestic := wantDomestic[strings.ToLower(name)]
 	toForeign := wantForeign[strings.ToLower(name)]
-	if !toDomestic && !toForeign {
+	if toDomestic == nil && toForeign == nil {
 		return nil
 	}
 	for _, raw := range domains {
-		typ, value, ok, err := parseGeoSiteDomain(raw)
+		typ, value, attrs, err := parseGeoSiteDomain(raw)
 		if err != nil {
 			return err
 		}
-		if !ok {
+		if value == "" {
 			continue
 		}
 		for _, dst := range []*domainTrie{domestic, foreign} {
-			if (dst == domestic && !toDomestic) || (dst == foreign && !toForeign) {
+			if (dst == domestic && !accepts(toDomestic, attrs)) || (dst == foreign && !accepts(toForeign, attrs)) {
 				continue
 			}
 			switch typ {
@@ -138,36 +182,49 @@ func loadGeoSiteEntry(b []byte, domestic, foreign *domainTrie, wantDomestic, wan
 	return nil
 }
 
-func parseGeoSiteDomain(b []byte) (typ int, value string, ok bool, err error) {
+func parseGeoSiteDomain(b []byte) (typ int, value string, attrs []string, err error) {
 	var typeValue uint64
 	for len(b) > 0 {
 		num, wire, n := protowire.ConsumeTag(b)
 		if n < 0 {
-			return 0, "", false, protowire.ParseError(n)
+			return 0, "", nil, protowire.ParseError(n)
 		}
 		b = b[n:]
 		switch {
 		case num == 1 && wire == protowire.VarintType:
 			v, used := protowire.ConsumeVarint(b)
 			if used < 0 {
-				return 0, "", false, protowire.ParseError(used)
+				return 0, "", nil, protowire.ParseError(used)
 			}
 			typeValue = v
 			b = b[used:]
 		case num == 2 && wire == protowire.BytesType:
 			v, used := protowire.ConsumeBytes(b)
 			if used < 0 {
-				return 0, "", false, protowire.ParseError(used)
+				return 0, "", nil, protowire.ParseError(used)
 			}
 			value = string(v)
+			b = b[used:]
+		case num == 3 && wire == protowire.BytesType:
+			attr, used := protowire.ConsumeBytes(b)
+			if used < 0 {
+				return 0, "", nil, protowire.ParseError(used)
+			}
+			key, parseErr := attributeKey(attr)
+			if parseErr != nil {
+				return 0, "", nil, parseErr
+			}
+			if key != "" {
+				attrs = append(attrs, key)
+			}
 			b = b[used:]
 		default:
 			used := protowire.ConsumeFieldValue(num, wire, b)
 			if used < 0 {
-				return 0, "", false, protowire.ParseError(used)
+				return 0, "", nil, protowire.ParseError(used)
 			}
 			b = b[used:]
 		}
 	}
-	return int(typeValue), value, value != "", nil
+	return int(typeValue), value, attrs, nil
 }

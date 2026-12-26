@@ -85,9 +85,70 @@ pub fn validate_return_table(value: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Refresh grants on the existing node request. The body stays a bare
+/// array for older clients, including when the last entry has gone offline.
+pub const MODES_HEADER: &str = "x-pmman-traffic-modes";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TrafficGrants {
+    pub ipv4_global: bool,
+    pub ipv6_global: bool,
+    pub ipv4_split: bool,
+    pub ipv6_split: bool,
+}
+impl TrafficGrants {
+    pub fn to_header(self) -> String {
+        let mut fields = vec!["internal"];
+        for (enabled, name) in [
+            (self.ipv4_global, "ipv4_global"),
+            (self.ipv6_global, "ipv6_global"),
+            (self.ipv4_split, "ipv4_split"),
+            (self.ipv6_split, "ipv6_split"),
+        ] {
+            if enabled {
+                fields.push(name)
+            }
+        }
+        fields.join(",")
+    }
+
+    pub fn parse(value: &str) -> Result<Self, &'static str> {
+        let mut fields = value.split(',').map(str::trim);
+        if fields.next() != Some("internal") {
+            return Err("未知的主控授权格式");
+        }
+        let mut grants = Self::default();
+        for field in fields {
+            match field {
+                "ipv4_global" => grants.ipv4_global = true,
+                "ipv6_global" => grants.ipv6_global = true,
+                "ipv4_split" => grants.ipv4_split = true,
+                "ipv6_split" => grants.ipv6_split = true,
+                _ => return Err("主控返回的流量模式无效"),
+            }
+        }
+        Ok(grants)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn traffic_grants_round_trip_all_combinations() {
+        for n in 0..16 {
+            let grants = TrafficGrants {
+                ipv4_global: n & 1 != 0,
+                ipv6_global: n & 2 != 0,
+                ipv4_split: n & 4 != 0,
+                ipv6_split: n & 8 != 0,
+            };
+            assert_eq!(TrafficGrants::parse(&grants.to_header()), Ok(grants));
+        }
+        assert!(TrafficGrants::parse("global").is_err());
+        assert!(TrafficGrants::parse("internal,everything").is_err());
+    }
 
     #[test]
     fn reserved_return_tables_cannot_be_selected_indirectly() {

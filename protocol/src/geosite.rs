@@ -193,7 +193,7 @@ pub fn rules(data: &[u8], categories: &[&str]) -> Result<Vec<Rule>, String> {
         found.extend(selectors.iter().map(|selector| (*selector).clone()));
         for domain in site.domain {
             if !selectors.iter().any(|selector| {
-                selector.split_once('@').map_or(true, |(_, attr)| {
+                selector.split_once('@').is_none_or(|(_, attr)| {
                     domain
                         .attribute
                         .iter()

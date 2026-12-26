@@ -85,17 +85,24 @@ impl TrafficStats {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PortForwardQuota {
     pub enabled: bool,
     pub limit: u32,
     pub used: u32,
     pub available: u32,
+    /// Missing means unrestricted (also the shape sent by older masters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_target_ports: Option<Vec<u16>>,
 }
 
 pub const WINDOWS_PIPE_NAME: &str = r"\\.\pipe\pmman-network";
 pub const UNIX_SOCKET_PATH: &str = "/tmp/pmman-network.sock";
+/// Limits include the final LF. Split-route responses may carry tens of
+/// thousands of prefixes, so the two directions have different budgets.
+pub const IPC_MAX_REQUEST: usize = 64 * 1024;
+pub const IPC_MAX_RESPONSE: usize = 8 * 1024 * 1024;
 pub const UDP_PING_MAGIC: &[u8; 8] = b"PMMPING1";
 pub const UDP_PING_SIZE: usize = 24;
 
@@ -411,6 +418,8 @@ pub enum Action {
     Connect,
     CancelConnect,
     Disconnect,
+    /// Wait for local cleanup and outstanding revocations before stopping the sidecar.
+    PrepareExit,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -502,6 +511,15 @@ pub struct ClientSnapshot {
     pub state: String,
     #[serde(default)]
     pub connection_waiting_cleanup: bool,
+    /// Local cleanup failed and may be retried. This is different from a
+    /// pending enrollment waiting on the old node's cleanup confirmation.
+    #[serde(default)]
+    pub cleanup_pending: bool,
+    /// Connection outcomes are independent from transient command feedback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_warning: Option<String>,
     pub authenticated: bool,
     pub user_id: Option<String>,
     pub username: Option<String>,

@@ -2,8 +2,10 @@ package upstream
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -12,14 +14,28 @@ import (
 
 func listener(t *testing.T, handler dns.HandlerFunc) string {
 	t.Helper()
-	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	// TCP and UDP use separate ephemeral allocators. Keep both bound
+	// before publishing the address and retry only a bind collision.
+	var pc net.PacketConn
+	var ln net.Listener
+	var addr string
+	var err error
+	for range 12 {
+		ln, err = net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr = ln.Addr().String()
+		pc, err = net.ListenPacket("udp4", addr)
+		if err == nil {
+			break
+		}
+		ln.Close()
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatal(err)
+		}
 	}
-	addr := pc.LocalAddr().String()
-	ln, err := net.Listen("tcp4", addr)
 	if err != nil {
-		pc.Close()
 		t.Fatal(err)
 	}
 	for _, srv := range []*dns.Server{{PacketConn: pc, Net: "udp"}, {Listener: ln, Net: "tcp"}} {

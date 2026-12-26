@@ -65,7 +65,7 @@ static SNAPSHOT: OnceLock<Result<Snapshot, String>> = OnceLock::new();
 
 pub fn snapshot() -> Result<&'static Snapshot, String> {
     SNAPSHOT
-        .get_or_init(|| load_snapshot())
+        .get_or_init(load_snapshot)
         .as_ref()
         .map_err(Clone::clone)
 }
