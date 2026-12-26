@@ -106,7 +106,7 @@ fn execute(request: &InvitationRequest, token: Option<&str>) -> Result<Invitatio
                     base.trim_end_matches('/'),
                     value.registration_path
                 ));
-                InvitationResult::Created(value)
+                InvitationResult::Created(Box::new(value))
             })
             .map_err(|_| "邀请码响应未完成，请在列表中检查；完整邀请码不能恢复".into()),
         InvitationRequest::Registrations { .. } => body

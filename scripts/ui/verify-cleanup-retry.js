@@ -1,5 +1,12 @@
 // Run using playwright-cli run-code --filename after opening a dedicated session.
 async (page) => {
+  await page.route('**/*', (route) => {
+    const url = new URL(route.request().url());
+    const path = url.pathname.slice(1) || 'index.html';
+    if (url.origin !== 'http://127.0.0.1:18338' ||
+        !/^(?:index\.html|pmman\.svg|assets\/[A-Za-z0-9_-]+\.(?:css|js))$/.test(path)) return route.abort();
+    return route.fulfill({path: 'dist/' + path});
+  });
   await page.addInitScript({ path: 'scripts/ui/cleanup-retry-fixture.js' });
   await page.goto('http://127.0.0.1:18338/', { waitUntil: 'domcontentloaded' });
   await page.getByRole('heading', { name: '未连接', exact: true }).waitFor();
@@ -9,9 +16,9 @@ async (page) => {
   await pending().waitFor({ timeout: 10000 });
   if (await page.getByRole('heading', { name: '连接失败', exact: true }).count()) throw Error('cleanup shown as failure');
   if (await page.getByRole('button', { name: '切换浅色主题' }).isVisible()) await page.getByRole('button', { name: '切换浅色主题' }).click();
-  await page.screenshot({ path: 'output/playwright/cleanup-wait-light.png' });
+  await page.screenshot({ path: 'output/playwright/rebuild/desktop/cleanup-wait-light.png' });
   await page.getByRole('button', { name: '切换深色主题' }).click();
-  await page.screenshot({ path: 'output/playwright/cleanup-wait-dark.png' });
+  await page.screenshot({ path: 'output/playwright/rebuild/desktop/cleanup-wait-dark.png' });
   await page.getByRole('button', { name: '取消连接', exact: true }).focus();
   await page.keyboard.press('Enter');
   await page.getByRole('heading', { name: '未连接', exact: true }).waitFor();
@@ -25,7 +32,7 @@ async (page) => {
   // A progress poll which started before completion must not restore pending state.
   await page.waitForTimeout(5500);
   if (!(await page.getByRole('heading', { name: '内部网络已就绪', exact: true }).isVisible())) throw Error('stale progress replaced connected');
-  await page.screenshot({ path: 'output/playwright/cleanup-connected.png' });
+  await page.screenshot({ path: 'output/playwright/rebuild/desktop/cleanup-connected.png' });
   await page.getByRole('button', { name: '断开连接', exact: true }).last().click();
   await page.getByRole('heading', { name: '未连接', exact: true }).waitFor();
 
@@ -36,6 +43,6 @@ async (page) => {
   await page.getByRole('heading', { name: '连接失败', exact: true }).waitFor();
   await page.getByText('旧连接清理尚未完成，请稍后重试或联系管理员', { exact: true }).first().waitFor();
   if (!(await page.getByRole('button', { name: '重新连接', exact: true }).last().isEnabled())) throw Error('timeout left connect disabled');
-  await page.screenshot({ path: 'output/playwright/cleanup-timeout.png' });
+  await page.screenshot({ path: 'output/playwright/rebuild/desktop/cleanup-timeout.png' });
   return 'PASS: waiting, light/dark, keyboard cancellation, success, stable completion, timeout, retry button';
 }

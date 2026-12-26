@@ -2,7 +2,7 @@
 import { ref } from "vue";
 import { ArrowLeft, LoaderCircle } from "@lucide/vue";
 import { useClient } from "../composables/useClient";
-import { errorText } from "../utils/presentation";
+import { errorText, registrationNameError } from "../utils/presentation";
 import { validateNewPassword } from "../utils/network";
 import StatusNotice from "./StatusNotice.vue";
 
@@ -19,10 +19,10 @@ async function submit() {
   const username = name.value.trim();
   if (!/^[a-f0-9]{64}$/i.test(code.value.trim()))
     error.value = "请输入完整的 64 位邀请码。";
-  else if (!/^[a-z0-9_.-]{1,64}$/i.test(username))
+  else
     error.value =
-      "用户名只支持英文字母、数字、点、短横线和下划线，最长 64 位。";
-  else error.value = validateNewPassword(password.value, confirm.value);
+      registrationNameError(username) ||
+      validateNewPassword(password.value, confirm.value);
   if (error.value) return;
   try {
     const result = await invitationRequest({

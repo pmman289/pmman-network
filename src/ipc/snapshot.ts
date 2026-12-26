@@ -207,6 +207,9 @@ export function snapshotFrom(value: unknown): ClientSnapshot {
     serviceUnavailable:
       flag(data.serviceUnavailable) ||
       string(data.message, "").startsWith("后台服务暂时不可达"),
+    cleanupPending: flag(data.cleanupPending),
+    connectionError: optional(data.connectionError),
+    connectionWarning: optional(data.connectionWarning),
     connectionWaitingCleanup:
       state === "connecting" && flag(data.connectionWaitingCleanup),
     userId: authenticated ? userId : null,
@@ -244,6 +247,9 @@ export function snapshotFrom(value: unknown): ClientSnapshot {
     p2pMessage: string(data.p2pMessage, ""),
     p2pPeers: authenticated ? list(data.p2pPeers, peer) : [],
     portForwardQuota: {
+      ...(authenticated && quota.allowedTargetPorts != null
+        ? { allowedTargetPorts: list(quota.allowedTargetPorts, number) }
+        : {}),
       enabled: authenticated && flag(quota.enabled),
       limit: number(quota.limit),
       used: number(quota.used),

@@ -11,13 +11,29 @@ export function errorText(value: unknown): string {
 }
 
 export function redact(text: string) {
-  return text
-    .replace(/Bearer\s+[^\s,"']+/gi, "Bearer [已隐藏]")
-    .replace(
-      /((?:password|token|private[_-]?key|invite|secret)["']?\s*[=:]\s*["']?)[^\s"';,}]+/gi,
-      "$1[已隐藏]",
-    )
-    .replace(/\b[0-9a-f]{64}\b/gi, "[已隐藏]");
+  return (
+    text
+      // Quoted values may contain whitespace, commas and escaped quotes.
+      // Truncated quotes are sensitive up to EOF. A bare assignment has no
+      // reliable end marker, so mask the rest of that diagnostic line.
+      .replace(
+        /((?:password|token|private[_-]?key|invite(?:[_-]?code)?|secret)["']?\s*[=:]\s*)("(?:\\[\s\S]|[^"\\])*(?:"|\\?$)|'(?:\\[\s\S]|[^'\\])*(?:'|\\?$)|[^\r\n]*)/gi,
+        (_match, key: string, value: string) => {
+          const quote =
+            value.startsWith('"') || value.startsWith("'") ? value[0] : "";
+          return key + quote + "[已隐藏]" + quote;
+        },
+      )
+      .replace(/Bearer\s+[^\s,"']+/gi, "Bearer [已隐藏]")
+      .replace(/\b[0-9a-f]{64}\b/gi, "[已隐藏]")
+  );
+}
+
+export function registrationNameError(name: string) {
+  if (name === "." || name === "..") return "用户名不能仅为一个或两个点。";
+  return /^[a-z0-9_.-]{1,64}$/i.test(name)
+    ? ""
+    : "用户名只支持英文字母、数字、点、短横线和下划线，最长 64 位。";
 }
 
 // Keep redacted technical details separate from the headline.
@@ -26,6 +42,15 @@ export function messageSummary(
   fallback = "操作失败，请重试。",
 ): string {
   if (!text.trim()) return fallback;
+  if (/用户名已存在/.test(text))
+    return "用户名已存在。若刚刚注册成功，请尝试登录。";
+  if (/邀请码.*(不可用|已使用|过期|无效)/.test(text))
+    return "邀请码不可用或已过期，请联系邀请人。";
+  if (/429|请求.*频繁/.test(text)) return "请求过于频繁，请稍后再试。";
+  if (/协议.*目标端口.*授权|目标端口未获授权/.test(text))
+    return "请核对账户允许的转发协议和目标端口。";
+  if (/本机隧道或路由尚未清理|请重试清理/.test(text))
+    return "本机网络清理尚未完成，请重试清理。";
   if (/密码.*不一致|两次输入/.test(text)) return "两次输入的密码不一致。";
   if (/当前密码.*(错误|不正确)/.test(text)) return "当前密码不正确。";
   if (/密码.*(错误|不正确)|用户名.*密码.*(无效|不正确)|凭据.*无效/.test(text))

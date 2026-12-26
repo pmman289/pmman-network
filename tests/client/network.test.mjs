@@ -20,6 +20,7 @@ import {
   messageSummary,
   p2pSummary,
   redact,
+  registrationNameError,
 } from "../../src/utils/presentation.ts";
 
 function snapshot(overrides = {}) {
@@ -215,6 +216,32 @@ test("client password validation follows the master's UTF-8 byte bounds", () => 
   );
   assert.match(validateNewPassword(sample.repeat(2), sample), /不一致/);
 });
+test("registration rejects dot path segments without banning names with dots", () => {
+  for (const name of [".", "..", "", "a/b", "bad name", "a".repeat(65)])
+    assert.ok(registrationNameError(name));
+  for (const name of ["...", ".user", "a.b", "A-z_0", "a".repeat(64)])
+    assert.equal(registrationNameError(name), "");
+});
+test("diagnostic redaction protects quoted and truncated multi-word values", () => {
+  const marker = crypto.randomUUID();
+  const secret = "first word, another \\" + '" ' + marker;
+  const object = { password: secret, apiToken: secret, status: "ok" };
+  const safe = JSON.parse(redact(JSON.stringify(object)));
+  assert.equal(safe.status, "ok");
+  assert.equal(safe.password, "[已隐藏]");
+  assert.equal(safe.apiToken, "[已隐藏]");
+  for (const text of [
+    "private_key='first word, " + marker + "'",
+    'secret="first word; ' + marker,
+    'password="truncated ' + marker + "\\",
+    "inviteCode=first word " + marker,
+    "token=x password='first, " + marker + "'",
+    "password='first\\' second " + marker + "'",
+  ]) {
+    assert.ok(!redact(text).includes(marker));
+    assert.equal(redact(redact(text)), redact(text));
+  }
+});
 test("diagnostics distinguish missing counters, elapsed time and P2P fallback", () => {
   assert.equal(elapsedTime(25 * 3_600_000 + 1000), "25:00:01");
   assert.equal(elapsedTime(-1), "00:00:00");
@@ -225,5 +252,18 @@ test("diagnostics distinguish missing counters, elapsed time and P2P fallback", 
   const text = crypto.randomUUID();
   assert.ok(
     !redact(`Bearer ${text} token=${text} password=${text}`).includes(text),
+  );
+});
+
+test("common registration and port restrictions keep their actionable summaries", () => {
+  assert.match(messageSummary("主控 HTTP 409；用户名已存在"), /登录/);
+  assert.match(messageSummary("主控 HTTP 400；邀请码不可用或已过期"), /邀请码/);
+  assert.match(
+    messageSummary("主控 HTTP 429；注册请求过于频繁"),
+    /请求过于频繁/,
+  );
+  assert.match(
+    messageSummary("主控 HTTP 403；请求的协议或目标端口未获授权"),
+    /目标端口/,
   );
 });

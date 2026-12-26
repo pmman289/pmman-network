@@ -5,9 +5,9 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-pub(crate) const MAX_LOG_BYTES: u64 = 512 * 1024;
+pub(crate) const MAX_LOG_BYTES: u64 = pmman_client_core::diagnostics::MAX_LOG_BYTES as u64;
 pub(crate) const MAX_LOG_FILES: usize = 3;
-pub(crate) const MAX_BUNDLE_BYTES: usize = 768 * 1024;
+pub(crate) const MAX_BUNDLE_BYTES: usize = pmman_client_core::diagnostics::MAX_REPORT_BYTES;
 
 static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -43,38 +43,25 @@ fn rotate(path: &Path) -> io::Result<()> {
         return Ok(());
     }
     let oldest = path.with_extension(format!("log.{}", MAX_LOG_FILES));
-    let _ = fs::remove_file(oldest);
+    if oldest.exists() {
+        fs::remove_file(oldest)?;
+    }
     for index in (1..MAX_LOG_FILES).rev() {
         let source = path.with_extension(format!("log.{index}"));
         let target = path.with_extension(format!("log.{}", index + 1));
         if source.exists() {
-            let _ = fs::rename(source, target);
+            fs::rename(source, target)?;
         }
     }
     let first = path.with_extension("log.1");
-    let _ = fs::rename(path, first);
-    Ok(())
+    fs::rename(path, first)
 }
 
 fn sanitize(message: &str) -> String {
-    let mut value = message.replace(['\r', '\n'], " ");
-    for marker in ["Bearer ", "password=", "token=", "private_key="] {
-        loop {
-            let Some(start) = value
-                .to_ascii_lowercase()
-                .find(&marker.to_ascii_lowercase())
-            else {
-                break;
-            };
-            let end = value[start + marker.len()..]
-                .find(' ')
-                .map(|offset| start + marker.len() + offset)
-                .unwrap_or(value.len());
-            value.replace_range(start + marker.len()..end, "<redacted>");
-            break;
-        }
-    }
-    value.chars().take(2_000).collect()
+    pmman_client_core::diagnostics::sanitize_event(message)
+        .chars()
+        .take(2000)
+        .collect()
 }
 
 pub(crate) fn log(category: &str, message: &str) {
@@ -84,7 +71,10 @@ pub(crate) fn log(category: &str, message: &str) {
         return;
     }
     let path = service_log_path();
-    let _ = rotate(&path);
+    if let Err(error) = rotate(&path) {
+        eprintln!("diagnostics_rotate_failed kind={:?}", error.kind());
+        return;
+    }
     let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
         return;
     };
@@ -106,10 +96,12 @@ fn read_tail(path: &Path, remaining: usize) -> io::Result<Vec<u8>> {
         file.seek(io::SeekFrom::Start(skip as u64))?;
     }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    file.take(remaining as u64).read_to_end(&mut bytes)?;
     if skip > 0 {
         if let Some(position) = bytes.iter().position(|byte| *byte == b'\n') {
             bytes.drain(..=position);
+        } else {
+            bytes.clear();
         }
     }
     Ok(bytes)
@@ -143,7 +135,7 @@ pub(crate) fn bundle(summary: &str) -> Result<Vec<u8>, String> {
                     .map(sanitize)
                     .collect::<Vec<_>>()
                     .join("\n");
-                let take = sanitized.len().min(remaining);
+                let take = sanitized.floor_char_boundary(remaining.min(sanitized.len()));
                 output.extend_from_slice(&sanitized.as_bytes()[..take]);
                 remaining = remaining.saturating_sub(take);
             }

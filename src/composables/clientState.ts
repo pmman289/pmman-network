@@ -24,6 +24,11 @@ import { errorText, redact } from "../utils/presentation.ts";
 
 type Mutation = Exclude<SnapshotCommand, "get_status">;
 type Check = (value: ClientSnapshot) => boolean;
+const forwardReads = [
+  "list_port_forward_quota",
+  "list_port_forward_entries",
+  "list_port_forwards",
+] as const;
 
 export function createClientState(bridge: ClientBridge) {
   // A snapshot is immutable until the next IPC result. Avoid reactive proxies
@@ -37,6 +42,7 @@ export function createClientState(bridge: ClientBridge) {
   const unavailable = ref("");
   const notice = ref<Notice | null>(null);
   const forwardingError = ref("");
+  const forwardErrors = new Map<(typeof forwardReads)[number], string>();
   const lastError = ref("");
   const updateError = ref("");
   const cancellationPending = ref(false);
@@ -62,7 +68,9 @@ export function createClientState(bridge: ClientBridge) {
       disconnecting.value,
     ),
   );
-  const locked = computed(() => busy.value || connected.value);
+  const locked = computed(
+    () => busy.value || connected.value || Boolean(status.value.cleanupPending),
+  );
   const automatic = computed(() => status.value.nodeSelection !== "manual");
   const selectedNode = computed(() =>
     status.value.nodes.find(
@@ -75,7 +83,8 @@ export function createClientState(bridge: ClientBridge) {
   const canConnect = computed(
     () =>
       !busy.value &&
-      (connected.value ||
+      (status.value.cleanupPending ||
+        connected.value ||
         (status.value.authenticated &&
           !status.value.clientUpdate.mandatory &&
           (automatic.value
@@ -103,15 +112,17 @@ export function createClientState(bridge: ClientBridge) {
   const connectionLabel = computed(() =>
     unavailable.value
       ? "状态未知"
-      : connecting.value
-        ? "正在连接"
-        : disconnecting.value
-          ? "正在断开"
-          : connected.value
-            ? "已连接"
-            : status.value.state === "error"
-              ? "连接失败"
-              : "未连接",
+      : status.value.cleanupPending
+        ? "清理未完成"
+        : connecting.value
+          ? "正在连接"
+          : disconnecting.value
+            ? "正在断开"
+            : connected.value
+              ? "已连接"
+              : status.value.state === "error"
+                ? "连接失败"
+                : "未连接",
   );
   let disposed = false;
   let revision = 0;
@@ -140,6 +151,7 @@ export function createClientState(bridge: ClientBridge) {
         (previous.userId ?? previous.username);
     if (changedUser) {
       lastReported = "";
+      forwardErrors.clear();
       forwardingError.value = "";
       lastError.value = "";
       notice.value = null;
@@ -169,19 +181,39 @@ export function createClientState(bridge: ClientBridge) {
       observedSince.value = null;
     }
     if (snapshot.state !== "connecting") cancellationPending.value = false;
+    // A successful list refresh can coexist with an earlier tunnel failure.
+    // Do not promote unrelated response text to a connection error.
     if (snapshot.state === "error") {
-      if (snapshot.message && lastReported !== snapshot.message)
-        fail(snapshot.message);
-      lastReported = snapshot.message;
+      const entered =
+        previous.state !== "error" ||
+        changedUser ||
+        !!snapshot.cleanupPending !== !!previous.cleanupPending;
+      const problem =
+        snapshot.connectionError ||
+        (entered || source === "connect" || source === "disconnect"
+          ? snapshot.message
+          : "");
+      if (problem && lastReported !== problem) {
+        fail(problem);
+        lastReported = problem;
+      }
     } else {
+      if (previous.cleanupPending && !snapshot.cleanupPending) {
+        notice.value = { kind: "info", text: "本机隧道与路由已清理。" };
+      }
       lastReported = "";
-      if (
-        /已被.*撤销|登录.*失效|无法保存登录状态|清理未完全成功/.test(
+      const warning =
+        snapshot.connectionWarning ||
+        (/已被.*撤销|登录.*失效|无法保存登录状态|清理未完全成功|授权已过期并断开|等待节点确认|节点列表读取失败|本机登录状态不可用/.test(
           snapshot.message,
-        ) &&
-        snapshot.message !== previous.message
+        )
+          ? snapshot.message
+          : "");
+      if (
+        warning &&
+        warning !== (previous.connectionWarning || previous.message)
       ) {
-        notice.value = { kind: "warning", text: snapshot.message };
+        notice.value = { kind: "warning", text: redact(warning) };
       }
     }
     status.value = snapshot;
@@ -341,7 +373,7 @@ export function createClientState(bridge: ClientBridge) {
   function toggleConnection() {
     if (!canConnect.value) return;
     nextRead = 0;
-    return connected.value
+    return connected.value || status.value.cleanupPending
       ? run("disconnect", (s) => s.state === "disconnected")
       : run(
           "connect",
@@ -407,36 +439,34 @@ export function createClientState(bridge: ClientBridge) {
   }
 
   async function refreshForwards(quotaOnly = false) {
-    if (disposed || !status.value.authenticated) return;
+    if (disposed || !status.value.authenticated || status.value.cleanupPending)
+      return;
     if (busy.value) {
       if (!quotaOnly) hydrate = true;
       return;
     }
-    hydrate = false;
-    const failures: string[] = [];
+    // A post-mutation quota refresh must neither acknowledge errors from
+    // other reads nor postpone a pending full sync.
+    if (!quotaOnly) hydrate = false;
     try {
       await exclusive("list_port_forward_quota", async () => {
-        const commands = [
-          "list_port_forward_quota",
-          "list_port_forward_entries",
-          "list_port_forwards",
-        ] as const;
-        for (const command of commands) {
+        for (const command of forwardReads) {
           try {
             const snapshot = await bridge.snapshot(command);
             if (disposed) return;
             apply(snapshot, command);
             if (!snapshot.authenticated || snapshot.serviceUnavailable) return;
+            forwardErrors.delete(command);
           } catch (error) {
-            failures.push(errorText(error));
+            if (!disposed) forwardErrors.set(command, errorText(error));
           }
           if (disposed || quotaOnly) break;
         }
       });
     } finally {
       if (!disposed) {
-        nextForwards = Date.now() + 10_000;
-        forwardingError.value = [...new Set(failures)].join(" ");
+        if (!quotaOnly) nextForwards = Date.now() + 10_000;
+        forwardingError.value = [...new Set(forwardErrors.values())].join(" ");
       }
     }
   }
@@ -452,6 +482,8 @@ export function createClientState(bridge: ClientBridge) {
       !s.portForwardQuota.enabled ||
       !s.portForwardQuota.available ||
       !validPort(targetPort) ||
+      (s.portForwardQuota.allowedTargetPorts &&
+        !s.portForwardQuota.allowedTargetPorts.includes(targetPort)) ||
       !protocols.length
     )
       return false;
@@ -477,15 +509,25 @@ export function createClientState(bridge: ClientBridge) {
   async function releaseForward(forwardId: string) {
     if (
       busy.value ||
-      !status.value.portForwards.some((f) => f.forward_id === forwardId)
+      !status.value.portForwards.some(
+        (f) =>
+          f.forward_id === forwardId &&
+          !["releasing", "released", "expired"].includes(f.state),
+      )
     )
       return false;
     const released = await run(
       "release_port_forward",
-      (s) => !s.portForwards.some((f) => f.forward_id === forwardId),
+      (s) =>
+        !s.portForwards.some(
+          (f) =>
+            f.forward_id === forwardId &&
+            !["releasing", "released", "expired"].includes(f.state),
+        ),
       { forwardId },
     );
     await refreshForwards(true);
+    if (released) nextForwards = Date.now() + 2_000;
     return released;
   }
   function checkUpdate() {
@@ -538,7 +580,14 @@ export function createClientState(bridge: ClientBridge) {
     now.value = Date.now();
     if (!visible && !connecting.value && !disconnecting.value) return;
     if (now.value >= nextRead) await refresh();
-    if (disposed || busy.value || syncing.value || dialogOpen) return;
+    if (
+      disposed ||
+      busy.value ||
+      syncing.value ||
+      dialogOpen ||
+      status.value.cleanupPending
+    )
+      return;
     if (now.value >= nextUpdate) await checkUpdate();
     if (disposed || busy.value || !status.value.authenticated) return;
     if (hydrate || (onForwardPage && now.value >= nextForwards))

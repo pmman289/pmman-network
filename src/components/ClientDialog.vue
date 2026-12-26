@@ -8,13 +8,16 @@ const props = defineProps<{
   closeLabel: string;
   pending?: boolean;
   wide?: boolean;
+  dismiss?: () => void;
 }>();
 const { panel } = useClient();
 const dialog = ref<HTMLDialogElement>();
 const heading = ref<HTMLHeadingElement>();
 const id = useId();
 function close() {
-  if (!props.pending) panel.value = null;
+  if (props.pending) return;
+  if (props.dismiss) props.dismiss();
+  else panel.value = null;
 }
 onMounted(() => dialog.value?.showModal());
 onBeforeUnmount(() => dialog.value?.close());

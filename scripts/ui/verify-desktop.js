@@ -363,6 +363,13 @@ async (page) => {
     await tab.setViewportSize({ width: 390, height: 844 });
     await capture(tab, "forward-mobile");
     await button(tab, "释放").click();
+    const releaseDialog=tab.getByRole("dialog",{name:"释放端口转发"});
+    await releaseDialog.waitFor();
+    await capture(tab,"release-confirm");
+    await button(releaseDialog,"取消").click();
+    await address.waitFor();
+    await button(tab,"释放").click();
+    await button(releaseDialog,"确认释放").click();
     await address.waitFor({ state: "detached" });
     await nav(tab, "偏好设置");
     await button(tab, "网络").click();

@@ -227,6 +227,68 @@ test("a failed refresh preserves existing data without erasing the failure on la
   assert.equal(app.status.value.portForwards.length, 1);
   assert.equal(app.busy.value, false);
 });
+test("a quota-only sync never clears entry or lease failures and full recovery clears each independently", async () => {
+  const { app, handlers } = await setup(
+    online({ portForwardQuota: quota, portForwards: [lease] }),
+  );
+  handlers.list_port_forward_entries = () => {
+    throw new Error("入口暂不可用");
+  };
+  handlers.list_port_forwards = () => {
+    throw new Error("列表暂不可用");
+  };
+  await app.refreshForwards();
+  handlers.release_port_forward = () => online({ portForwards: [] });
+  handlers.list_port_forward_quota = () => online({ portForwards: [] });
+  assert.ok(await app.releaseForward(lease.forward_id));
+  assert.match(app.forwardingError.value, /入口暂不可用/);
+  assert.match(app.forwardingError.value, /列表暂不可用/);
+  handlers.list_port_forward_quota = () => {
+    throw new Error("额度暂不可用");
+  };
+  await app.refreshForwards(true);
+  assert.match(app.forwardingError.value, /额度暂不可用/);
+  delete handlers.list_port_forward_quota;
+  delete handlers.list_port_forward_entries;
+  await app.refreshForwards(true);
+  assert.doesNotMatch(app.forwardingError.value, /额度暂不可用/);
+  assert.match(app.forwardingError.value, /入口暂不可用/);
+  await app.refreshForwards();
+  assert.equal(app.forwardingError.value, "列表暂不可用");
+  delete handlers.list_port_forwards;
+  await app.refreshForwards();
+  assert.equal(app.forwardingError.value, "");
+});
+test("forward failures and pending hydration remain scoped to their account", async () => {
+  const { app, handlers, calls } = await setup(
+    value({ clientUpdate: { state: "current" } }),
+  );
+  handlers.list_port_forward_entries = () => {
+    throw new Error("旧账号读取失败");
+  };
+  await app.refreshForwards();
+  assert.ok(app.forwardingError.value);
+  const next = value({
+    userId: "u2",
+    username: "next",
+    clientUpdate: { state: "current" },
+  });
+  handlers.get_status =
+    handlers.list_port_forward_quota =
+    handlers.list_port_forward_entries =
+    handlers.list_port_forwards =
+      () => next;
+  await app.refresh();
+  await app.refreshForwards(true);
+  assert.equal(app.forwardingError.value, "");
+  calls.length = 0;
+  await app.tick(false);
+  assert.deepEqual(calls, [
+    "list_port_forward_quota",
+    "list_port_forward_entries",
+    "list_port_forwards",
+  ]);
+});
 test("invitation errors stay local and registration is never retried", async () => {
   const { app, handlers, calls } = await setup();
   handlers.invitation_request = () => {
@@ -305,4 +367,88 @@ test("failed update checks back off without replacing client state", async (t) =
   now += 1_000;
   await app.tick(false);
   assert.equal(calls.filter((c) => c === "check_update").length, 2);
+});
+
+test("a successful node refresh cannot replace a connection failure with a success alert", async () => {
+  const { app, handlers } = await setup(
+    value({ state: "error", message: "节点未完成握手" }),
+  );
+  assert.equal(app.lastError.value, "节点未完成握手");
+  handlers.list_nodes = () =>
+    value({ state: "error", message: "节点列表和账户授权已刷新" });
+  await app.refreshNodes(true);
+  assert.equal(app.lastError.value, "节点未完成握手");
+  assert.equal(app.notice.value.text, "节点未完成握手");
+  handlers.get_status = () =>
+    value({
+      state: "error",
+      message: "权限已更新",
+      connectionError: "隧道清理失败",
+    });
+  await app.refresh();
+  assert.equal(app.lastError.value, "隧道清理失败");
+});
+test("a pending cleanup is recoverable before login and before a mandatory update", async () => {
+  for (const authenticated of [false, true]) {
+    const { app, calls, handlers } = await setup(
+      value({
+        authenticated,
+        state: "error",
+        cleanupPending: true,
+        clientUpdate: { state: "available", mandatory: true },
+        connectionError: "清理未完成",
+      }),
+    );
+    assert.equal(app.canConnect.value, true);
+    await app.tick(true);
+    assert.deepEqual(calls, []);
+    handlers.disconnect = () => value({ authenticated });
+    await app.toggleConnection();
+    assert.deepEqual(calls, ["disconnect"]);
+    assert.equal(app.status.value.cleanupPending, false);
+    assert.equal(app.notice.value.kind, "info");
+  }
+});
+test("remote loss or queued cleanup gives a warning, with typed and legacy messages", async () => {
+  for (const warning of [
+    "主控长时间不可达，设备授权已过期并断开",
+    "本机已断开，主控已受理撤销，仍在等待节点确认",
+    "旧设备正在清理",
+  ]) {
+    const { app, handlers } = await setup(online());
+    handlers.get_status = () =>
+      value({
+        message: warning,
+        connectionWarning: warning.startsWith("旧") ? warning : null,
+      });
+    await app.refresh();
+    assert.deepEqual(
+      { ...app.notice.value },
+      { kind: "warning", text: warning },
+    );
+  }
+});
+
+test("a submitted release remains visible until the node confirms it", async () => {
+  const { app, handlers, calls } = await setup(
+    online({ portForwardQuota: quota, portForwards: [lease] }),
+  );
+  const pending = online({
+    portForwardQuota: quota,
+    portForwards: [{ ...lease, state: "releasing" }],
+  });
+  handlers.release_port_forward = () => pending;
+  handlers.list_port_forward_quota = () => pending;
+  assert.equal(await app.releaseForward(lease.forward_id), true);
+  assert.equal(app.status.value.portForwards[0].state, "releasing");
+  assert.equal(app.status.value.portForwardQuota.used, 1);
+  assert.equal(await app.releaseForward(lease.forward_id), false);
+  assert.equal(calls.filter((c) => c === "release_port_forward").length, 1);
+});
+test("a restricted destination port never reaches the application bridge", async () => {
+  const { app, calls } = await setup(
+    online({ portForwardQuota: { ...quota, allowedTargetPorts: [80, 443] } }),
+  );
+  assert.equal(await app.createForward(null, ["tcp"], 5000), false);
+  assert.deepEqual(calls, []);
 });

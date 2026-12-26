@@ -5,7 +5,17 @@ import { useClient } from "../composables/useClient";
 import RegistrationForm from "../components/RegistrationForm.vue";
 import StatusNotice from "../components/StatusNotice.vue";
 
-const { busy, operation, notice, unavailable, refresh, login } = useClient();
+const {
+  busy,
+  operation,
+  notice,
+  unavailable,
+  refresh,
+  login,
+  status,
+  canConnect,
+  toggleConnection,
+} = useClient();
 const username = ref("");
 const password = ref("");
 const field = ref<HTMLInputElement>();
@@ -63,8 +73,22 @@ async function submit() {
       />
       <button class="link" @click="refresh">重新同步</button>
     </div>
+    <div v-if="status.cleanupPending" class="stack">
+      <StatusNotice
+        kind="warning"
+        text="上次连接的本机资源尚未清理完成。请先清理隧道和路由，再登录账户。"
+      />
+      <button
+        type="button"
+        class="button primary"
+        :disabled="!canConnect"
+        @click="toggleConnection"
+      >
+        {{ operation === "disconnect" ? "正在清理…" : "重试清理" }}
+      </button>
+    </div>
     <RegistrationForm
-      v-if="registration"
+      v-else-if="registration"
       @registered="registered"
       @cancel="switchForm(false)"
     />

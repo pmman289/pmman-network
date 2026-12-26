@@ -4,7 +4,7 @@
 #[path = "upnp.rs"]
 mod upnp;
 
-use crate::limiter::{Direction, RateLimiter};
+use crate::limiter::{datagram_cost, Direction, RateLimiter};
 use pmman_protocol::p2p::*;
 use pmman_protocol::NodeRateLimit;
 use std::{
@@ -21,6 +21,55 @@ use uuid::Uuid;
 #[cfg(windows)]
 use std::net::IpAddr;
 
+/// Keep the three sources separate. Neither a delayed gateway renewal nor a
+/// reflected public address can become the local address of an IGD mapping.
+#[derive(Default)]
+struct Candidates {
+    local: Vec<SocketAddr>,
+    reflected: Option<SocketAddr>,
+    mapped: Option<(SocketAddr, Instant)>,
+}
+
+impl Candidates {
+    fn local_v4(&self) -> Option<std::net::SocketAddrV4> {
+        self.local.iter().find_map(|address| match address {
+            SocketAddr::V4(v4) => Some(*v4),
+            SocketAddr::V6(_) => None,
+        })
+    }
+
+    fn refresh(&mut self, local: Vec<SocketAddr>) {
+        let previous = self.local_v4();
+        self.local = local;
+        self.reflected = None;
+        if self.local_v4() != previous {
+            self.mapped = None;
+        }
+    }
+
+    fn advertised(&self) -> Vec<SocketAddr> {
+        let mut result = Vec::with_capacity(16);
+        let mapped = self
+            .mapped
+            .filter(|(_, until)| *until > Instant::now())
+            .map(|(addr, _)| addr);
+        for address in self
+            .reflected
+            .into_iter()
+            .chain(mapped)
+            .chain(self.local.iter().copied())
+        {
+            if !result.contains(&address) {
+                result.push(address);
+                if result.len() == 16 {
+                    break;
+                }
+            }
+        }
+        result
+    }
+}
+
 pub struct Transport {
     pub enabled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -28,30 +77,29 @@ pub struct Transport {
     pub traffic: Arc<Mutex<pmman_protocol::TrafficStats>>,
     pub message: Arc<Mutex<String>>,
     pub upnp_status: Arc<Mutex<String>>,
-    rate_limiter: Arc<RateLimiter>,
-    sender: mpsc::Sender<Update>,
-    pub candidates: Arc<Mutex<Vec<SocketAddr>>>,
+    sender: mpsc::SyncSender<Update>,
+    candidates: Arc<Mutex<Candidates>>,
     underlay_v4: UdpSocket,
     underlay_v6: Option<UdpSocket>,
-    upnp_candidate: Arc<Mutex<Option<SocketAddr>>>,
     #[cfg(windows)]
     upnp_worker: Option<std::thread::JoinHandle<()>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 struct Update {
-    directory: Directory,
-    bridges: Vec<(Peer, UdpSocket)>,
+    lease: Option<(Directory, Instant)>,
+    bridges: HashMap<Uuid, Arc<UdpSocket>>,
 }
 struct Pending {
     sequence: u64,
     packet: Vec<u8>,
     sent: Instant,
-    direct: bool,
+    direct: Option<SocketAddr>,
+    relayed: bool,
     attempts: u8,
 }
 struct Link {
     peer: Peer,
-    bridge: UdpSocket,
+    bridge: Arc<UdpSocket>,
     activity: Option<Instant>,
     direct: Option<(SocketAddr, Instant)>,
     // A probe only proves that a small authenticated UDP packet can travel.
@@ -59,8 +107,8 @@ struct Link {
     // datagram is acknowledged on the same endpoint.
     direct_confirmed: bool,
     direct_failures: u8,
-    direct_probe_streak: u8,
-    direct_probe_endpoint: Option<SocketAddr>,
+    probe_replies: HashMap<SocketAddr, Instant>,
+    undelivered: VecDeque<u64>,
     direct_blocked_until: Option<Instant>,
     probing: Option<Instant>,
     probe_at: Instant,
@@ -70,7 +118,7 @@ struct Link {
     replay: ReplayWindow,
 }
 impl Link {
-    fn new(peer: Peer, bridge: UdpSocket) -> Self {
+    fn new(peer: Peer, bridge: impl Into<Arc<UdpSocket>>) -> Self {
         let status = PeerStatus {
             device_id: peer.device_id.to_string(),
             username: peer.username.clone(),
@@ -82,13 +130,13 @@ impl Link {
         };
         Self {
             peer,
-            bridge,
+            bridge: bridge.into(),
             activity: None,
             direct: None,
             direct_confirmed: false,
             direct_failures: 0,
-            direct_probe_streak: 0,
-            direct_probe_endpoint: None,
+            probe_replies: HashMap::new(),
+            undelivered: VecDeque::new(),
             direct_blocked_until: None,
             probing: None,
             probe_at: Instant::now() - Duration::from_secs(5),
@@ -111,33 +159,141 @@ impl Link {
             self.touch();
         }
     }
+    fn can_direct(&self, enabled: bool) -> bool {
+        enabled
+            && self.peer.enabled
+            && self
+                .direct_blocked_until
+                .is_none_or(|until| until <= Instant::now())
+    }
+
+    fn clear_direct(&mut self) {
+        self.direct = None;
+        self.direct_confirmed = false;
+        self.direct_failures = 0;
+        self.probe_replies.clear();
+        self.probes.clear();
+        self.status.latency_ms = None;
+        self.probing = None;
+        // A delayed direct ACK cannot promote an old path across a toggle,
+        // a lease expiration or a cooldown. Keep the ciphertext for repair.
+        for pending in &mut self.pending {
+            pending.direct = None;
+        }
+    }
+
     fn expire(&mut self, enabled: bool) {
         if self.activity.is_some_and(|t| t.elapsed() >= IDLE) {
             self.activity = None;
-            self.direct = None;
-            self.direct_confirmed = false;
-            self.direct_probe_streak = 0;
-            self.direct_probe_endpoint = None;
-            self.direct_failures = 0;
-            self.probing = None;
-            self.probes.clear();
             self.pending.clear();
+            self.clear_direct();
+            self.direct_blocked_until = None;
             self.status.path = "idle".into();
         } else if self
             .direct
             .is_some_and(|(_, t)| t.elapsed() > self.direct_lease())
-            || !enabled
-            || !self.peer.enabled
+            || ((!enabled || !self.peer.enabled)
+                && (self.direct.is_some()
+                    || self.probing.is_some()
+                    || !self.probes.is_empty()
+                    || !self.probe_replies.is_empty()))
         {
-            if self.direct.take().is_some() {
-                self.status.fallback_count += 1;
+            if self.direct.is_some() {
+                self.status.fallback_count = self.status.fallback_count.saturating_add(1);
             }
-            self.direct_confirmed = false;
-            self.direct_probe_streak = 0;
-            self.direct_probe_endpoint = None;
-            self.direct_failures = 0;
+            self.clear_direct();
         }
     }
+
+    fn acknowledge(&mut self, sequence: u64, source: SocketAddr, relay: SocketAddr, enabled: bool) {
+        let Some(index) = self.pending.iter().position(|p| p.sequence == sequence) else {
+            return;
+        };
+        let pending = &self.pending[index];
+        if source == relay {
+            if !pending.relayed {
+                return;
+            }
+        } else {
+            // A pair signature authenticates the peer, but neither proves
+            // that we sent this frame nor identifies the attempted endpoint.
+            if !self.can_direct(enabled)
+                || pending.direct != Some(source)
+                || self.direct.map(|(ep, _)| ep) != Some(source)
+            {
+                return;
+            }
+            self.confirm_direct(source);
+        }
+        self.pending.remove(index);
+    }
+
+    /// Return None for a local send error (no ACK), Some(false) for a replay
+    /// that only needs an ACK, and Some(true) after successful WG delivery.
+    fn deliver(&mut self, packet: &Packet<'_>, wg_endpoint: SocketAddr) -> Option<bool> {
+        let retry = self.undelivered.iter().position(|s| *s == packet.sequence);
+        if retry.is_none() && !self.replay.accept(packet.sequence) {
+            return Some(false);
+        }
+        if !self
+            .bridge
+            .send_to(packet.payload, wg_endpoint)
+            .is_ok_and(|n| n == packet.payload.len())
+        {
+            // Preserve admission for the sender's bounded repair queue even
+            // though the replay bitmap has already consumed this sequence.
+            if retry.is_none() {
+                if self.undelivered.len() == 256 {
+                    self.undelivered.pop_front();
+                }
+                self.undelivered.push_back(packet.sequence);
+            }
+            return None;
+        }
+        if let Some(index) = retry {
+            self.undelivered.remove(index);
+        }
+        self.traffic(packet.payload);
+        Some(true)
+    }
+
+    /// Two distinct probes must round-trip on one endpoint. Keep evidence
+    /// per endpoint so interleaved v4 and v6 replies cannot cancel each other.
+    fn accept_probe_reply(&mut self, sequence: u64, source: SocketAddr) -> bool {
+        let Some(index) = self
+            .probes
+            .iter()
+            .position(|(seq, ep, _)| *seq == sequence && *ep == source)
+        else {
+            return false;
+        };
+        let (_, _, sent) = self.probes.remove(index).expect("outstanding probe");
+        if !fresh(sequence)
+            || sent.elapsed() >= Duration::from_secs(2)
+            || !self.peer.candidates.contains(&source)
+        {
+            return false;
+        }
+        self.probe_replies
+            .retain(|_, at| at.elapsed() < Duration::from_secs(7));
+        let previous = self.probe_replies.insert(source, Instant::now());
+        if let Some((selected, _)) = self.direct {
+            if selected != source {
+                return false;
+            }
+        } else if previous.is_none() {
+            return false;
+        }
+        let new_path = self.direct.is_none();
+        self.direct = Some((source, Instant::now()));
+        self.status.latency_ms = Some(sent.elapsed().as_millis() as u64);
+        self.probing = None;
+        self.direct_blocked_until = None;
+        // Successful small probes are not evidence that larger DATA packets
+        // survived. Only a DATA exchange can reset consecutive repair losses.
+        new_path
+    }
+
     fn repair_delay(&self) -> Duration {
         REPAIR_DELAY.max(Duration::from_millis(
             self.status
@@ -163,11 +319,7 @@ impl Link {
         }
         self.direct_failures = self.direct_failures.saturating_add(1);
         if self.direct_failures >= 3 {
-            self.direct = None;
-            self.direct_confirmed = false;
-            self.direct_failures = 0;
-            self.direct_probe_streak = 0;
-            self.direct_probe_endpoint = None;
+            self.clear_direct();
             // Do not immediately promote the same candidate on the next
             // probe. This is deliberately short enough to recover from a
             // real NAT mapping change, but long enough to prevent the UI and
@@ -188,8 +340,6 @@ impl Link {
         self.direct = Some((source, Instant::now()));
         self.direct_confirmed = true;
         self.direct_failures = 0;
-        self.direct_probe_streak = 0;
-        self.direct_probe_endpoint = Some(source);
         self.direct_blocked_until = None;
         self.probing = None;
     }
@@ -197,7 +347,7 @@ impl Link {
     fn display_path(&self, enabled: bool) -> &'static str {
         if self.activity.is_none() {
             "idle"
-        } else if self.direct_confirmed {
+        } else if self.direct_confirmed && self.direct.is_some() && self.can_direct(enabled) {
             "direct"
         } else if enabled
             && self.peer.enabled
@@ -217,7 +367,7 @@ impl Transport {
         enabled: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
         wg_port: u16,
-        rate_limit: NodeRateLimit,
+        gateway_limits: Arc<RateLimiter>,
     ) -> Result<Self, String> {
         let v4 = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("P2P UDP socket: {e}"))?;
         v4.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -233,53 +383,44 @@ impl Transport {
             .map(UdpSocket::try_clone)
             .transpose()
             .map_err(|e| e.to_string())?;
-        let candidates = Arc::new(Mutex::new(addresses));
-        let upnp_candidate = Arc::new(Mutex::new(None));
+        let candidates = Arc::new(Mutex::new(Candidates {
+            local: addresses,
+            ..Default::default()
+        }));
         let observed = Arc::clone(&candidates);
         let statuses = Arc::new(Mutex::new(Vec::new()));
         let output = Arc::clone(&statuses);
         let traffic = Arc::new(Mutex::new(pmman_protocol::TrafficStats::default()));
         let traffic_output = Arc::clone(&traffic);
-        let rate_limiter = RateLimiter::new(rate_limit);
         let message = Arc::new(Mutex::new("正在同步互联目录".into()));
         let upnp_status = Arc::new(Mutex::new(String::new()));
-        #[cfg(windows)]
-        let upnp_worker = {
-            let local = candidates
-                .lock()
-                .unwrap()
-                .iter()
-                .find_map(|candidate| match candidate {
-                    SocketAddr::V4(address) => Some(*address),
-                    SocketAddr::V6(_) => None,
-                });
-            upnp::start(
-                Arc::clone(&enabled),
-                Arc::clone(&stop),
-                local,
-                Arc::clone(&candidates),
-                Arc::clone(&upnp_candidate),
-                Arc::clone(&upnp_status),
-            )
-        };
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::sync_channel(2);
         let stopped = Arc::clone(&stop);
         let feature = Arc::clone(&enabled);
-        let worker_limiter = Arc::clone(&rate_limiter);
-        let worker = std::thread::spawn(move || {
-            run(
-                v4,
-                v6,
-                wg_port,
-                stopped,
-                feature,
-                receiver,
-                output,
-                observed,
-                worker_limiter,
-                traffic_output,
-            )
-        });
+        let worker = std::thread::Builder::new()
+            .name("p2p-udp".into())
+            .spawn(move || {
+                run(
+                    v4,
+                    v6,
+                    wg_port,
+                    stopped,
+                    feature,
+                    receiver,
+                    output,
+                    observed,
+                    gateway_limits,
+                    traffic_output,
+                )
+            })
+            .map_err(|e| format!("互联传输线程启动失败：{e}"))?;
+        #[cfg(windows)]
+        let upnp_worker = upnp::start(
+            Arc::clone(&enabled),
+            Arc::clone(&stop),
+            Arc::clone(&candidates),
+            Arc::clone(&upnp_status),
+        );
         Ok(Self {
             enabled,
             stop,
@@ -287,10 +428,8 @@ impl Transport {
             traffic,
             message,
             upnp_status,
-            rate_limiter,
             sender,
             candidates,
-            upnp_candidate,
             #[cfg(windows)]
             upnp_worker,
             underlay_v4,
@@ -300,29 +439,27 @@ impl Transport {
     }
     pub fn update(
         &self,
-        directory: Directory,
-        bridges: Vec<(Peer, UdpSocket)>,
+        lease: Option<(Directory, Instant)>,
+        bridges: HashMap<Uuid, Arc<UdpSocket>>,
     ) -> Result<(), String> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err("互联会话已结束".into());
+        }
         self.sender
-            .send(Update { directory, bridges })
-            .map_err(|e| e.to_string())
+            .try_send(Update { lease, bridges })
+            .map_err(|e| match e {
+                mpsc::TrySendError::Disconnected(_) => "互联传输线程已退出".into(),
+                mpsc::TrySendError::Full(_) => "互联传输正在处理上次目录变更".into(),
+            })
     }
 
-    pub fn set_rate_limit(&self, limit: NodeRateLimit) {
-        self.rate_limiter.set_limits(limit);
+    pub fn candidates(&self) -> Vec<SocketAddr> {
+        self.candidates.lock().unwrap().advertised()
     }
+
     pub fn refresh_underlay(&self) -> Result<(), String> {
         let addresses = underlay(&self.underlay_v4, self.underlay_v6.as_ref())?;
-        // Replace stale LAN/NAT addresses. The next authenticated registration
-        // repopulates the currently reflected address within two seconds.
-        let mapped = *self.upnp_candidate.lock().unwrap();
-        let mut addresses = addresses;
-        if let Some(candidate) = mapped {
-            if !addresses.contains(&candidate) && addresses.len() < 16 {
-                addresses.push(candidate);
-            }
-        }
-        *self.candidates.lock().unwrap() = addresses;
+        self.candidates.lock().unwrap().refresh(addresses);
         Ok(())
     }
     pub fn stop(&mut self) {
@@ -348,11 +485,9 @@ impl Drop for Transport {
     }
 }
 
-fn send(v4: &UdpSocket, v6: Option<&UdpSocket>, bytes: &[u8], target: SocketAddr) {
+fn send(v4: &UdpSocket, v6: Option<&UdpSocket>, bytes: &[u8], target: SocketAddr) -> bool {
     let socket = if target.is_ipv4() { Some(v4) } else { v6 };
-    if let Some(socket) = socket {
-        let _ = socket.send_to(bytes, target);
-    }
+    socket.is_some_and(|s| s.send_to(bytes, target).is_ok_and(|n| n == bytes.len()))
 }
 fn relay(
     v4: &UdpSocket,
@@ -363,7 +498,8 @@ fn relay(
     business: bool,
     rate_limiter: &RateLimiter,
 ) -> bool {
-    if !rate_limiter.try_take(Direction::Upload, bytes.len()) {
+    let size = datagram_cost(directory.relay_endpoint, bytes.len() + RELAY_HEADER + 32);
+    if !rate_limiter.try_take(Direction::Upload, size) {
         return false;
     }
     let packet = encode(
@@ -374,11 +510,29 @@ fn relay(
         bytes,
         &directory.relay_token,
     );
-    send(v4, v6, &packet, directory.relay_endpoint);
+    if packet.is_empty() || !send(v4, v6, &packet, directory.relay_endpoint) {
+        return false;
+    }
     if business {
-        link.status.relay_tx_bytes += Packet::parse(bytes).map_or(0, |p| p.payload.len() as u64);
+        link.status.relay_tx_bytes = link
+            .status
+            .relay_tx_bytes
+            .saturating_add(Packet::parse(bytes).map_or(0, |p| p.payload.len() as u64));
     }
     true
+}
+
+/// A gateway may be unrelated to the selected relay. The two traffic
+/// classes share tokens only when the master identifies the same node.
+fn relay_budget(
+    directory: &Directory,
+    gateway: &Arc<RateLimiter>,
+    separate: &Arc<RateLimiter>,
+) -> Arc<RateLimiter> {
+    let shared = !directory.node_id.is_empty() && directory.node_id == directory.relay_node_id;
+    let budget = if shared { gateway } else { separate };
+    budget.set_limits(directory.relay_rate_limit);
+    Arc::clone(budget)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -390,11 +544,13 @@ fn run(
     enabled: Arc<AtomicBool>,
     updates: mpsc::Receiver<Update>,
     statuses: Arc<Mutex<Vec<PeerStatus>>>,
-    candidates: Arc<Mutex<Vec<SocketAddr>>>,
-    rate_limiter: Arc<RateLimiter>,
+    candidates: Arc<Mutex<Candidates>>,
+    gateway_limits: Arc<RateLimiter>,
     traffic: Arc<Mutex<pmman_protocol::TrafficStats>>,
 ) {
-    let mut directory: Option<Directory> = None;
+    let separate_relay = RateLimiter::new(NodeRateLimit::default());
+    let mut rate_limiter = Arc::clone(&separate_relay);
+    let mut directory: Option<(Directory, Instant)> = None;
     let mut links: HashMap<Uuid, Link> = HashMap::new();
     let mut retired = pmman_protocol::TrafficStats::default();
     let mut buffer = [0u8; MAX_DATAGRAM + 1];
@@ -405,59 +561,101 @@ fn run(
     let wg_endpoint: SocketAddr = ([127, 0, 0, 1], wg_port).into();
     while !stop.load(Ordering::Acquire) {
         while let Ok(update) = updates.try_recv() {
-            rate_limiter.set_limits(update.directory.relay_rate_limit);
-            if directory.as_ref().is_none_or(|d| {
-                d.relay_endpoint != update.directory.relay_endpoint
-                    || d.relay_token != update.directory.relay_token
+            let Some((mut next, valid_until)) =
+                update.lease.filter(|(_, until)| *until > Instant::now())
+            else {
+                for (_, link) in links.drain() {
+                    retired.accumulate(link_traffic(&link.status));
+                }
+                directory = None;
+                statuses.lock().unwrap().clear();
+                *traffic.lock().unwrap() = retired;
+                continue;
+            };
+            if directory
+                .as_ref()
+                .is_none_or(|(_, until)| *until != valid_until)
+            {
+                rate_limiter = relay_budget(&next, &gateway_limits, &separate_relay);
+            }
+            if directory.as_ref().is_none_or(|(d, _)| {
+                d.relay_endpoint != next.relay_endpoint || d.relay_token != next.relay_token
             }) {
                 register_at = Instant::now() - Duration::from_secs(5);
             }
-            links.retain(|id, link| {
-                let keep = update.directory.peers.iter().any(|p| {
-                    p.device_id == *id
-                        && p.public_key == link.peer.public_key
-                        && p.secret == link.peer.secret
-                });
-                if !keep {
-                    retired.accumulate(link_traffic(&link.status));
-                }
-                keep
-            });
-            for peer in &update.directory.peers {
-                if let Some(link) = links.get_mut(&peer.device_id) {
-                    link.peer = peer.clone();
-                }
+            // A persistent socket belongs to exactly one validated binding.
+            // Build the new map in linear time and retain replay state only
+            // for peers whose key, secret and bridge are unchanged.
+            let mut retained = HashMap::with_capacity(update.bridges.len());
+            for peer in next.peers.drain(..) {
+                let id = peer.device_id;
+                let Some(bridge) = update.bridges.get(&id) else {
+                    continue;
+                };
+                let mut link = match links.remove(&id) {
+                    Some(mut old)
+                        if Arc::ptr_eq(&old.bridge, bridge)
+                            && old.peer.public_key == peer.public_key
+                            && old.peer.secret == peer.secret =>
+                    {
+                        if old.peer.username != peer.username {
+                            old.status.username.clone_from(&peer.username);
+                        }
+                        old.peer = peer;
+                        old
+                    }
+                    prior => {
+                        if let Some(prior) = prior {
+                            retired.accumulate(link_traffic(&prior.status));
+                        }
+                        Link::new(peer, Arc::clone(bridge))
+                    }
+                };
+                link.expire(enabled.load(Ordering::Acquire));
+                retained.insert(id, link);
             }
-            for (peer, bridge) in update.bridges {
-                if let Some(old) = links.insert(peer.device_id, Link::new(peer, bridge)) {
-                    retired.accumulate(link_traffic(&old.status));
-                }
+            for (_, link) in links.drain() {
+                retired.accumulate(link_traffic(&link.status));
             }
-            directory = Some(update.directory);
+            links = retained;
+            directory = Some((next, valid_until));
         }
-        let Some(d) = directory.as_ref() else {
+        // A slow master or hung reconciliation cannot keep an old pair
+        // authorized. This check belongs in the datagram worker itself.
+        if directory
+            .as_ref()
+            .is_some_and(|(_, until)| *until <= Instant::now())
+        {
+            for (_, link) in links.drain() {
+                retired.accumulate(link_traffic(&link.status));
+            }
+            directory = None;
+            statuses.lock().unwrap().clear();
+            *traffic.lock().unwrap() = retired;
+        }
+        let Some((d, valid_until)) = directory.as_ref() else {
             std::thread::sleep(Duration::from_millis(5));
             continue;
         };
         if register_at.elapsed() >= Duration::from_secs(2) {
-            register_sequence = unix_ms();
-            send(
-                &v4,
-                v6.as_ref(),
-                &encode(
-                    REGISTER,
-                    d.device_id,
-                    Uuid::nil(),
-                    register_sequence,
-                    &[],
-                    &d.relay_token,
-                ),
-                d.relay_endpoint,
-            );
-            register_at = Instant::now();
+            let seq = unix_ms();
+            let registration = encode(REGISTER, d.device_id, Uuid::nil(), seq, &[], &d.relay_token);
+            if rate_limiter.try_take(
+                Direction::Upload,
+                datagram_cost(d.relay_endpoint, registration.len()),
+            ) && send(&v4, v6.as_ref(), &registration, d.relay_endpoint)
+            {
+                register_sequence = seq;
+                register_at = Instant::now();
+            } else {
+                register_at = Instant::now() - Duration::from_millis(1900);
+            }
         }
         for socket in std::iter::once(&v4).chain(v6.iter()) {
             for _ in 0..256 {
+                if stop.load(Ordering::Acquire) || *valid_until <= Instant::now() {
+                    break;
+                }
                 let Ok((n, source)) = socket.recv_from(&mut buffer) else {
                     break;
                 };
@@ -466,22 +664,21 @@ fn run(
                     continue;
                 };
                 if header.kind == REGISTERED
+                    && header.src.is_nil()
                     && source == d.relay_endpoint
                     && header.dst == d.device_id
                 {
-                    if let Some(packet) = Packet::verify(bytes, &d.relay_token)
-                        .filter(|p| p.sequence == register_sequence)
-                    {
+                    if let Some(packet) = Packet::verify(bytes, &d.relay_token).filter(|p| {
+                        p.sequence == register_sequence
+                            && rate_limiter
+                                .try_take(Direction::Download, datagram_cost(source, bytes.len()))
+                    }) {
                         if let Ok(endpoint) = std::str::from_utf8(packet.payload)
                             .unwrap_or("")
                             .parse::<SocketAddr>()
                         {
-                            let mut list = candidates.lock().unwrap();
-                            if valid_candidate(endpoint) && !list.contains(&endpoint) {
-                                if list.len() >= 16 {
-                                    list.pop();
-                                }
-                                list.push(endpoint);
+                            if valid_candidate(endpoint) {
+                                candidates.lock().unwrap().reflected = Some(endpoint);
                             }
                         }
                     }
@@ -493,43 +690,32 @@ fn run(
                 let Some(link) = links.get_mut(&header.src) else {
                     continue;
                 };
+                let via_relay = source == d.relay_endpoint;
+                if !via_relay && !link.can_direct(enabled.load(Ordering::Acquire)) {
+                    continue;
+                }
                 let Some(packet) = Packet::verify(bytes, &link.peer.secret) else {
                     continue;
                 };
+                if packet.kind != DATA && !packet.payload.is_empty() {
+                    continue;
+                }
+                // Charge authenticated relay traffic once, including its
+                // control frames. A denied DATA is still eligible for repair.
+                if via_relay
+                    && !rate_limiter
+                        .try_take(Direction::Download, datagram_cost(source, bytes.len()))
+                {
+                    continue;
+                }
                 match packet.kind {
                     DATA => {
-                        if packet.payload.len() < 4 || packet.payload.len() > 1500 {
+                        if !(4..=1500).contains(&packet.payload.len()) {
                             continue;
                         }
-                        let via_relay = source == d.relay_endpoint;
-                        // Do not acknowledge a relay packet until its payload
-                        // has received a download token. Otherwise the sender
-                        // would remove its repair copy while the receiver
-                        // silently dropped the payload under the cap.
-                        if via_relay
-                            && !rate_limiter.try_take(Direction::Download, packet.payload.len())
-                        {
+                        let Some(delivered) = link.deliver(&packet, wg_endpoint) else {
                             continue;
-                        }
-                        if link.replay.accept(packet.sequence) {
-                            if !via_relay {
-                                // A valid direct DATA frame proves that the
-                                // path is usable even if this side had not
-                                // selected the candidate from a probe yet.
-                                link.confirm_direct(source);
-                                link.status.direct_rx_bytes = link
-                                    .status
-                                    .direct_rx_bytes
-                                    .saturating_add(packet.payload.len() as u64);
-                            } else {
-                                link.status.relay_rx_bytes = link
-                                    .status
-                                    .relay_rx_bytes
-                                    .saturating_add(packet.payload.len() as u64);
-                            }
-                            link.traffic(packet.payload);
-                            let _ = link.bridge.send_to(packet.payload, wg_endpoint);
-                        }
+                        };
                         let ack = encode(
                             ACK,
                             d.device_id,
@@ -538,44 +724,38 @@ fn run(
                             &[],
                             &link.peer.secret,
                         );
-                        if source == d.relay_endpoint {
+                        if via_relay {
+                            if delivered {
+                                link.status.relay_rx_bytes = link
+                                    .status
+                                    .relay_rx_bytes
+                                    .saturating_add(packet.payload.len() as u64);
+                            }
                             relay(&v4, v6.as_ref(), d, link, &ack, false, &rate_limiter);
                         } else {
-                            send(&v4, v6.as_ref(), &ack, source);
+                            let sent = link.can_direct(enabled.load(Ordering::Acquire))
+                                && send(&v4, v6.as_ref(), &ack, source);
+                            if delivered {
+                                link.status.direct_rx_bytes = link
+                                    .status
+                                    .direct_rx_bytes
+                                    .saturating_add(packet.payload.len() as u64);
+                                if sent {
+                                    link.confirm_direct(source);
+                                }
+                            }
                         }
                     }
-                    ACK => {
-                        let direct_attempt = link
-                            .pending
-                            .iter()
-                            .find(|pending| pending.sequence == packet.sequence)
-                            .is_some_and(|pending| pending.direct);
-                        link.pending.retain(|p| p.sequence != packet.sequence);
-                        if source != d.relay_endpoint {
-                            // Only a DATA/ACK exchange on the selected
-                            // endpoint confirms a direct path. A PROBE alone
-                            // must never make the UI report "direct". An ACK
-                            // can also be the first authenticated evidence
-                            // observed by this side, so adopt its source.
-                            link.confirm_direct(source);
-                        } else if source == d.relay_endpoint && direct_attempt {
-                            // The relay ACK means the repair copy was the one
-                            // that arrived. Count this as a failed direct
-                            // attempt even when the relay was fast enough to
-                            // beat the repair timer.
-                            link.direct_timeout();
-                        }
+                    ACK => link.acknowledge(
+                        packet.sequence,
+                        source,
+                        d.relay_endpoint,
+                        enabled.load(Ordering::Acquire),
+                    ),
+                    WAKE if via_relay && fresh(packet.sequence) && link.activity.is_none() => {
+                        link.touch();
                     }
-                    WAKE => {
-                        if fresh(packet.sequence) {
-                            link.touch();
-                        }
-                    }
-                    PROBE
-                        if enabled.load(Ordering::Relaxed)
-                            && link.peer.enabled
-                            && fresh(packet.sequence) =>
-                    {
+                    PROBE if !via_relay && fresh(packet.sequence) => {
                         let response = encode(
                             PROBED,
                             d.device_id,
@@ -586,83 +766,33 @@ fn run(
                         );
                         send(&v4, v6.as_ref(), &response, source);
                     }
-                    PROBED
-                        if source != d.relay_endpoint
-                            && enabled.load(Ordering::Relaxed)
-                            && link.peer.enabled =>
-                    {
-                        if let Some((_, _, sent)) = link
-                            .probes
-                            .iter()
-                            .find(|(seq, ep, _)| {
-                                *seq == packet.sequence && *ep == source && fresh(*seq)
-                            })
-                            .copied()
-                        {
-                            let latency = sent.elapsed().as_millis() as u64;
-                            let blocked = link
-                                .direct_blocked_until
-                                .is_some_and(|until| until > Instant::now());
-                            if blocked {
-                                link.probes.retain(|(seq, ep, _)| {
-                                    *seq != packet.sequence || *ep != source
-                                });
-                                continue;
+                    PROBED if !via_relay && link.accept_probe_reply(packet.sequence, source) => {
+                        // The first handshake can still be in the relay queue.
+                        // Retry that same sequence on the candidate immediately.
+                        for pending in &mut link.pending {
+                            if pending.direct.is_none()
+                                && enabled.load(Ordering::Acquire)
+                                && send(&v4, v6.as_ref(), &pending.packet, source)
+                            {
+                                pending.direct = Some(source);
+                                pending.sent = Instant::now();
+                                link.status.direct_tx_bytes =
+                                    link.status.direct_tx_bytes.saturating_add(
+                                        Packet::parse(&pending.packet)
+                                            .map_or(0, |p| p.payload.len() as u64),
+                                    );
                             }
-
-                            // Require two consecutive replies from the same
-                            // candidate before selecting it. NAT mappings can
-                            // briefly answer a stale probe while the next
-                            // packet is routed elsewhere.
-                            if link.direct_probe_endpoint == Some(source) {
-                                link.direct_probe_streak =
-                                    link.direct_probe_streak.saturating_add(1);
-                            } else {
-                                link.direct_probe_endpoint = Some(source);
-                                link.direct_probe_streak = 1;
-                            }
-
-                            let current = link.direct.map(|(endpoint, _)| endpoint);
-                            let can_replace = current.is_none()
-                                || current == Some(source)
-                                || !link.direct_confirmed;
-                            if can_replace && link.direct_probe_streak >= 2 {
-                                let new_path = current != Some(source);
-                                link.direct = Some((source, Instant::now()));
-                                link.direct_failures = 0;
-                                link.status.latency_ms = Some(latency);
-                                link.probing = None;
-                                link.direct_blocked_until = None;
-                                if new_path {
-                                    link.direct_confirmed = false;
-                                    // The initial WG handshake may still be in
-                                    // the relay queue. Deliver it immediately
-                                    // on a candidate path; the real DATA ACK
-                                    // below decides whether it is promoted to
-                                    // the stable direct state.
-                                    for pending in &mut link.pending {
-                                        if !pending.direct {
-                                            send(&v4, v6.as_ref(), &pending.packet, source);
-                                            pending.direct = true;
-                                            pending.sent = Instant::now();
-                                            link.status.direct_tx_bytes +=
-                                                Packet::parse(&pending.packet)
-                                                    .map_or(0, |p| p.payload.len() as u64);
-                                        }
-                                    }
-                                }
-                            }
-                            link.probes
-                                .retain(|(seq, ep, _)| *seq != packet.sequence || *ep != source);
                         }
                     }
                     _ => {}
                 }
             }
         }
-        let feature = enabled.load(Ordering::Relaxed);
         for link in links.values_mut() {
-            link.expire(feature);
+            if stop.load(Ordering::Acquire) || *valid_until <= Instant::now() {
+                break;
+            }
+            link.expire(enabled.load(Ordering::Acquire));
             for _ in 0..64 {
                 let Ok((n, source)) = link.bridge.recv_from(&mut buffer) else {
                     break;
@@ -681,12 +811,17 @@ fn run(
                     &buffer[..n],
                     &link.peer.secret,
                 );
-                if let Some((endpoint, _)) = link.direct {
-                    send(&v4, v6.as_ref(), &packet, endpoint);
-                    link.status.direct_tx_bytes += n as u64;
+                let direct = link.direct.map(|(ep, _)| ep).filter(|ep| {
+                    link.can_direct(enabled.load(Ordering::Acquire))
+                        && send(&v4, v6.as_ref(), &packet, *ep)
+                });
+                let relayed = if direct.is_some() {
+                    link.status.direct_tx_bytes =
+                        link.status.direct_tx_bytes.saturating_add(n as u64);
+                    false
                 } else {
-                    relay(&v4, v6.as_ref(), d, link, &packet, true, &rate_limiter);
-                }
+                    relay(&v4, v6.as_ref(), d, link, &packet, true, &rate_limiter)
+                };
                 if link.pending.len() >= 256 {
                     if let Some(old) = link.pending.pop_front() {
                         relay(&v4, v6.as_ref(), d, link, &old.packet, true, &rate_limiter);
@@ -696,7 +831,8 @@ fn run(
                     sequence,
                     packet,
                     sent: Instant::now(),
-                    direct: link.direct.is_some(),
+                    direct,
+                    relayed,
                     attempts: 0,
                 });
                 if first {
@@ -717,7 +853,7 @@ fn run(
                 .is_some_and(|p| p.sent.elapsed() >= link.repair_delay())
             {
                 let mut pending = link.pending.pop_front().unwrap();
-                relay(
+                pending.relayed |= relay(
                     &v4,
                     v6.as_ref(),
                     d,
@@ -726,21 +862,17 @@ fn run(
                     true,
                     &rate_limiter,
                 );
-                if pending.direct && link.direct.is_some() {
-                    // Do not tear down a path because of one lost data frame.
-                    // Probes and successfully acknowledged frames reset this
-                    // counter; three consecutive failures switch active
-                    // traffic back to the authenticated relay.
+                if pending.direct.is_some() && pending.direct == link.direct.map(|(ep, _)| ep) {
                     link.direct_timeout();
                 }
-                pending.direct = false;
+                pending.direct = None;
                 pending.attempts += 1;
                 pending.sent = Instant::now();
                 if pending.attempts < 25 {
                     link.pending.push_back(pending);
                 }
             }
-            if link.activity.is_some() && feature && link.peer.enabled {
+            if link.activity.is_some() && link.can_direct(enabled.load(Ordering::Acquire)) {
                 let delay = if link.direct.is_some()
                     || link
                         .probing
@@ -761,28 +893,35 @@ fn run(
                             &[],
                             &link.peer.secret,
                         );
-                        send(&v4, v6.as_ref(), &probe, *endpoint);
-                        link.probes.push_back((seq, *endpoint, Instant::now()));
+                        if *endpoint != d.relay_endpoint
+                            && send(&v4, v6.as_ref(), &probe, *endpoint)
+                        {
+                            link.probes.push_back((seq, *endpoint, Instant::now()));
+                        }
                     }
                     link.probes
                         .retain(|(_, _, t)| t.elapsed() < Duration::from_secs(2));
                     link.probe_at = Instant::now();
                 }
             }
-            link.status.path = link.display_path(feature).into();
-            link.status.direct_endpoint = link.direct.map(|(ep, _)| ep.to_string());
-            if link.direct.is_none() {
-                link.status.latency_ms = None;
-            }
-            link.status.last_activity_ms = link.activity.map(|t| t.elapsed().as_millis() as u64);
         }
         if publish_at.elapsed() >= Duration::from_millis(200) {
+            let feature = enabled.load(Ordering::Acquire);
             let mut totals = retired;
+            let mut output = Vec::with_capacity(links.len());
             for link in links.values() {
                 totals.accumulate(link_traffic(&link.status));
+                let mut status = link.status.clone();
+                status.path = link.display_path(feature).into();
+                if link.can_direct(feature) {
+                    status.direct_endpoint = link.direct.map(|(ep, _)| ep.to_string());
+                } else {
+                    status.latency_ms = None;
+                }
+                status.last_activity_ms = link.activity.map(|t| t.elapsed().as_millis() as u64);
+                output.push(status);
             }
             *traffic.lock().unwrap() = totals;
-            let mut output: Vec<_> = links.values().map(|l| l.status.clone()).collect();
             output.sort_by(|a, b| a.device_id.cmp(&b.device_id));
             *statuses.lock().unwrap() = output;
             publish_at = Instant::now();
@@ -815,10 +954,16 @@ fn underlay(v4: &UdpSocket, v6: Option<&UdpSocket>) -> Result<Vec<SocketAddr>, S
         family: u8,
     }
     let command="$r=@();foreach($f in @(4,6)){$prefix=if($f -eq 4){'0.0.0.0/0'}else{'::/0'};$route=Get-NetRoute -DestinationPrefix $prefix -ErrorAction SilentlyContinue | Where-Object {$_.InterfaceAlias -notlike '*pmman*'} | Sort-Object RouteMetric | Select-Object -First 1;if($route){Get-NetIPAddress -InterfaceIndex $route.InterfaceIndex -ErrorAction SilentlyContinue | Where-Object {$_.AddressState -eq 'Preferred' -and $_.IPAddress -notlike 'fe80:*'} | ForEach-Object {$r+=@{index=$route.InterfaceIndex;address=$_.IPAddress;family=$f}}}};ConvertTo-Json -InputObject @($r) -Compress";
-    let output = super::hidden_command("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", command])
-        .output()
-        .map_err(|e| e.to_string())?;
+    let output = crate::command_output_timeout(
+        super::hidden_command("powershell.exe").args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            command,
+        ]),
+        std::time::Duration::from_secs(5),
+    )
+    .map_err(|e| e.to_string())?;
     let interfaces: Vec<Interface> =
         serde_json::from_slice(&output.stdout).map_err(|e| format!("读取公网接口失败：{e}"))?;
     let mut result = Vec::new();
@@ -871,352 +1016,4 @@ fn underlay(_: &UdpSocket, _: Option<&UdpSocket>) -> Result<Vec<SocketAddr>, Str
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn active_links_survive_and_idle_links_expire() {
-        let peer = Peer {
-            device_id: Uuid::new_v4(),
-            username: "a".into(),
-            public_key: "key".into(),
-            ipv4: "10.88.0.10".into(),
-            ipv6: "fd88::10".into(),
-            enabled: true,
-            candidates: vec![],
-            secret: "secret".into(),
-        };
-        let mut link = Link::new(peer, UdpSocket::bind("127.0.0.1:0").unwrap());
-        assert!(link.activity.is_none());
-        link.touch();
-        link.direct = Some(("192.0.2.1:4000".parse().unwrap(), Instant::now()));
-        link.expire(true);
-        assert!(link.direct.is_some());
-        link.expire(false);
-        assert!(link.direct.is_none());
-        assert_eq!(link.status.fallback_count, 1);
-        assert!(link.activity.is_some());
-        link.activity = Some(Instant::now() - IDLE);
-        link.expire(true);
-        assert!(link.activity.is_none());
-        assert_eq!(link.status.path, "idle");
-    }
-    #[test]
-    fn maintenance_packets_do_not_extend_business_idle_and_rtt_controls_repair() {
-        let peer = Peer {
-            device_id: Uuid::new_v4(),
-            username: "a".into(),
-            public_key: "key".into(),
-            ipv4: "10.88.0.10".into(),
-            ipv6: "fd88::10".into(),
-            enabled: true,
-            candidates: vec![],
-            secret: "secret".into(),
-        };
-        let mut link = Link::new(peer, UdpSocket::bind("127.0.0.1:0").unwrap());
-        let old = Instant::now() - IDLE;
-        link.activity = Some(old);
-        let mut keepalive = [0; 32];
-        keepalive[0] = 4;
-        link.traffic(&keepalive);
-        link.traffic(&[1; 148]);
-        assert_eq!(link.activity, Some(old));
-        link.expire(true);
-        assert!(link.activity.is_none());
-        let mut data = [0; 64];
-        data[0] = 4;
-        link.traffic(&data);
-        assert!(link.activity.is_some());
-        link.status.latency_ms = Some(300);
-        assert!(link.repair_delay() >= Duration::from_millis(940));
-        assert!(link.direct_lease() >= Duration::from_secs(2));
-        link.status.latency_ms = Some(u64::MAX);
-        assert_eq!(link.repair_delay(), Duration::from_secs(1));
-    }
-    #[test]
-    fn direct_path_has_loss_hysteresis() {
-        let peer = Peer {
-            device_id: Uuid::new_v4(),
-            username: "loss-test".into(),
-            public_key: "key".into(),
-            ipv4: "10.88.0.10".into(),
-            ipv6: "fd88::10".into(),
-            enabled: true,
-            candidates: vec![],
-            secret: "secret".into(),
-        };
-        let mut link = Link::new(peer, UdpSocket::bind("127.0.0.1:0").unwrap());
-        link.direct = Some(("198.51.100.10:4000".parse().unwrap(), Instant::now()));
-        link.direct_timeout();
-        link.direct_timeout();
-        assert!(link.direct.is_some());
-        assert_eq!(link.status.fallback_count, 0);
-        link.direct_timeout();
-        assert!(link.direct.is_none());
-        assert_eq!(link.status.fallback_count, 1);
-    }
-    #[test]
-    fn udp_probe_candidate_is_not_reported_as_direct_before_data_ack() {
-        let peer = Peer {
-            device_id: Uuid::new_v4(),
-            username: "probe-only".into(),
-            public_key: "key".into(),
-            ipv4: "10.88.0.10".into(),
-            ipv6: "fd88::10".into(),
-            enabled: true,
-            candidates: vec![],
-            secret: "secret".into(),
-        };
-        let mut link = Link::new(peer, UdpSocket::bind("127.0.0.1:0").unwrap());
-        link.touch();
-        link.direct = Some(("198.51.100.10:4000".parse().unwrap(), Instant::now()));
-        assert_eq!(link.display_path(true), "probing");
-        link.confirm_direct("198.51.100.10:4000".parse().unwrap());
-        assert_eq!(link.display_path(true), "direct");
-    }
-
-    #[test]
-    fn authenticated_direct_packet_adopts_endpoint_before_local_probe() {
-        let peer = Peer {
-            device_id: Uuid::new_v4(),
-            username: "remote-first".into(),
-            public_key: "key".into(),
-            ipv4: "10.88.0.10".into(),
-            ipv6: "fd88::10".into(),
-            enabled: true,
-            candidates: vec![],
-            secret: "secret".into(),
-        };
-        let mut link = Link::new(peer, UdpSocket::bind("127.0.0.1:0").unwrap());
-        link.touch();
-        let endpoint = "198.51.100.11:4001".parse().unwrap();
-        assert!(link.direct.is_none());
-        link.confirm_direct(endpoint);
-        assert_eq!(link.direct, Some((endpoint, link.direct.unwrap().1)));
-        assert_eq!(link.display_path(true), "direct");
-    }
-
-    #[test]
-    fn three_relay_repairs_block_a_flapping_direct_candidate() {
-        let peer = Peer {
-            device_id: Uuid::new_v4(),
-            username: "relay-repair".into(),
-            public_key: "key".into(),
-            ipv4: "10.88.0.10".into(),
-            ipv6: "fd88::10".into(),
-            enabled: true,
-            candidates: vec![],
-            secret: "secret".into(),
-        };
-        let mut link = Link::new(peer, UdpSocket::bind("127.0.0.1:0").unwrap());
-        link.touch();
-        link.direct = Some(("198.51.100.10:4000".parse().unwrap(), Instant::now()));
-        link.direct_confirmed = true;
-        link.direct_timeout();
-        link.direct_timeout();
-        assert!(link.direct.is_some());
-        link.direct_timeout();
-        assert!(link.direct.is_none());
-        assert!(link.direct_blocked_until.is_some());
-        assert_eq!(link.display_path(true), "probing");
-    }
-
-    #[test]
-    fn actual_datagrams_start_on_demand_switch_direct_and_fall_back_without_reinstall() {
-        let a = Uuid::new_v4();
-        let b = Uuid::new_v4();
-        let wg_a = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let wg_b = UdpSocket::bind("127.0.0.1:0").unwrap();
-        wg_a.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        wg_b.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let ua = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let ub = UdpSocket::bind("127.0.0.1:0").unwrap();
-        ua.set_nonblocking(true).unwrap();
-        ub.set_nonblocking(true).unwrap();
-        let ea = ua.local_addr().unwrap();
-        let eb = ub.local_addr().unwrap();
-        let ba = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let bb = UdpSocket::bind("127.0.0.1:0").unwrap();
-        ba.set_nonblocking(true).unwrap();
-        bb.set_nonblocking(true).unwrap();
-        let bridge_a = ba.local_addr().unwrap();
-        let pa = Peer {
-            device_id: a,
-            username: "a".into(),
-            public_key: "ka".into(),
-            ipv4: "10.88.0.10".into(),
-            ipv6: "fd88::10".into(),
-            enabled: true,
-            candidates: vec![ea],
-            secret: "pair".into(),
-        };
-        let pb = Peer {
-            device_id: b,
-            username: "b".into(),
-            public_key: "kb".into(),
-            ipv4: "10.88.0.11".into(),
-            ipv6: "fd88::11".into(),
-            enabled: true,
-            candidates: vec![eb],
-            secret: "pair".into(),
-        };
-        let relay_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        relay_socket.set_nonblocking(true).unwrap();
-        let relay_ep = relay_socket.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let enabled_a = Arc::new(AtomicBool::new(true));
-        let enabled_b = Arc::new(AtomicBool::new(true));
-        let sa = Arc::new(Mutex::new(vec![]));
-        let sb = Arc::new(Mutex::new(vec![]));
-        let (ta, ra) = mpsc::channel();
-        let (tb, rb) = mpsc::channel();
-        ta.send(Update {
-            directory: Directory {
-                node_id: "gateway".into(),
-                rate_limit: Default::default(),
-                relay_node_id: "relay".into(),
-                relay_rate_limit: Default::default(),
-                device_id: a,
-                relay_endpoint: relay_ep,
-                relay_token: "a".into(),
-                peers: vec![pb.clone()],
-                refresh_ms: 1000,
-            },
-            bridges: vec![(pb, ba)],
-        })
-        .unwrap();
-        tb.send(Update {
-            directory: Directory {
-                node_id: "gateway".into(),
-                rate_limit: Default::default(),
-                relay_node_id: "relay".into(),
-                relay_rate_limit: Default::default(),
-                device_id: b,
-                relay_endpoint: relay_ep,
-                relay_token: "b".into(),
-                peers: vec![pa.clone()],
-                refresh_ms: 1000,
-            },
-            bridges: vec![(pa, bb)],
-        })
-        .unwrap();
-        let mut registry = RelayRegistry::default();
-        registry.update(vec![
-            RelayPeer {
-                device_id: a,
-                token: "a".into(),
-            },
-            RelayPeer {
-                device_id: b,
-                token: "b".into(),
-            },
-        ]);
-        let sr = Arc::clone(&stop);
-        let drop_relay_data = Arc::new(AtomicBool::new(true));
-        let drop_data = Arc::clone(&drop_relay_data);
-        let relay_worker = std::thread::spawn(move || {
-            let mut buf = [0u8; MAX_DATAGRAM + 1];
-            while !sr.load(Ordering::Relaxed) {
-                if let Ok((n, source)) = relay_socket.recv_from(&mut buf) {
-                    if let Some((data, dest)) = registry.handle(&buf[..n], source) {
-                        if drop_data.load(Ordering::Relaxed)
-                            && Packet::parse(&data).is_some_and(|p| p.kind == DATA)
-                        {
-                            continue;
-                        }
-                        relay_socket.send_to(&data, dest).unwrap();
-                    }
-                } else {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
-        });
-        let s = Arc::clone(&stop);
-        let e = Arc::clone(&enabled_a);
-        let statuses = Arc::clone(&sa);
-        let limited_a = RateLimiter::new(NodeRateLimit {
-            upload_mbps: 1,
-            download_mbps: 1,
-        });
-        let limited_a_for_worker = Arc::clone(&limited_a);
-        let port = wg_a.local_addr().unwrap().port();
-        let wa = std::thread::spawn(move || {
-            run(
-                ua,
-                None,
-                port,
-                s,
-                e,
-                ra,
-                statuses,
-                Arc::new(Mutex::new(vec![])),
-                limited_a_for_worker,
-                Arc::new(Mutex::new(pmman_protocol::TrafficStats::default())),
-            )
-        });
-        let s = Arc::clone(&stop);
-        let e = Arc::clone(&enabled_b);
-        let statuses = Arc::clone(&sb);
-        let limited_b = RateLimiter::new(NodeRateLimit {
-            upload_mbps: 1,
-            download_mbps: 1,
-        });
-        let limited_b_for_worker = Arc::clone(&limited_b);
-        let port = wg_b.local_addr().unwrap().port();
-        let wb = std::thread::spawn(move || {
-            run(
-                ub,
-                None,
-                port,
-                s,
-                e,
-                rb,
-                statuses,
-                Arc::new(Mutex::new(vec![])),
-                limited_b_for_worker,
-                Arc::new(Mutex::new(pmman_protocol::TrafficStats::default())),
-            )
-        });
-        let outcome = std::panic::catch_unwind(|| {
-            std::thread::sleep(Duration::from_millis(300));
-            assert_eq!(sa.lock().unwrap()[0].path, "idle");
-            let mut buf = [0u8; 128];
-            let first_sent = Instant::now();
-            wg_a.send_to(b"first encrypted WG datagram", bridge_a)
-                .unwrap();
-            let (n, _) = wg_b.recv_from(&mut buf).unwrap();
-            assert_eq!(&buf[..n], b"first encrypted WG datagram");
-            assert!(first_sent.elapsed() < Duration::from_secs(2));
-            drop_relay_data.store(false, Ordering::Release);
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while sa.lock().unwrap()[0].path != "direct" && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            assert_eq!(sa.lock().unwrap()[0].path, "direct");
-            // Exhaust the node relay budget. The following direct packet must
-            // still arrive immediately because the direct branch never calls
-            // the node limiter.
-            assert!(limited_a.try_take(crate::limiter::Direction::Upload, 12_500));
-            let direct_sent = Instant::now();
-            wg_a.send_to(b"direct encrypted WG datagram", bridge_a)
-                .unwrap();
-            let (n, _) = wg_b.recv_from(&mut buf).unwrap();
-            assert_eq!(&buf[..n], b"direct encrypted WG datagram");
-            assert!(direct_sent.elapsed() < Duration::from_millis(500));
-            enabled_a.store(false, Ordering::Release);
-            std::thread::sleep(Duration::from_millis(20));
-            wg_a.send_to(b"relay after toggle", bridge_a).unwrap();
-            let (n, _) = wg_b.recv_from(&mut buf).unwrap();
-            assert_eq!(&buf[..n], b"relay after toggle");
-            std::thread::sleep(Duration::from_millis(250));
-            let status = sa.lock().unwrap()[0].clone();
-            assert_eq!(status.path, "relay");
-            assert!(status.direct_tx_bytes > 0);
-            assert!(status.relay_tx_bytes > 0);
-        });
-        stop.store(true, Ordering::Release);
-        wa.join().unwrap();
-        wb.join().unwrap();
-        relay_worker.join().unwrap();
-        outcome.unwrap();
-    }
-}
+mod tests;

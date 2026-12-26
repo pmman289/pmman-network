@@ -20,6 +20,7 @@ import {
 import { forwardStateLabel } from "../utils/presentation";
 import type { PortForward, PortForwardProtocol } from "../types/client";
 import StatusNotice from "../components/StatusNotice.vue";
+import ClientDialog from "../components/ClientDialog.vue";
 
 const {
   status,
@@ -41,6 +42,30 @@ const portInput = ref<HTMLInputElement>();
 const createButton = ref<HTMLButtonElement>();
 const completed = ref("");
 const releasing = ref("");
+const candidate = ref<PortForward | null>(null);
+const showHistory = ref(false);
+const currentLeases = computed(() =>
+  status.value.portForwards.filter(
+    (item) => !["released", "expired"].includes(item.state),
+  ),
+);
+const history = computed(() =>
+  status.value.portForwards.filter((item) =>
+    ["released", "expired"].includes(item.state),
+  ),
+);
+const visibleLeases = computed(() =>
+  showHistory.value ? history.value : currentLeases.value,
+);
+watch(
+  () => status.value.userId,
+  () => {
+    candidate.value = null;
+    showHistory.value = false;
+    completed.value = "";
+  },
+);
+
 const entries = computed(() =>
   forwardChoices(status.value.nodes, status.value.portForwardEntries),
 );
@@ -73,6 +98,13 @@ const problem = computed(() => {
     return "没有符合当前协议的可用入口，请调整协议或刷新后重试。";
   if (port.value !== "" && !validPort(port.value))
     return "目标端口须为 1 到 65535 之间的整数。";
+  if (
+    quota.value.allowedTargetPorts &&
+    (!quota.value.allowedTargetPorts.length ||
+      (validPort(port.value) &&
+        !quota.value.allowedTargetPorts.includes(port.value)))
+  )
+    return "该目标端口未获授权，请选择允许的端口。";
   return "";
 });
 function publicAddress(forward: PortForward) {
@@ -106,17 +138,26 @@ async function submit() {
   );
   if (ok) {
     await toggleForm();
-    completed.value = "已创建端口转发。";
+    showHistory.value = false;
+    completed.value = "已提交端口转发，请查看节点同步状态。";
   }
 }
-async function release(forward: PortForward) {
-  if (busy.value) return;
+async function release() {
+  const forward = candidate.value;
+  if (!forward || busy.value) return;
   releasing.value = forward.forward_id;
   completed.value = "";
   try {
-    if (await releaseForward(forward.forward_id))
-      completed.value = "转发已释放。";
+    if (await releaseForward(forward.forward_id)) {
+      const waiting = currentLeases.value.some(
+        (f) => f.forward_id === forward.forward_id,
+      );
+      completed.value = waiting
+        ? "已提交释放请求，等待节点确认。"
+        : "已提交释放请求。";
+    }
   } finally {
+    candidate.value = null;
     releasing.value = "";
   }
 }
@@ -176,6 +217,10 @@ watch(connected, (value) => {
   >
     <div class="section-heading">
       <h2>创建端口转发</h2>
+      <small v-if="quota.allowedTargetPorts"
+        >允许的目标端口 ·
+        {{ quota.allowedTargetPorts.join("、") || "无" }}</small
+      >
       <p>公网端口由主控分配。请确认目标服务可以对公网开放。</p>
     </div>
     <div class="field">
@@ -260,12 +305,21 @@ watch(connected, (value) => {
     {{ feedback || completed }}
   </p>
   <section aria-labelledby="leases-title">
-    <h2 id="leases-title">
-      我的转发 <span class="muted">{{ status.portForwards.length }}</span>
-    </h2>
-    <div v-if="status.portForwards.length" class="rows">
+    <h2 id="leases-title">我的转发</h2>
+    <div class="tabs" role="group" aria-label="转发记录">
+      <button :aria-pressed="!showHistory" @click="showHistory = false">
+        当前 · {{ currentLeases.length }}
+      </button>
+      <button :aria-pressed="showHistory" @click="showHistory = true">
+        历史 · {{ history.length }}
+      </button>
+    </div>
+    <p v-if="showHistory" class="muted">
+      已释放或过期的地址可能已重新分配，请勿继续使用。
+    </p>
+    <div v-if="visibleLeases.length" class="rows">
       <article
-        v-for="forward in status.portForwards"
+        v-for="forward in visibleLeases"
         :key="forward.forward_id"
         class="lease spread"
       >
@@ -273,6 +327,7 @@ watch(connected, (value) => {
           <div class="line">
             <strong class="mono">{{ publicAddress(forward) }}</strong>
             <button
+              v-if="forward.state === 'active'"
               class="icon-button"
               :aria-label="`复制公网地址 ${publicAddress(forward)}`"
               @click="copy(publicAddress(forward), '公网地址')"
@@ -299,15 +354,53 @@ watch(connected, (value) => {
           class="button destructive"
           :title="`释放 ${publicAddress(forward)}，将停止从该入口访问本机`"
           :disabled="busy || forward.state === 'releasing'"
-          @click="release(forward)"
+          @click="candidate = forward"
         >
-          {{ releasing === forward.forward_id ? "释放中…" : "释放" }}
+          {{
+            releasing === forward.forward_id || forward.state === "releasing"
+              ? "释放中…"
+              : "释放"
+          }}
         </button>
       </article>
     </div>
     <div v-else class="empty">
       <Layers3 :size="26" />
-      <p>{{ refreshing ? "正在同步转发列表…" : "暂无端口转发" }}</p>
+      <p>
+        {{
+          refreshing
+            ? "正在同步转发列表…"
+            : showHistory
+              ? "暂无历史记录"
+              : "暂无端口转发"
+        }}
+      </p>
     </div>
   </section>
+  <ClientDialog
+    v-if="candidate"
+    title="释放端口转发"
+    close-label="取消释放"
+    :pending="!!releasing"
+    :dismiss="() => (candidate = null)"
+  >
+    <p>释放后将停止通过以下公网地址访问目标端口。节点确认后，额度才会恢复。</p>
+    <p class="mono">
+      {{ candidate.protocols.join(" + ").toUpperCase() }} ·
+      {{ publicAddress(candidate) }} →
+      {{ endpoint(candidate.target_address, candidate.target_port) }}
+    </p>
+    <template #footer>
+      <button class="button" :disabled="!!releasing" @click="candidate = null">
+        取消
+      </button>
+      <button
+        class="button danger"
+        :disabled="busy || !!releasing"
+        @click="release"
+      >
+        {{ releasing ? "正在提交…" : "确认释放" }}
+      </button>
+    </template>
+  </ClientDialog>
 </template>

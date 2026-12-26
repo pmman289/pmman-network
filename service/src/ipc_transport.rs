@@ -46,7 +46,7 @@ use tokio::{
 };
 
 /// Maximum wire request size, including the terminating LF (and CR if present).
-pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
+pub const MAX_REQUEST_BYTES: usize = pmman_protocol::IPC_MAX_REQUEST;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TransportConfig {
@@ -82,6 +82,7 @@ pub enum TransportError {
     HandlerPanicked,
     HandlerCancelled,
     InvalidResponse,
+    ResponseTooLarge,
     WriteTimeout,
     Write(io::ErrorKind),
 }
@@ -99,6 +100,7 @@ impl fmt::Display for TransportError {
             Self::HandlerPanicked => f.write_str("IPC blocking worker panicked"),
             Self::HandlerCancelled => f.write_str("IPC blocking worker was cancelled"),
             Self::InvalidResponse => f.write_str("IPC response serialization failed"),
+            Self::ResponseTooLarge => f.write_str("IPC response exceeds the client frame limit"),
             Self::WriteTimeout => f.write_str("IPC response write timed out"),
             Self::Write(kind) => write!(f, "IPC response write failed ({kind:?})"),
         }
@@ -169,6 +171,9 @@ impl IpcTransport {
                     let response = handler(request);
                     let mut bytes = serde_json::to_vec(&response)
                         .map_err(|_| TransportError::InvalidResponse)?;
+                    if bytes.len() >= pmman_protocol::IPC_MAX_RESPONSE {
+                        return Err(TransportError::ResponseTooLarge);
+                    }
                     bytes.push(b'\n');
                     Ok::<_, TransportError>(bytes)
                 })

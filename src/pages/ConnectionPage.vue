@@ -53,11 +53,13 @@ const action = computed(() =>
     ? "断开中…"
     : connecting.value
       ? "连接中…"
-      : connected.value
-        ? "断开连接"
-        : failed.value
-          ? "重新连接"
-          : "连接内网",
+      : status.value.cleanupPending
+        ? "重试清理"
+        : connected.value
+          ? "断开连接"
+          : failed.value
+            ? "重新连接"
+            : "连接内网",
 );
 const hint = computed(() => {
   if (unavailable.value) return "等待后台服务恢复";
@@ -67,6 +69,8 @@ const hint = computed(() => {
     return status.value.state === "connecting"
       ? status.value.message
       : "正在建立安全连接…";
+  if (status.value.cleanupPending)
+    return "隧道或路由尚未清理完成，可重试或上报诊断日志。";
   if (connected.value) return "WireGuard 加密连接";
   if (status.value.clientUpdate.mandatory)
     return "当前版本需要更新，安装后可连接。";
@@ -142,7 +146,12 @@ function goSettings() {
         {{ cancellationPending ? "正在取消…" : "取消连接" }}
       </button>
       <button
-        v-else-if="status.clientUpdate.mandatory && !connected && !working"
+        v-else-if="
+          status.clientUpdate.mandatory &&
+          !status.cleanupPending &&
+          !connected &&
+          !working
+        "
         class="button primary large"
         @click="panel = 'update'"
       >
@@ -171,7 +180,7 @@ function goSettings() {
     <span v-if="selectedNode && (connected || !automatic)" class="line metric">
       <Wifi :size="15" />{{ latency(selectedNode) }}
     </span>
-    <span v-else class="muted">优先选择低延迟入口</span>
+    <span v-else class="muted">低延迟优先</span>
     <ChevronRight :size="17" />
   </button>
   <section aria-labelledby="addresses">

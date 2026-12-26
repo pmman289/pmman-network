@@ -2,6 +2,12 @@ use pmman_protocol::NodeRateLimit;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// Account the outer IP and UDP headers on the public leg. Loopback traffic
+/// between WireGuard and the proxy is never charged a second time.
+pub fn datagram_cost(endpoint: std::net::SocketAddr, bytes: usize) -> usize {
+    bytes.saturating_add(if endpoint.is_ipv4() { 28 } else { 48 })
+}
+
 #[derive(Clone, Copy)]
 pub enum Direction {
     Upload,
@@ -67,24 +73,36 @@ impl RateLimiter {
     }
 
     pub fn set_limits(&self, limits: NodeRateLimit) {
-        *self.limits.lock().expect("rate limit poisoned") = limits;
-        let upload_capacity = capacity(bytes_per_second(limits.upload_mbps));
-        let mut upload = self.upload.lock().expect("rate bucket poisoned");
-        upload.tokens = upload.tokens.min(upload_capacity);
-        let download_capacity = capacity(bytes_per_second(limits.download_mbps));
-        let mut download = self.download.lock().expect("rate bucket poisoned");
-        download.tokens = download.tokens.min(download_capacity);
+        let mut current = self.limits.lock().expect("rate limit poisoned");
+        if *current == limits {
+            return;
+        }
+        // Accrue the elapsed interval at its original rate before switching.
+        // In particular, an idle unlimited period cannot mint a full burst
+        // when the operator first enables a cap.
+        for direction in [Direction::Upload, Direction::Download] {
+            let mut bucket = self.bucket(direction).lock().expect("rate bucket poisoned");
+            refill(
+                &mut bucket,
+                bytes_per_second(limit_for_direction(*current, direction)),
+            );
+            let capacity = capacity(bytes_per_second(limit_for_direction(limits, direction)));
+            bucket.tokens = bucket.tokens.min(capacity);
+        }
+        *current = limits;
     }
 
     /// Non-blocking admission for the P2P relay worker. A denied datagram is
     /// retried by the existing WireGuard repair queue; direct traffic never
     /// calls this method and is therefore never rate limited.
     pub fn try_take(&self, direction: Direction, bytes: usize) -> bool {
-        let rate = bytes_per_second(self.limit(direction));
+        let limits = self.limits.lock().expect("rate limit poisoned");
+        let rate = bytes_per_second(limit_for_direction(*limits, direction));
         if rate == 0.0 {
             return true;
         }
         let mut bucket = self.bucket(direction).lock().expect("rate bucket poisoned");
+        drop(limits);
         refill(&mut bucket, rate);
         let needed = bytes as f64;
         if bucket.tokens >= needed {
@@ -111,12 +129,14 @@ impl RateLimiter {
             if cancellation.is_cancelled() {
                 return false;
             }
-            let rate = bytes_per_second(self.limit(direction));
+            let limits = self.limits.lock().expect("rate limit poisoned");
+            let rate = bytes_per_second(limit_for_direction(*limits, direction));
             if rate == 0.0 {
                 return !cancellation.is_cancelled();
             }
             let wait = {
                 let mut bucket = self.bucket(direction).lock().expect("rate bucket poisoned");
+                drop(limits);
                 refill(&mut bucket, rate);
                 if cancellation.is_cancelled() {
                     return false;
@@ -136,11 +156,6 @@ impl RateLimiter {
                 return false;
             }
         }
-    }
-
-    fn limit(&self, direction: Direction) -> u32 {
-        let limits = self.limits();
-        limit_for_direction(limits, direction)
     }
 
     fn bucket(&self, direction: Direction) -> &Mutex<Bucket> {
@@ -180,6 +195,27 @@ fn refill(bucket: &mut Bucket, rate: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_cost_includes_outer_ip_and_udp_once() {
+        assert_eq!(datagram_cost("192.0.2.1:8".parse().unwrap(), 123), 151);
+        assert_eq!(datagram_cost("[2001:db8::1]:8".parse().unwrap(), 123), 171);
+    }
+
+    #[test]
+    fn capped_transition_does_not_reprice_an_unlimited_idle_interval() {
+        let limiter = RateLimiter::new(NodeRateLimit::default());
+        limiter.upload.lock().unwrap().at = Instant::now() - Duration::from_secs(5);
+        limiter.set_limits(NodeRateLimit {
+            upload_mbps: 1,
+            download_mbps: 0,
+        });
+        assert_eq!(limiter.upload.lock().unwrap().tokens, 0.0);
+        let same = limiter.limits();
+        limiter.upload.lock().unwrap().tokens = 10.0;
+        limiter.set_limits(same);
+        assert_eq!(limiter.upload.lock().unwrap().tokens, 10.0);
+    }
     use std::sync::mpsc;
 
     #[test]

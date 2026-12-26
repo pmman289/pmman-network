@@ -88,7 +88,7 @@ try{
         Check $response.status.p2pEnabled 'p2p-default-enabled-on-clean-machine'
     }finally{$pipe.Dispose()}
     $uninstallRoots=@('HKLM:/SOFTWARE/Microsoft/Windows/CurrentVersion/Uninstall/*','HKLM:/SOFTWARE/WOW6432Node/Microsoft/Windows/CurrentVersion/Uninstall/*')
-    $entries=@(Get-ItemProperty $uninstallRoots -ErrorAction SilentlyContinue|Where-Object {$_.DisplayName -like '*PMMan*' -or $_.DisplayName -eq 'WireGuard'})
+    $entries=@(Get-ItemProperty $uninstallRoots -ErrorAction SilentlyContinue|Where-Object {$_.SystemComponent -ne 1 -and ($_.DisplayName -like '*PMMan*' -or $_.DisplayName -eq 'WireGuard')})
     $result.userEntries=@($entries|ForEach-Object DisplayName)
     Check (@($entries|Where-Object DisplayName -like '*PMMan*').Count -eq 1 -and @($entries|Where-Object DisplayName -eq 'WireGuard').Count -eq 0) 'only-pmman-product-entry'
     $result.passed=$true

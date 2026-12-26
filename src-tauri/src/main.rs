@@ -1,6 +1,5 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-mod updater;
 
 #[cfg(windows)]
 fn configure_webview_runtime() {
@@ -32,7 +31,14 @@ fn configure_webview_runtime() {
             }
         }
     }
-    candidates.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
+    candidates.sort_by_key(|path| {
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .split('.')
+            .map(|part| part.parse::<u32>().unwrap_or_default())
+            .collect::<Vec<_>>()
+    });
     if let Some(path) = candidates.pop() {
         // SAFETY: this is set before Tauri creates its WebView2 environment.
         unsafe { std::env::set_var("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", path) };
@@ -41,7 +47,7 @@ fn configure_webview_runtime() {
 
 fn main() {
     if std::env::args().any(|arg| arg == "--apply-update") {
-        updater::run();
+        tauri_app_lib::updater::run();
     }
     #[cfg(windows)]
     configure_webview_runtime();

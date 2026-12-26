@@ -56,7 +56,7 @@ nav button,
   border-radius: 7px;
 }
 aside button:focus-visible {
-  outline-color: #aac9ff;
+  outline-color: #88dfd1;
 }
 nav button:hover,
 .account-switch:hover {
@@ -69,7 +69,7 @@ nav [aria-current="page"] {
   font-weight: 600;
 }
 nav [aria-current="page"] svg {
-  color: #a9c6ff;
+  color: #62d8ca;
 }
 .rail-status {
   margin-top: auto;

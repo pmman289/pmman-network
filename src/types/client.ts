@@ -24,6 +24,7 @@ export interface TrafficStats {
 }
 
 export interface PortForwardQuota {
+  allowedTargetPorts?: number[];
   enabled: boolean;
   limit: number;
   used: number;
@@ -66,6 +67,9 @@ export interface ClientUpdate {
 
 export interface ClientSnapshot {
   serviceUnavailable?: boolean;
+  cleanupPending?: boolean;
+  connectionError?: string | null;
+  connectionWarning?: string | null;
   clientUpdate: ClientUpdate;
   authRestorePending: boolean;
   p2pEnabled: boolean;
