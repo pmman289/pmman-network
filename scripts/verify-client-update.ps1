@@ -66,12 +66,9 @@ $phase = 'configuration'
 try {
     $root = Split-Path -Parent $PSScriptRoot
     if (!$ServicePath) { $ServicePath = Join-Path $root 'artifacts\standalone\pmman-network-service.exe' }
-    if (!$Master) {
-        $settings = Join-Path (Split-Path -Parent $ServicePath) 'pmman-client.json'
-        if (!(Test-Path -LiteralPath $settings)) { $settings = Join-Path $root 'config\pmman-client.json' }
-        $Master = (Get-Content -Raw -LiteralPath $settings -Encoding UTF8 | ConvertFrom-Json).control_plane
-    }
+    if (!$Master) { throw 'Choose an explicit HTTPS test master.' }
     $Master = Get-PmmanPublicBase $Master
+    if (([uri]$Master).DnsSafeHost.TrimEnd('.') -ieq 'network.pmman.tech') { throw 'Use an isolated test master.' }
     $phase = 'public_manifest'
     $latest = Invoke-PmmanMaster -Base $Master -Path "/v1/client/releases/$Channel/latest?platform=windows&arch=x64"
     $release = Get-PmmanReleaseIdentity $latest.manifest $Version $Channel

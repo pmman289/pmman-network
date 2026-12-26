@@ -274,6 +274,42 @@ function Wait-TxgzCleanup {
     throw 'The test lease, tunnel, peer or return routes were not removed.'
 }
 
+function Assert-TxgzTrafficMode {
+    param($Status, [string]$Mode)
+    $allowed = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($prefix in $Status.allowedIps) { $null = $allowed.Add($prefix) }
+    foreach ($prefix in @('0.0.0.0/1','128.0.0.0/1','::/1','8000::/1')) {
+        if ($allowed.Contains($prefix) -ne ($Mode -ceq 'global')) {
+            throw 'Traffic selectors do not match global routing mode.'
+        }
+    }
+    if ($Mode -ceq 'split' -and
+        ($Status.splitRouteSource -cne 'client_builtin_v1' -or !$Status.splitRouteVersion -or
+         !$Status.splitRouteSnapshot -or $Status.splitIpv4PrefixCount -lt 1 -or $Status.splitIpv6PrefixCount -lt 1 -or
+         $allowed.Count -lt ([int]$Status.splitIpv4PrefixCount + [int]$Status.splitIpv6PrefixCount))) {
+        throw 'The embedded dual-stack split snapshot is missing or incomplete.'
+    }
+    if ($Mode -in @('split','global') -and
+        (!$Status.dnsSplitEnabled -or '127.0.0.2' -cnotin $Status.dnsServers -or !$Status.nodeDnsServers)) {
+        throw 'Expected the local resolver and a real node upstream.'
+    }
+}
+
+function Test-TxgzModeRoutes {
+    param($Status, [string]$Mode)
+    Assert-TxgzTrafficMode $Status $Mode
+    if ($Mode -eq 'internal') { return }
+    # Check the actual route that covers each destination. cnipgen aggregates
+    # prefixes, so an older fixed /24 or /48 string is not a valid assertion.
+    foreach ($address in @('1.1.1.1','8.8.8.8','2606:4700:4700::1111','2001:4860:4860::8888')) {
+        $routes = @(Find-NetRoute -RemoteIPAddress $address | Where-Object {
+            $_.InterfaceAlias -ceq $tunnel -and $_.DestinationPrefix -and
+            $_.DestinationPrefix -notmatch '/0$' -and $_.DestinationPrefix -in $Status.allowedIps
+        })
+        if (!$routes.Count) { throw 'The active dual-stack route does not belong to the test tunnel.' }
+    }
+}
+
 function Invoke-TxgzCase {
     param([string]$Id, [string]$Mode, [switch]$Revoke)
     $script:phase = 'select_entry'
@@ -315,6 +351,8 @@ function Invoke-TxgzCase {
     if ($LASTEXITCODE -ne 0 -or (Get-TxgzHandshake $local $selected.Node.public_key) -lt $started) {
         throw 'A new handshake from the expected server is required.'
     }
+    $script:phase = 'traffic_modes'
+    Test-TxgzModeRoutes $status $Mode
     $script:phase = 'gateway_traffic'
     Test-TxgzGatewayTraffic $selected.Node $status
     # Authenticated traffic confirms the handshake on the responder.
@@ -352,25 +390,20 @@ $token = $service = $null
 $phase = 'test_profile'
 try {
     $root = Split-Path -Parent $PSScriptRoot
-    if (!$DeploymentPath) { $DeploymentPath = Join-Path $root 'artifacts\txgz-deployment.json' }
-    if (!$CredentialsPath) { $CredentialsPath = Join-Path $root 'artifacts\txgz-credentials.json' }
+    if (!$DeploymentPath -or !$CredentialsPath) { throw 'Explicit acceptance files are required.' }
     if (!$ServicePath) { $ServicePath = Join-Path $root 'artifacts\standalone\pmman-network-service.exe' }
     $deployment = Get-Content -Raw -LiteralPath $DeploymentPath -Encoding UTF8 | ConvertFrom-Json
-    if ($deployment.profile -eq 'production' -or !$deployment.nodes) {
-        throw 'Production bootstrap metadata is not an isolated acceptance profile.'
-    }
+    $credentials = Get-Content -Raw -LiteralPath $CredentialsPath -Encoding UTF8 | ConvertFrom-Json
+    $master = Assert-PmmanTestProfile $deployment $credentials
+    if (!$deployment.nodes) { throw 'The acceptance profile must include dedicated nodes.' }
     foreach ($node in $deployment.nodes) { Assert-TxgzNode $node }
-    $master = Get-PmmanPublicBase $deployment.master
     $dnsName = if ($deployment.dns_probe_name) { $deployment.dns_probe_name } else { ([uri]$master).DnsSafeHost }
-    $externalUrl = if ($deployment.global_https_url) { Get-PmmanPublicBase $deployment.global_https_url }
-        else { 'https://www.baidu.com/' }
+    $externalUrl = if (!$RevokeOnly) { Get-PmmanPublicBase $deployment.global_https_url }
     $wg = Join-Path $env:ProgramFiles 'WireGuard\wg.exe'
     if (!(Test-Path -LiteralPath $wg -PathType Leaf)) { throw 'The guest requires WireGuard.' }
     $phase = 'test_credentials'
-    $credentials = Get-Content -Raw -LiteralPath $CredentialsPath -Encoding UTF8 | ConvertFrom-Json
     if (!$credentials.client_user -or !$credentials.client_password -or !$credentials.admin_user -or
-        !$credentials.admin_password -or $credentials.client_user -eq $credentials.admin_user -or
-        ($credentials.master -and (Get-PmmanPublicBase $credentials.master) -cne $master)) {
+        !$credentials.admin_password -or $credentials.client_user -eq $credentials.admin_user) {
         throw 'A dedicated test account and separate administrator are required.'
     }
     $phase = 'ssh_clock'

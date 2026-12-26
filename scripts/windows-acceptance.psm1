@@ -55,27 +55,64 @@ function Get-PmmanPublicBase {
     return $Value.TrimEnd('/')
 }
 
+function Assert-PmmanTestProfile {
+    param($Deployment, $Credentials)
+    if ($Deployment.profile -cnotin @('test','acceptance') -or
+        $Credentials.profile -cne $Deployment.profile -or
+        $Deployment.master -isnot [string] -or $Credentials.master -isnot [string]) {
+        throw 'Use dedicated, explicitly matched test deployment and credential files.'
+    }
+    $master = Get-PmmanPublicBase $Deployment.master
+    if (([Uri]$master).DnsSafeHost.TrimEnd('.') -ieq 'network.pmman.tech' -or
+        (Get-PmmanPublicBase $Credentials.master) -cne $master) {
+        throw 'Public tests must not use a production master or mismatched credentials.'
+    }
+    return $master
+}
+
 function Get-PmmanRequestKind {
-    param([string]$Path, [bool]$Bearer, [bool]$Credentials, [bool]$Installer)
-    $isAdmin = $Path -cmatch '\A/v1/(admin/devices(?:/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/revoke)?|auth/logout)\z'
+    param([string]$Path, [bool]$Bearer, [bool]$Credentials, [bool]$Installer, [bool]$RateChange = $false)
+    $isRate = $Path -cmatch '\A/v1/admin/nodes/(?!legacy\z)[a-zA-Z0-9_-]{1,64}\z'
+    $isAdmin = $isRate -or ($Path -cmatch '\A/v1/(admin/nodes|admin/devices(?:/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/revoke)?|auth/logout)\z')
     $isLogin = $Path -ceq '/v1/auth/login'
     $isRelease = $Path -cmatch '\A/v1/client/releases/(stable|beta)/latest\?platform=windows&arch=x64\z'
     $isPackage = $Path -cmatch '\A/v1/client/releases/(stable|beta)/[0-9][0-9a-zA-Z.+-]*/download\z'
     if (!($isAdmin -or $isLogin -or $isRelease -or $isPackage) -or $isAdmin -ne $Bearer -or
-        $isLogin -ne $Credentials -or $isPackage -ne $Installer) {
+        $isLogin -ne $Credentials -or $isPackage -ne $Installer -or $isRate -ne $RateChange) {
         throw 'Unexpected master request or credential scope.'
     }
     if ($isLogin) { return 'login' }
     if ($isRelease) { return 'manifest' }
     if ($isPackage) { return 'installer' }
     if ($Path -ceq '/v1/admin/devices') { return 'devices' }
+    if ($Path -ceq '/v1/admin/nodes') { return 'nodes' }
+    if ($isRate) { return 'rate' }
     return 'revoke_or_logout'
 }
 
+function Get-PmmanRatePayload {
+    param([hashtable]$Limit)
+    if ($Limit.Count -ne 2) { throw 'Only upload and download limits are accepted.' }
+    foreach ($key in @('uploadMbps','downloadMbps')) {
+        if (!$Limit.ContainsKey($key) -or $Limit[$key] -is [bool] -or
+            [string]$Limit[$key] -cnotmatch '\A(0|[1-9][0-9]{0,5})\z' -or [int]$Limit[$key] -gt 100000) {
+            throw 'Invalid test node bandwidth.'
+        }
+    }
+    return @{ enabled = $true; rate_limit = @{
+        uploadMbps = [int]$Limit.uploadMbps; downloadMbps = [int]$Limit.downloadMbps
+    }}
+}
+
 function Invoke-PmmanMaster {
-    param([string]$Base, [string]$Path, [string]$Token, [hashtable]$Login, [switch]$Installer)
+    param([string]$Base, [string]$Path, [string]$Token, [hashtable]$Login, [switch]$Installer, [hashtable]$NodeRate)
     $base = Get-PmmanPublicBase $Base
-    $kind = Get-PmmanRequestKind $Path ([bool]$Token) ([bool]$Login) ([bool]$Installer)
+    $kind = Get-PmmanRequestKind $Path ([bool]$Token) ($null -ne $Login) ([bool]$Installer) ($null -ne $NodeRate)
+    if ($Token -or $Login) {
+        if (([Uri]$base).DnsSafeHost.TrimEnd('.') -ieq 'network.pmman.tech') {
+            throw 'Production credentials are forbidden in acceptance.'
+        }
+    }
     Add-Type -AssemblyName System.Net.Http
     $handler = [Net.Http.HttpClientHandler]::new()
     $handler.AllowAutoRedirect = $false
@@ -86,14 +123,15 @@ function Invoke-PmmanMaster {
     $content = $null
     try {
         $client.Timeout = [TimeSpan]::FromSeconds($(if ($Installer) { 300 } else { 20 }))
-        $client.MaxResponseContentBufferSize = if ($Installer) { 64MB } elseif ($kind -eq 'devices') { 8MB } else { 256KB }
+        $client.MaxResponseContentBufferSize = if ($Installer) { 64MB } elseif ($kind -in @('devices','nodes','rate')) { 8MB } else { 256KB }
         if ($Token) {
             $client.DefaultRequestHeaders.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $Token)
         }
-        if ($Login) {
-            $content = [Net.Http.StringContent]::new(($Login | ConvertTo-Json -Compress), [Text.Encoding]::UTF8, 'application/json')
+        if ($kind -in @('login','rate')) {
+            $payload = if ($kind -eq 'rate') { Get-PmmanRatePayload $NodeRate } else { $Login }
+            $content = [Net.Http.StringContent]::new(($payload | ConvertTo-Json -Compress -Depth 4), [Text.Encoding]::UTF8, 'application/json')
         }
-        if ($kind -in @('login','revoke_or_logout')) { $response = $client.PostAsync("$base$Path", $content).GetAwaiter().GetResult() }
+        if ($kind -in @('login','rate','revoke_or_logout')) { $response = $client.PostAsync("$base$Path", $content).GetAwaiter().GetResult() }
         else { $response = $client.GetAsync("$base$Path").GetAwaiter().GetResult() }
         if ($kind -eq 'revoke_or_logout') {
             if ([int]$response.StatusCode -ne 204) { throw 'Master operation was not confirmed.' }
@@ -133,7 +171,15 @@ function Start-PmmanAcceptanceService {
     $info.EnvironmentVariables['PMMAN_CONTROL_PLANE'] = Get-PmmanPublicBase $Master
     $info.EnvironmentVariables['PMMAN_UI_PARENT_PID'] = [string]$PID
     $info.EnvironmentVariables['PMMAN_WG_TUNNEL_NAME'] = $Tunnel
-    return [Diagnostics.Process]::Start($info)
+    $child = [Diagnostics.Process]::Start($info)
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $status = Invoke-PmmanAcceptanceIpc $child @{ action = 'status' }
+        if ($status.cleanupPending -or $status.authenticated) { throw 'Unexpected initial network state.' }
+        if (!$status.authRestorePending -and $status.state -ceq 'disconnected') { return $child }
+        Start-Sleep -Milliseconds 200
+    } while ($timer.Elapsed.TotalSeconds -lt 35)
+    throw 'The isolated service did not finish startup.'
 }
 
 function Invoke-PmmanAcceptanceIpc {
@@ -238,6 +284,6 @@ function Write-PmmanAcceptanceResult {
     } finally { $output.Dispose() }
 }
 
-Export-ModuleMember -Function Assert-PmmanAcceptanceGuest,Assert-PmmanPublicHost,Get-PmmanPublicBase,Invoke-PmmanMaster,
+Export-ModuleMember -Function Assert-PmmanAcceptanceGuest,Assert-PmmanPublicHost,Assert-PmmanTestProfile,Get-PmmanPublicBase,Invoke-PmmanMaster,
     Start-PmmanAcceptanceService,Invoke-PmmanAcceptanceIpc,Stop-PmmanAcceptanceProcess,
     Get-PmmanReleaseIdentity,Write-PmmanAcceptanceResult

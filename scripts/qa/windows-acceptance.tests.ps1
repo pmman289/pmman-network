@@ -5,7 +5,8 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $pure = @(
     'Assert-PmmanPublicHost', 'Get-PmmanPublicBase', 'Get-PmmanRequestKind', 'Get-PmmanReleaseIdentity', 'Wait-PmmanUpdate',
-    'Assert-PmmanInstallerPath', 'Assert-PmmanUpdateHealth',
+    'Assert-PmmanInstallerPath', 'Assert-PmmanUpdateHealth', 'Assert-PmmanTestProfile', 'Get-PmmanRatePayload',
+    'Assert-TxgzTrafficMode',
     'Assert-TxgzNode', 'Get-TxgzEntries', 'Get-TxgzFastest', 'Get-TxgzAddress',
     'Get-TxgzLease', 'Assert-TxgzGeneration', 'Get-TxgzHandshake', 'Test-TxgzHostRoute', 'Get-TxgzGateway'
 )
@@ -59,6 +60,38 @@ foreach ($bad in @('http://master.example','https://localhost','https://127.0.0.
     Assert-Rejected { Get-PmmanPublicBase $bad } 'invalid public master'
 }
 $manifestApi = '/v1/client/releases/beta/latest?platform=windows&arch=x64'
+$qa = @{ profile='acceptance'; master='https://gateway.example.test/' }
+Assert-Contract ((Assert-PmmanTestProfile $qa $qa) -ceq 'https://gateway.example.test') 'explicit test profile'
+foreach ($other in @(@{profile='production';master=$qa.master},@{master=$qa.master},@{profile='acceptance'},
+    @{profile='test';master=$qa.master},@{profile='acceptance';master='https://other.example.test'})) {
+    Assert-Rejected { Assert-PmmanTestProfile $qa $other } 'mismatched profiles'
+}
+$live = @{ profile='test'; master='https://NETWORK.PMMAN.TECH.:443' }
+Assert-Rejected { Assert-PmmanTestProfile $live $live } 'never send acceptance credentials to production'
+Assert-Contract ((Get-PmmanRequestKind '/v1/admin/nodes' $true $false $false) -ceq 'nodes') 'node list'
+Assert-Contract ((Get-PmmanRequestKind '/v1/admin/nodes/test-1' $true $false $false $true) -ceq 'rate') 'rate update'
+foreach ($endpoint in @('/v1/admin/nodes','/v1/admin/nodes/legacy','/v1/admin/nodes/../cancel','/v1/admin/nodes/test-1/update')) {
+    Assert-Rejected { Get-PmmanRequestKind $endpoint $true $false $false $true } 'no other node mutation'
+}
+$limit = Get-PmmanRatePayload @{uploadMbps=0;downloadMbps=100000}
+Assert-Contract ($limit.enabled -and $limit.rate_limit.uploadMbps -eq 0 -and $limit.rate_limit.downloadMbps -eq 100000) 'restore unlimited'
+foreach ($bad in @(@{uploadMbps=10},@{uploadMbps=2;downloadMbps=1;route_table=0},
+    @{uploadMbps=100001;downloadMbps=1},@{uploadMbps=-1;downloadMbps=0},@{uploadMbps=1;downloadMbps=$true})) {
+    Assert-Rejected { Get-PmmanRatePayload $bad } 'only legal isolated rate updates'
+}
+$modes = @{allowedIps=@('0.0.0.0/1','128.0.0.0/1','::/1','8000::/1');dnsSplitEnabled=$true
+    dnsServers=@('127.0.0.2');nodeDnsServers=@('10.88.0.1','fd88::1')}
+Assert-TxgzTrafficMode $modes 'global'
+Assert-Rejected { Assert-TxgzTrafficMode $modes 'split' } 'global selectors cannot stand in for split mode'
+$modes.allowedIps = @('8.0.0.0/9','2600::/7','::/0')
+$modes.splitRouteVersion = 'v1'
+$modes.splitRouteSnapshot = 'fixture'
+$modes.splitRouteSource = 'client_builtin_v1'
+$modes.splitIpv4PrefixCount = 1
+$modes.splitIpv6PrefixCount = 1
+Assert-TxgzTrafficMode $modes 'split'
+$modes.splitIpv6PrefixCount = 0
+Assert-Rejected { Assert-TxgzTrafficMode $modes 'split' } 'missing IPv6 snapshot'
 $packageApi = '/v1/client/releases/stable/2.0.0-alpha/download'
 $revokeApi = '/v1/admin/devices/031e1f1e-3ebc-4419-9dd9-6630af1d90de/revoke'
 Assert-Contract ((Get-PmmanRequestKind $manifestApi $false $false $false) -ceq 'manifest') 'public metadata scope'

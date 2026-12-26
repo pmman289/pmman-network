@@ -40,6 +40,9 @@ pub(super) fn start(state: ServiceState) -> io::Result<()> {
             #[cfg(not(windows))]
             let cleanup = || Ok(());
             if !recover(&worker, cleanup, || {
+                // Keep auth_restore_pending true until a normal login can
+                // actually acquire command_gate. Status remains responsive.
+                let firewall = worker.tunnel.sync_port_forward_firewall(&[]);
                 let (login, warning) = match load_login_credentials() {
                     Ok(saved) => (saved, None),
                     Err(_) => {
@@ -49,6 +52,7 @@ pub(super) fn start(state: ServiceState) -> io::Result<()> {
                 };
                 {
                     let mut snapshot = worker.snapshot.lock().expect("service state poisoned");
+                    let _ = firewall_sync_response(&mut snapshot, "startup", firewall);
                     snapshot.auth_restore_pending = login.is_some();
                     snapshot.message = warning
                         .unwrap_or(if login.is_some() {
@@ -63,11 +67,6 @@ pub(super) fn start(state: ServiceState) -> io::Result<()> {
                 #[cfg(windows)]
                 worker.tunnel.retry_cleanup();
             }
-            // Login may proceed while firewall housekeeping completes. The
-            // command gate prevents a new tunnel or rule set replacing this one.
-            let result = worker.tunnel.sync_port_forward_firewall(&[]);
-            let mut snapshot = worker.snapshot.lock().expect("service state poisoned");
-            let _ = firewall_sync_response(&mut snapshot, "startup", result);
         })?;
     held.recv()
         .map_err(|_| io::Error::other("startup worker failed"))?;
