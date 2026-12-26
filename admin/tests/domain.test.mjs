@@ -19,7 +19,7 @@ const network = await source('utils/nodeNetwork');
 const forwarding = await source('utils/forwarding');
 const enrollment = await source('utils/enrollment');
 const status = await source('utils/status');
-const { collectPolicies } = await source('api/resources');
+const { collectPolicies, quotaUsage } = await source('api/resources');
 const { validSession } = await source('auth/session');
 
 test('new names exclude URL dot segments, passwords follow the API byte limit', () => {
@@ -50,11 +50,25 @@ test('WireGuard and challenge endpoints require distinct valid ports', () => {
     'vpn:65536',
     'name@vpn:123',
     '999.0.0.1:30',
+    '0.0.0.0:51820',
+    '224.0.0.1:51820',
+    '[::]:51820',
+    '[ff02::1]:51820',
     '::1:30',
     '[::1]:51840',
   ]) {
     assert.throws(() => network.checkEndpoints(host, 'probe.example.test:51840'));
   }
+});
+test('gateway defaults require the Geosite notice even when DNS is left blank', () => {
+  const draft = network.networkDraft();
+  assert.equal(network.needsGeosite(draft), false);
+  draft.gateway_ipv6 = 'fd00:12::1/64';
+  assert.ok(network.needsGeosite(draft));
+  for (const gateway_ipv4 of ['0.0.0.0/16', '224.0.0.1/16', '192.0.2.1/0'])
+    assert.throws(() => network.buildNetwork({ ...draft, gateway_ipv4 }));
+  for (const gateway_ipv6 of ['0:0::/128', 'ff02::1/128', 'fd00::1/0'])
+    assert.throws(() => network.buildNetwork({ ...draft, gateway_ipv6 }));
 });
 test('return table validation rejects built-in tables, aliases and non-decimal IDs', () => {
   for (const value of [
@@ -88,16 +102,95 @@ test('network draft keeps client compatibility routes and validates exact DNS ru
   const draft = network.networkDraft();
   draft.gateway_ipv4 = '192.0.2.1/24';
   draft.pmmandns_rules = '# comment\ndomain:.example.test=1.1.1.1,[2001:db8::1]:53';
+  assert.throws(() => network.buildNetwork(draft, original), /全部地址和端口/);
+  draft.pmmandns_domestic_upstreams = '223.5.5.5';
+  draft.pmmandns_foreign_upstreams = '2001:db8:0::1,1.1.1.1:53';
   const saved = network.buildNetwork(draft, original);
   assert.deepEqual(saved.pmmandns_rules, [
     { suffix: 'example.test', upstreams: ['1.1.1.1', '[2001:db8::1]:53'] },
   ]);
   assert.deepEqual(saved.ipv4_split_routes, original.ipv4_split_routes);
   assert.deepEqual(saved.ipv6_split_routes, original.ipv6_split_routes);
-  for (const bad of ['bad', 'x=', 'ab=not-an-ip', 'a=b=c']) {
+  for (const bad of [
+    'bad',
+    'x=',
+    'ab=not-an-ip',
+    'a=b=c',
+    'bad..domain=223.5.5.5',
+    'partial=1.1.1.1',
+    'duplicates=1.1.1.1,1.1.1.1',
+    'port=1.1.1.1,[2001:db8::1]:5353',
+    'other=192.0.2.53',
+  ]) {
     draft.pmmandns_rules = bad;
     assert.throws(() => network.buildNetwork(draft));
   }
+});
+test('managed DNS rejects gateway loops on every port and verifies both groups', () => {
+  const draft = {
+    ...network.networkDraft(),
+    gateway_ipv4: '192.0.2.1/24',
+    gateway_ipv6: 'fd88::1/64',
+    dns_servers: 'fd88:0::1',
+    pmmandns_domestic_upstreams: '192.0.2.53',
+    pmmandns_foreign_upstreams: '198.51.100.53:5353',
+  };
+  assert.equal(network.buildNetwork(draft).dns_servers[0], 'fd88:0::1');
+  for (const upstream of [
+    '192.0.2.1',
+    '192.0.2.1:5353',
+    '[::ffff:192.0.2.1]:853',
+    '::ffff:0.0.0.0',
+    '::ffff:224.0.0.1',
+    '[fd88:0::1]:5353',
+    '0.0.0.0',
+    '224.0.0.1:5353',
+    '[::]:53',
+    'ff01::1',
+  ]) {
+    assert.throws(
+      () => network.buildNetwork({ ...draft, pmmandns_domestic_upstreams: upstream }),
+      /上游/,
+    );
+  }
+  assert.throws(
+    () => network.buildNetwork({ ...draft, pmmandns_foreign_upstreams: '' }),
+    /同时配置/,
+  );
+  assert.throws(() => network.buildNetwork({ ...draft, dns_servers: '192.0.2.54' }), /监听/);
+  assert.throws(() => network.buildNetwork({ ...draft, gateway_ipv6: 'fd88::2/64' }), /网关变更/);
+  assert.throws(
+    () =>
+      network.buildNetwork({
+        ...draft,
+        pmmandns_domestic_rules: 'domain:Example.com',
+        pmmandns_rules: 'example.com=192.0.2.53',
+      }),
+    /重复/,
+  );
+});
+test('legacy and implicit DNS groups work without changing external DNS or filling the draft', () => {
+  const draft = { ...network.networkDraft(), gateway_ipv4: '192.0.2.1/24' };
+  const external = network.buildNetwork({ ...draft, dns_servers: '198.51.100.53' });
+  assert.deepEqual(external.dns_servers, ['198.51.100.53']);
+  assert.deepEqual(external.pmmandns_domestic_upstreams, []);
+  const defaults = network.buildNetwork({
+    ...draft,
+    pmmandns_rules: 'global.example=1.1.1.1:53,8.8.8.8',
+  });
+  assert.deepEqual(defaults.pmmandns_foreign_upstreams, []);
+  const legacy = {
+    ...draft,
+    pmmandns_upstreams: '192.0.2.53',
+    pmmandns_foreign_upstreams: '198.51.100.53',
+    pmmandns_domestic_rules: 'cn.example',
+    pmmandns_rules: 'legacy.example=192.0.2.53:53',
+  };
+  assert.deepEqual(network.buildNetwork(legacy).pmmandns_domestic_rules, ['cn.example']);
+  assert.throws(
+    () => network.buildNetwork({ ...legacy, pmmandns_geosite_enabled: true }),
+    /Geosite/,
+  );
 });
 test('deployment origins require HTTPS except local development, no credentials or redirects', () => {
   assert.equal(
@@ -125,9 +218,12 @@ test('deployment instructions isolate systemd identity and private state without
     node_token: randomUUID(),
   };
   const draft = enrollment.deploymentDefaults('https://master.example.test');
+  draft.wireguard_endpoint = 'node.example.test:51820';
+  draft.probe_endpoint = 'node.example.test:51841';
   const script = enrollment.deploymentScript(fixture, draft);
   const env = enrollment.environmentFile(fixture, draft);
   assert.ok(env.includes('/var/lib/pmman-network-node-unit-node/wireguard-private.key'));
+  assert.ok(env.includes('PMMAN_PORT_FORWARD_SCOPE="node"'));
   assert.ok(env.includes('PMMAN_NODE_BINARY="/opt/pmman-network-node-unit-node/pmman-node"'));
   for (const term of [
     'umask 077',
@@ -136,10 +232,33 @@ test('deployment instructions isolate systemd identity and private state without
     'KillMode=control-group',
     'TimeoutStopSec=45s',
     'systemctl cat',
+    'ip link show dev "$interface"',
+    'flock -n 9',
+    'ss nft flock',
+    'ss -H -uan "sport = :$port"',
+    'for port in 51820 51840',
+    'systemctl is-active --quiet',
     'sha256sum',
   ])
     assert.ok(script.includes(term), term);
   assert.ok(!script.includes('--location'));
+  assert.ok(script.indexOf('\ncheck_available\n') < script.indexOf('curl -q'));
+  assert.ok(script.lastIndexOf('\ncheck_available\n') > script.indexOf('curl -q'));
+  assert.ok(script.lastIndexOf('\ncheck_available\n') < script.indexOf('mkdir -m 0700'));
+  assert.ok(!env.includes('domestic.dns'));
+  assert.ok(
+    script.includes(
+      'PMMAN_DNS_DOMESTIC_RULES_FILE="/opt/pmman-network-node-unit-node/domestic.dns"',
+    ),
+  );
+  for (const name of ['', 'lo', '.', '..', '.internal', '-bad', 'wg\n2', 'x'.repeat(16)])
+    assert.throws(() => enrollment.deploymentScript(fixture, { ...draft, interface: name }));
+  assert.throws(() =>
+    enrollment.environmentFile(fixture, { ...draft, probe_listen: '[::]:51820' }),
+  );
+  assert.throws(() =>
+    enrollment.deploymentScript({ ...fixture, node: { ...fixture.node, nodeId: 'legacy' } }, draft),
+  );
   assert.ok(
     !script
       .split('\n')
@@ -163,6 +282,22 @@ test('port parser rejects truncated, overlapping, non-decimal and zero ranges', 
     assert.throws(() => forwarding.parsePorts(invalid, true));
   assert.equal(forwarding.socketAddress('2001:db8::4', 443), '[2001:db8::4]:443');
 });
+test('public forward entry IDs stay unique, support the API length and reject dot segments', () => {
+  const entries = [{ entry_id: 'shared' }];
+  for (const invalid of ['.', '..', 'a'.repeat(129), 'shared'])
+    assert.ok(forwarding.entryIdError(invalid, entries, false));
+  assert.equal(forwarding.entryIdError('a'.repeat(128), entries, false), '');
+  assert.equal(forwarding.entryIdError('shared', entries, true), '');
+});
+test('quota follows server occupancy until removal is confirmed and counts each lease once', () => {
+  const rows = Object.keys(forwarding.states).map((state) => ({
+    user_id: 'member',
+    state,
+    protocols: ['tcp', 'udp'],
+  }));
+  const counts = quotaUsage([...rows, { user_id: 'other', state: 'released' }]);
+  assert.deepEqual([...counts], [['member', 5]]);
+});
 test('grants must agree with available entries, families, protocols and quota', () => {
   const policy = {
     enabled: true,
@@ -183,6 +318,25 @@ test('grants must agree with available entries, families, protocols and quota', 
     assert.ok(forwarding.validateForwardPolicy({ ...policy, ...changes }, entries, true));
   }
 });
+test('empty first-use policy is editable without enabling forwarding or mutating the server snapshot', () => {
+  const empty = {
+    enabled: false,
+    max_active_forwards: 0,
+    allowed_protocols: [],
+    allowed_entry_ids: [],
+    allowed_families: [],
+    allowed_target_ports: null,
+  };
+  const draft = forwarding.policyDraft(empty);
+  assert.equal(forwarding.validateForwardPolicy(empty, []), '');
+  assert.deepEqual(empty.allowed_protocols, []);
+  assert.deepEqual(draft.allowed_protocols, ['tcp']);
+  assert.deepEqual(draft.allowed_families, ['ipv4', 'ipv6']);
+  assert.equal(draft.enabled, false);
+  assert.equal(draft.max_active_forwards, 0);
+  assert.deepEqual(draft.allowed_entry_ids, []);
+  assert.equal(forwarding.validateForwardPolicy(draft, []), '');
+});
 test('batch user policy snapshots are keyed by user identity and avoid extra requests', async () => {
   const entries = [
     { username: 'same', user_id: 'old', port_forward_policy: { enabled: false } },
@@ -201,7 +355,7 @@ test('legacy policy snapshots cap concurrency and fail visibly on incomplete rea
   }));
   let working = 0,
     peak = 0;
-  const policies = await collectPolicies(users, async (username) => {
+  const policies = await collectPolicies(users, async ({ username }) => {
     working++;
     peak = Math.max(working, peak);
     await new Promise((resolve) => setImmediate(resolve));
@@ -209,6 +363,7 @@ test('legacy policy snapshots cap concurrency and fail visibly on incomplete rea
     return { username };
   });
   assert.equal(policies.size, users.length);
+  assert.deepEqual(policies.get('18'), { username: 'member-18' });
   assert.ok(peak <= 4);
   await assert.rejects(
     collectPolicies(users, async () => {

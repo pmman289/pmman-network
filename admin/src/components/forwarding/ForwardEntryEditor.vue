@@ -9,9 +9,13 @@ import type {
 } from '../../types';
 import { api } from '../../api/admin';
 import { confirmAction, messageOf, useMutation } from '../../composables/useAdmin';
-import { formatRange, parsePorts, parseRanges } from '../../utils/forwarding';
-import { validIP, validHost, validUsername } from '../../utils/validation';
-const { nodes, entry } = defineProps<{ nodes: Node[]; entry: PortForwardEntry | null }>();
+import { entryIdError, formatRange, parsePorts, parseRanges } from '../../utils/forwarding';
+import { byteLength, validIP, validHost } from '../../utils/validation';
+const { nodes, entry, entries } = defineProps<{
+  nodes: Node[];
+  entry: PortForwardEntry | null;
+  entries: PortForwardEntry[];
+}>();
 const emit = defineEmits<{ close: [] }>();
 const { saving, run, failure } = useMutation();
 const formRef = ref<FormInstance>();
@@ -35,12 +39,10 @@ const rules: FormRules = {
   entry_id: [
     {
       required: true,
-      validator: (_r, value: string, done) =>
-        done(
-          validUsername(value)
-            ? undefined
-            : new Error('入口 ID 限 1 至 64 位字母、数字、点、下划线或短横线'),
-        ),
+      validator: (_r, value: string, done) => {
+        const error = entryIdError(value, entries, !!entry);
+        done(error ? new Error(error) : undefined);
+      },
       trigger: 'blur',
     },
   ],
@@ -74,6 +76,8 @@ async function submit() {
   let draft: PortForwardEntryDraft;
   try {
     const { ranges, reserved, hostname, ...data } = form;
+    if (byteLength(data.name) > 128 || /\p{Cc}/u.test(data.name))
+      throw new Error('入口名称不能包含控制字符，最多 128 个 UTF-8 字节');
     if (ranges.some((r) => !r.value.trim())) throw new Error('请填写端口范围或移除空行');
     draft = {
       ...data,
@@ -131,7 +135,7 @@ async function submit() {
             v-model.trim="form.entry_id"
             :disabled="!!entry"
             placeholder="例如 gz-v4-main"
-            maxlength="64"
+            maxlength="128"
         /></el-form-item>
         <el-form-item label="节点" prop="node_id"
           ><el-select v-model="form.node_id" filterable

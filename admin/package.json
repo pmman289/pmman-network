@@ -5,10 +5,11 @@
   "type": "module",
   "scripts": {
     "test": "node --test tests/*.test.mjs",
+    "test:browser": "node --test tests/browser.mjs",
     "dev": "vite --host 127.0.0.1",
     "typecheck": "vue-tsc --noEmit",
-    "lint": "eslint src vite.config.ts --max-warnings=0",
-    "format:check": "prettier --check src vite.config.ts eslint.config.js",
+    "lint": "eslint src tests vite.config.ts --max-warnings=0",
+    "format:check": "prettier --check src tests vite.config.ts eslint.config.js index.html register.html",
     "build": "pnpm format:check && pnpm lint && pnpm typecheck && vite build",
     "preview": "vite preview"
   },

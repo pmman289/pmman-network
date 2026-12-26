@@ -30,6 +30,8 @@ const sessionModule = await runtime.ssrLoadModule('/src/auth/session.ts');
 const { useAuthStore } = await runtime.ssrLoadModule('/src/stores/auth.ts');
 const { useAdminStore } = await runtime.ssrLoadModule('/src/stores/admin.ts');
 const { api } = await runtime.ssrLoadModule('/src/api/admin.ts');
+const { addressPoolsApi } = await runtime.ssrLoadModule('/src/api/addressPools.ts');
+const { invitationApi } = await runtime.ssrLoadModule('/src/api/invitations.ts');
 globalThis.window = bus;
 const principal = () => ({
   role: 'admin',
@@ -193,6 +195,104 @@ test('HTTP errors preserve safe API details, including diagnostic blobs, without
     throw failure(403);
   };
   await assert.rejects(api.users(), { message: '没有权限执行此操作', status: 403 });
+});
+test('a wrong current password keeps the session, but an ordinary 401 expires it', async () => {
+  let count = 0;
+  const listener = () => count++;
+  bus.addEventListener('pmman:unauthorized', listener);
+  try {
+    adapter = async () => {
+      const cause = failure(401);
+      cause.response.headers = { 'x-pmman-password-incorrect': 'true' };
+      throw cause;
+    };
+    await assert.rejects(api.changePassword(randomUUID(), randomUUID()), /当前密码不正确/);
+    assert.equal(count, 0);
+    await assert.rejects(api.users());
+    assert.equal(count, 1);
+    adapter = async () => {
+      throw failure(401);
+    };
+    await assert.rejects(api.changePassword(randomUUID(), randomUUID()));
+    assert.equal(count, 2);
+  } finally {
+    bus.removeEventListener('pmman:unauthorized', listener);
+  }
+});
+test('user operations bind the selected immutable account ID even when a name is reused', async () => {
+  const user = { username: 'member.one', user_id: randomUUID() };
+  const seen = [];
+  adapter = async ({ headers, url, method }) => {
+    seen.push([method, url, headers['X-Pmman-Expected-User-Id']]);
+    throw failure(409, { error: '账户已变更' });
+  };
+  for (const call of [
+    () => api.deleteUser(user),
+    () => api.password(user, randomUUID()),
+    () => api.capabilities(user, {}),
+    () => api.userStatus(user, false),
+    () => api.addressLease(user, {}),
+    () => api.portForwardPolicy(user),
+    () => api.savePortForwardPolicy(user, {}),
+    () => invitationApi.policy(user),
+    () => invitationApi.savePolicy(user, {}),
+    () => addressPoolsApi.policy(user),
+    () => addressPoolsApi.savePolicy(user, {}),
+  ])
+    await assert.rejects(call(), { status: 409, message: '账户已变更' });
+  assert.equal(seen.length, 11);
+  assert.deepEqual(seen[0], ['delete', '/admin/users/member.one', user.user_id]);
+  assert.ok(
+    seen.every(([, url, id]) => url.startsWith('/admin/users/member.one') && id === user.user_id),
+  );
+  for (const invalid of [
+    { ...user, user_id: '' },
+    { ...user, username: '..' },
+  ])
+    await assert.rejects(api.deleteUser(invalid), /标识无效/);
+  assert.equal(seen.length, 11);
+});
+test('multipart uploads allow time for the master body deadline and signature verification', async () => {
+  const limits = [];
+  adapter = async ({ timeout }) => {
+    limits.push(timeout);
+    return response({});
+  };
+  await api.geosite();
+  await api.saveGeosite(new FormData());
+  await api.createClientRelease('beta', new FormData());
+  assert.deepEqual(limits, [15000, 150000, 150000]);
+});
+test('signed version mutations pin the edited manifest and report concurrent replacements', async () => {
+  const row = { channel: 'beta', version: '1.0.0', signature: randomUUID() };
+  const seen = [];
+  adapter = async ({ headers, url, method }) => {
+    seen.push([url, method, headers['If-Match']]);
+    throw failure(412);
+  };
+  await assert.rejects(api.editClientRelease(row, new FormData()), { status: 412 });
+  await assert.rejects(api.deleteClientRelease(row), { status: 412 });
+  assert.deepEqual(
+    seen,
+    ['post', 'delete'].map((method) => [
+      '/admin/client-releases/beta/1.0.0',
+      method,
+      '"' + row.signature + '"',
+    ]),
+  );
+});
+test('new and existing forward entry changes use opposite HTTP preconditions', async () => {
+  const seen = [];
+  adapter = async ({ headers, url }) => {
+    seen.push([url, headers['If-Match'], headers['If-None-Match']]);
+    throw failure(412);
+  };
+  await assert.rejects(api.savePortForwardEntry({ entry_id: 'a' }), { status: 412 });
+  await assert.rejects(api.editPortForwardEntry('a', { entry_id: 'a' }), { status: 412 });
+  assert.deepEqual(seen, [
+    ['/admin/port-forward/entries', undefined, '*'],
+    ['/admin/port-forward/entries/a', '*', undefined],
+  ]);
 });
 test('local logout completes before a failed remote revocation and cannot log out a newer user', async () => {
   const auth = useAuthStore();

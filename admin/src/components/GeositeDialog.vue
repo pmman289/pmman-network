@@ -81,6 +81,7 @@ async function save() {
   <el-dialog
     v-model="visible"
     title="Geosite 资源"
+    append-to-body
     width="min(640px, 94vw)"
     :close-on-click-modal="false"
     :close-on-press-escape="!saving"
@@ -94,8 +95,8 @@ async function save() {
       :disabled="saving || loading || readFailure"
     >
       <el-alert
-        title="节点本地分流"
-        description="支持 V2Fly / Xray geosite.dat。仅向已启用分流的节点下发，客户端不下载规则文件。"
+        title="全局域名规则"
+        description="支持 V2Fly / Xray geosite.dat。启用节点分流和 Windows 客户端使用节点 DNS 都需要此资源。"
         type="info"
         :closable="false"
       />

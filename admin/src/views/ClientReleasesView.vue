@@ -51,8 +51,8 @@ const versionRules = [
   {
     validator: (_rule: unknown, v: string, done: (error?: Error) => void) =>
       done(
-        valid(v) === null || !/^\d/.test(v)
-          ? new Error('请输入 SemVer 版本，例如 1.2.0 或 1.2.0-beta.1')
+        valid(v) === null || !/^\d/.test(v) || v.includes('+') || v.length > 120
+          ? new Error('请输入不含构建元数据的 SemVer 版本，例如 1.2.0 或 1.2.0-beta.1')
           : undefined,
       ),
     trigger: 'blur',
@@ -114,7 +114,9 @@ function buildForm() {
         .filter(Boolean),
     ),
   );
-  if (selectedFile.value) data.append('package', selectedFile.value, selectedFile.value.name);
+  // The server verifies embedded version resources and derives a content-addressed
+  // storage name. Keep local filenames (which may contain spaces) out of the request.
+  if (selectedFile.value) data.append('package', selectedFile.value, 'pmman-network-update.exe');
   return data;
 }
 async function save() {
@@ -146,8 +148,8 @@ async function save() {
     return;
   await run(
     () =>
-      isEditing.value
-        ? api.editClientRelease(channel.value, form.version, buildForm())
+      editing.value
+        ? api.editClientRelease(editing.value, buildForm())
         : api.createClientRelease(channel.value, buildForm()),
     `版本 ${form.version} 已保存`,
     () => {
@@ -164,7 +166,7 @@ async function remove(release: ClientRelease) {
     ))
   )
     return;
-  await run(() => api.deleteClientRelease(release.channel, release.version), '版本已删除');
+  await run(() => api.deleteClientRelease(release), '版本已删除');
 }
 
 const ReleaseColumn = ElTableColumn<ClientRelease>;
@@ -194,7 +196,13 @@ const ReleaseColumn = ElTableColumn<ClientRelease>;
       :closable="false"
       class="release-tip"
     />
-    <el-table v-loading="store.loading" :data="rows" row-key="version" empty-text="暂无已发布版本">
+    <el-table
+      v-loading="store.loading"
+      :scrollbar-tabindex="0"
+      :data="rows"
+      row-key="version"
+      empty-text="暂无已发布版本"
+    >
       <ReleaseColumn prop="version" label="版本" min-width="148">
         <template #default="{ row }">
           <span class="release-version">v{{ row.version }}</span>
@@ -226,7 +234,14 @@ const ReleaseColumn = ElTableColumn<ClientRelease>;
       <ReleaseColumn label="操作" width="114" fixed="right">
         <template #default="{ row }">
           <el-button link type="primary" :disabled="saving" @click="openEdit(row)">编辑</el-button>
-          <el-button link type="danger" :disabled="saving" @click="remove(row)">删除</el-button>
+          <el-button
+            link
+            type="danger"
+            :disabled="saving || (row.active && releases.length === 1)"
+            :title="row.active && releases.length === 1 ? '请先发布替代版本' : undefined"
+            @click="remove(row)"
+            >删除</el-button
+          >
         </template>
       </ReleaseColumn> </el-table
     ><ListPagination v-model:page="page" v-model:size="size" :total="releases.length" />

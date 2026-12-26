@@ -39,7 +39,7 @@ watch(
     loading.value = true;
     try {
       const [policy, list] = await Promise.all([
-        addressPoolsApi.policy(user.username),
+        addressPoolsApi.policy(user),
         addressPoolsApi.list(),
       ]);
       if (request !== generation) return;
@@ -80,7 +80,7 @@ async function save() {
   saving.value = true;
   error.value = '';
   try {
-    await addressPoolsApi.savePolicy(props.user.username, draft.value);
+    await addressPoolsApi.savePolicy(props.user, draft.value);
     await store.refresh();
     ElMessage.success('地址分配已保存');
     emit('close');

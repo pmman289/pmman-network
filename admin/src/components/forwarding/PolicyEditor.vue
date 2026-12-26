@@ -5,14 +5,14 @@ import { Search } from '@element-plus/icons-vue';
 import { api } from '../../api/admin';
 import type { User, PortForwardEntry, PortForwardPolicy } from '../../types';
 import { useRead, useMutation, confirmAction, messageOf } from '../../composables/useAdmin';
-import { parsePorts, validateForwardPolicy } from '../../utils/forwarding';
+import { parsePorts, policyDraft, validateForwardPolicy } from '../../utils/forwarding';
 const { user } = defineProps<{ user: User }>();
 const emit = defineEmits<{ close: [] }>();
 const EntryColumn = ElTableColumn<PortForwardEntry>;
 const { saving, run, failure } = useMutation();
 const { data, loading, error, refresh } = useRead(async () => {
   const [policy, entries] = await Promise.all([
-    api.portForwardPolicy(user.username),
+    api.portForwardPolicy(user),
     api.portForwardEntries(),
   ]);
   return { policy, entries };
@@ -25,7 +25,7 @@ const ports = ref('');
 async function load() {
   await refresh();
   if (!data.value || error.value) return;
-  draft.value = structuredClone(data.value.policy);
+  draft.value = policyDraft(data.value.policy);
   restricted.value = draft.value.allowed_target_ports !== null;
   ports.value = draft.value.allowed_target_ports?.join(', ') ?? '';
 }
@@ -73,7 +73,7 @@ async function save() {
   )
     return;
   await run(
-    () => api.savePortForwardPolicy(user.username, policy),
+    () => api.savePortForwardPolicy(user, policy),
     '转发策略已保存',
     () => emit('close'),
   );
@@ -103,7 +103,11 @@ async function save() {
           ><el-input-number v-model="draft.max_active_forwards" :min="0" :max="1024" :precision="0"
         /></el-form-item>
       </div>
-      <p class="muted">TCP 与 UDP 共用同一公网端口时只计一个额度。额度为 0 时无法申请。</p>
+      <p class="muted">
+        TCP 与 UDP
+        共用公网端口时只计一个额度。异常或释放中的租约仍占用额度，直到节点确认清理。额度为 0
+        时无法申请。
+      </p>
       <el-divider />
       <div class="form-grid">
         <el-form-item label="允许协议" required
@@ -139,7 +143,13 @@ async function save() {
         @change="updateSelection(visibleIds, !!$event)"
         >选择当前结果中已启用的入口</el-checkbox
       >
-      <el-table :data="filtered" max-height="280" row-key="entry_id" empty-text="暂无匹配入口">
+      <el-table
+        :scrollbar-tabindex="0"
+        :data="filtered"
+        max-height="280"
+        row-key="entry_id"
+        empty-text="暂无匹配入口"
+      >
         <EntryColumn width="48">
           <template #default="{ row }"
             ><el-checkbox

@@ -94,11 +94,15 @@ def test_admin(pg, password):
         token = auth(port, "login", {"username": "admin", "password": initial})
         auth(port, "password", {"current_password": initial, "new_password": changed}, token)
         auth(port, "logout", {}, token)
-        subprocess.run(["pnpm", "--dir", "admin", "test:browser"], check=True, timeout=420, env={
+        browser_env = {
             **ENV, "PMMAN_ADMIN_TEST_ISOLATED": "1", "PMMAN_ADMIN_TEST_PASSWORD": changed,
             "PMMAN_ADMIN_TEST_URL": f"http://127.0.0.1:{port}",
             "PMMAN_BROWSER_CHANNEL": "chromium",
-        })
+        }
+        subprocess.run(["pnpm", "--dir", "admin", "test:browser"], check=True,
+                       timeout=420, env=browser_env)
+        subprocess.run(["node", "scripts/qa/admin-accessibility.mjs"], check=True,
+                       timeout=240, env=browser_env)
 
 
 def main():

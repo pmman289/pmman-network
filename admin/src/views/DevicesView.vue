@@ -83,6 +83,7 @@ const DeviceColumn = ElTableColumn<Device>;
     </div>
     <el-table
       v-loading="store.loading && !store.updatedAt"
+      :scrollbar-tabindex="0"
       :data="rows"
       row-key="device_id"
       empty-text="暂无符合条件的设备租约"
@@ -101,11 +102,12 @@ const DeviceColumn = ElTableColumn<Device>;
             deviceLabel(row.status)
           }}</el-tag></template
         ></DeviceColumn
-      ><DeviceColumn prop="ipv4" label="IPv4" min-width="150" /><DeviceColumn
-        prop="ipv6"
-        label="IPv6"
-        min-width="200"
-      /><DeviceColumn label="流量模式" min-width="200"
+      ><DeviceColumn label="双栈地址" min-width="190"
+        ><template #default="{ row }"
+          ><div class="mono">{{ row.ipv4 }}</div>
+          <div class="mono">{{ row.ipv6 }}</div></template
+        ></DeviceColumn
+      ><DeviceColumn label="流量模式" min-width="148"
         ><template #default="{ row }"
           ><div class="cell-secondary">IPv4 · {{ trafficLabel(row.ipv4_mode) }}</div>
           <div class="cell-secondary">IPv6 · {{ trafficLabel(row.ipv6_mode) }}</div></template

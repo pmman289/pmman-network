@@ -30,10 +30,7 @@ watch(
     if (!user) return;
     loading.value = true;
     try {
-      const [v, e] = await Promise.all([
-        invitationApi.policy(user.username),
-        api.portForwardEntries(),
-      ]);
+      const [v, e] = await Promise.all([invitationApi.policy(user), api.portForwardEntries()]);
       if (current !== revision) return;
       view.value = v;
       draft.value = cloneInvitation(v.policy);
@@ -60,7 +57,7 @@ async function save() {
     return;
   saving.value = true;
   try {
-    await invitationApi.savePolicy(props.user.username, cloneInvitation(draft.value));
+    await invitationApi.savePolicy(props.user, cloneInvitation(draft.value));
     ElMessage.success('邀请授权已保存');
     emit('close');
   } catch (e) {

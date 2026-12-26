@@ -112,7 +112,13 @@ const EntryColumn = ElTableColumn<NodeAccessEntry>;
     <el-button :loading="loading" :disabled="saving" @click="refresh">刷新入口</el-button>
   </div>
   <el-alert v-if="error" type="error" :title="error" :closable="false" />
-  <el-table v-loading="loading" :data="entries ?? []" row-key="entryId" empty-text="尚未创建入口">
+  <el-table
+    v-loading="loading"
+    :scrollbar-tabindex="0"
+    :data="entries ?? []"
+    row-key="entryId"
+    empty-text="尚未创建入口"
+  >
     <EntryColumn label="名称 / 地域" min-width="158"
       ><template #default="{ row }"
         ><div class="cell-primary">

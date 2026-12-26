@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { readSession } from '../auth/session';
+import type { User } from '../types';
 
 const client = axios.create({ baseURL: '/v1', timeout: 15_000 });
 const defaults: Record<number, string> = {
@@ -8,6 +9,7 @@ const defaults: Record<number, string> = {
   403: '没有权限执行此操作',
   404: '目标记录不存在，请刷新后重试',
   409: '数据冲突，请刷新后检查当前配置',
+  412: '记录在操作期间已变更，请刷新后重新打开',
   413: '上传内容超过大小限制',
   422: '提交的数据格式不正确',
   429: '操作过于频繁，请稍后重试',
@@ -40,14 +42,21 @@ function expireSession() {
   window.dispatchEvent(new Event('pmman:unauthorized'));
 }
 
+type Condition = { ifMatch?: string; ifNoneMatch?: '*' };
+
 // Capture identity before dispatch. Neither a late success nor an old 401 may
 // update another session. Login and best-effort revocation are self-contained.
 async function request<T>(
   method: 'get' | 'post' | 'delete',
   url: string,
   data?: unknown,
-  blob = false,
-  revokeToken?: string,
+  {
+    blob,
+    revokeToken,
+    userId,
+    ifMatch,
+    ifNoneMatch,
+  }: { blob?: boolean; revokeToken?: string; userId?: string } & Condition = {},
 ): Promise<T> {
   const scoped = url !== '/auth/login' && url !== '/auth/logout';
   const token = scoped ? readSession()?.token : revokeToken;
@@ -56,12 +65,19 @@ async function request<T>(
     throw new RequestError('请重新登录', 401);
   }
   try {
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (userId) headers['X-Pmman-Expected-User-Id'] = userId;
+    if (ifMatch) headers['If-Match'] = ifMatch;
+    if (ifNoneMatch) headers['If-None-Match'] = ifNoneMatch;
     const response = await client.request<T>({
       method,
       url,
       data,
+      // The server allows 120 seconds to receive a package, then signs it.
+      timeout: data instanceof FormData ? 150_000 : 15_000,
       responseType: blob ? 'blob' : 'json',
-      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      headers,
     });
     if (scoped && readSession()?.token !== token) throw new RequestError('登录状态已变更');
     if (
@@ -77,6 +93,12 @@ async function request<T>(
     if (error instanceof RequestError) throw error;
     if (!axios.isAxiosError(error)) throw new RequestError('请求失败，请重新尝试');
     const status = error.response?.status;
+    if (
+      status === 401 &&
+      url === '/auth/password' &&
+      error.response?.headers?.['x-pmman-password-incorrect'] === 'true'
+    )
+      throw new RequestError('当前密码不正确，请重新输入', status);
     if (status === 401 && scoped && token === readSession()?.token) expireSession();
     const detail = await errorDetail(error.response?.data);
     const fallback = status
@@ -88,8 +110,31 @@ async function request<T>(
   }
 }
 export const get = <T>(url: string) => request<T>('get', url);
-export const getBlob = (url: string) => request<Blob>('get', url, undefined, true);
-export const post = <T = void>(url: string, data?: unknown) => request<T>('post', url, data);
-export const remove = <T = void>(url: string) => request<T>('delete', url);
+export const getBlob = (url: string) => request<Blob>('get', url, undefined, { blob: true });
+export const post = <T = void>(url: string, data?: unknown, condition?: Condition) =>
+  request<T>('post', url, data, condition);
+export const remove = <T = void>(url: string, condition?: Condition) =>
+  request<T>('delete', url, undefined, condition);
 export const endSession = (token: string) =>
-  request<void>('post', '/auth/logout', undefined, false, token);
+  request<void>('post', '/auth/logout', undefined, { revokeToken: token });
+
+export type UserTarget = Pick<User, 'username' | 'user_id'>;
+// The URL stays compatible with previous masters. New masters also compare the
+// immutable identity while holding the user lock, including on policy reads.
+export async function userRequest<T = void>(
+  user: UserTarget,
+  method: 'get' | 'post' | 'delete',
+  suffix: string,
+  data?: unknown,
+) {
+  if (
+    !user.username ||
+    /^\.{1,2}$/.test(user.username) ||
+    !user.user_id ||
+    !/^[!-~]+$/.test(user.user_id)
+  )
+    throw new RequestError('账户标识无效，请刷新用户列表');
+  return request<T>(method, `/admin/users/${encodeURIComponent(user.username)}${suffix}`, data, {
+    userId: user.user_id,
+  });
+}

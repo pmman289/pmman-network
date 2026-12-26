@@ -193,7 +193,12 @@ const PoolColumn = ElTableColumn<AddressPool>;
         placeholder="搜索名称、说明或地址段"
       />
     </div>
-    <el-table :data="rows" row-key="pool_id" empty-text="暂无符合条件的地址池">
+    <el-table
+      :scrollbar-tabindex="0"
+      :data="rows"
+      row-key="pool_id"
+      empty-text="暂无符合条件的地址池"
+    >
       <PoolColumn label="名称" min-width="148" show-overflow-tooltip
         ><template #default="{ row }"
           ><div class="cell-primary">{{ row.name }}</div>

@@ -58,20 +58,21 @@ watch(
         </div>
         <div class="header-right">
           <template v-if="store.connected">
-            <span class="last-update" :title="formatDate(store.updatedAt)">{{
-              store.updatedAt
-                ? '更新于 ' +
+            <span class="last-update" :title="formatDate(store.updatedAt)">
+              <template v-if="store.updatedAt"
+                ><span class="time-prefix">更新于 </span
+                >{{
                   new Date(store.updatedAt).toLocaleTimeString('zh-CN', { hour12: false })
-                : store.loading
-                  ? '读取中'
-                  : '尚未更新'
-            }}</span>
+                }}</template
+              >
+              <template v-else>{{ store.loading ? '读取中' : '尚未更新' }}</template>
+            </span>
             <el-button
               text
               :icon="Refresh"
               :loading="store.loading"
               aria-label="刷新当前页面"
-              title="刷新当前页面"
+              :title="'刷新当前页面 · ' + formatDate(store.updatedAt)"
               @click="store.refresh()"
               ><span class="refresh-label">刷新</span></el-button
             >

@@ -1,3 +1,5 @@
+import { ref } from 'vue';
+import LoginView from '../views/LoginView.vue';
 import { createRouter, createWebHashHistory } from 'vue-router';
 import {
   DataAnalysis,
@@ -135,13 +137,14 @@ export const sections = [
   },
 ];
 
+export const navigationFailed = ref(false);
 export const router = createRouter({
   history: createWebHashHistory(),
   scrollBehavior: () => ({ top: 0 }),
   routes: [
     {
       path: '/login',
-      component: () => import('../views/LoginView.vue'),
+      component: LoginView,
       meta: { title: '登录', public: true },
     },
     {
@@ -176,6 +179,11 @@ router.beforeEach((to) => {
   if (auth.session?.must_change_password && to.path !== '/account') return '/account';
   if (to.path === '/login' && auth.authenticated) return '/overview';
 });
-router.afterEach((to) => {
+router.onError(() => {
+  navigationFailed.value = true;
+});
+router.afterEach((to, _from, failure) => {
+  if (failure) return;
+  navigationFailed.value = false;
   document.title = `${to.meta.title ?? '控制台'} · Pmman Network`;
 });

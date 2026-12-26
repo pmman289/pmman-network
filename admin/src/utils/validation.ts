@@ -39,6 +39,18 @@ export function validCIDR(value: string, family?: number) {
   );
 }
 
+// Matches the node's WireGuard gateway checks. Wildcards are valid only for
+// local listeners, never for advertised destinations or interface addresses.
+export function unicastIP(value: string) {
+  if (!validIP(value)) return false;
+  if (value.includes(':')) {
+    const host = new URL('https://[' + value + ']/').hostname;
+    return host !== '[::]' && !/^\[ff[0-9a-f]{2}:/.test(host);
+  }
+  const first = Number(value.split('.')[0]);
+  return value !== '0.0.0.0' && (first < 224 || first > 239);
+}
+
 export function validHost(host: string) {
   if (/^[\d.]+$/.test(host)) return validIP(host, 4);
   return (
@@ -55,6 +67,7 @@ export function endpointPort(value: string, ipOnly = false): number | undefined 
   if (!match) return;
   const [, v6, host, digits] = match;
   if (!(v6 ? validIP(v6, 6) : ipOnly ? validIP(host, 4) : validHost(host))) return;
+  if (!ipOnly && (v6 || validIP(host, 4)) && !unicastIP(v6 || host)) return;
   const port = Number(digits);
   if (port > 0 && port <= 65535) return port;
 }

@@ -153,7 +153,7 @@ async function save() {
       <el-tab-pane name="entries" label="接入入口" lazy>
         <AccessEntries :node="node" />
       </el-tab-pane>
-      <el-tab-pane name="network" label="网络与 DNS">
+      <el-tab-pane name="network" label="网络与 DNS" lazy>
         <el-form label-position="top" :disabled="saving" @submit.prevent="save"
           ><NetworkFields v-model="network"
         /></el-form>

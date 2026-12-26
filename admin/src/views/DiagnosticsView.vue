@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { downloadFile, formatBytes } from '../utils/files';
 import { ElTableColumn } from 'element-plus';
 import { computed, onBeforeUnmount, ref } from 'vue';
 import { Download, Search } from '@element-plus/icons-vue';
@@ -13,7 +14,6 @@ import ListPagination from '../components/ListPagination.vue';
 const auth = useAuthStore();
 const { data: reports, store } = usePage<DiagnosticReport[]>([], api.diagnosticReports);
 const query = ref('');
-import { downloadFile, formatBytes } from '../utils/files';
 const downloading = ref('');
 let alive = true;
 
@@ -62,6 +62,7 @@ const ReportColumn = ElTableColumn<DiagnosticReport>;
     </div>
     <el-table
       v-loading="store.loading && !store.updatedAt"
+      :scrollbar-tabindex="0"
       :data="rows"
       row-key="report_id"
       empty-text="暂无诊断报告"

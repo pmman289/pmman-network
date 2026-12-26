@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue';
+import { computed, reactive, ref, watch } from 'vue';
 import { ElMessage, type FormInstance, type FormRules } from 'element-plus';
 import { api } from '../api/admin';
 import { useMutation, messageOf } from '../composables/useAdmin';
@@ -14,6 +14,8 @@ import {
 import { validIP, endpointPort } from '../utils/validation';
 import {
   deploymentDefaults,
+  interfacePattern,
+  nodeIdPattern,
   masterOrigin,
   environmentFile,
   deploymentScript,
@@ -28,11 +30,34 @@ const downloaded = ref(false);
 const tab = ref('basic');
 const form = reactive(deploymentDefaults(window.location.origin));
 const network = ref(networkDraft());
+const resourceWarning = ref('');
+const localMaster = computed(() => {
+  try {
+    return ['localhost', '127.0.0.1', '[::1]'].includes(new URL(form.master_url).hostname);
+  } catch {
+    return false;
+  }
+});
+let resourceRequest = 0;
+async function checkResource(request: number) {
+  try {
+    const release = await api.nodeRelease();
+    if (request === resourceRequest && !release)
+      resourceWarning.value =
+        '主控还没有节点安装包。可以先预建节点，待管理员部署节点资源清单后再运行脚本。';
+  } catch {
+    if (request === resourceRequest)
+      resourceWarning.value = '暂时无法确认主控的节点安装包，请在执行脚本前检查节点资源。';
+  }
+}
 watch(visible, (open) => {
   result.value = null;
   downloaded.value = false;
   failure.value = '';
+  resourceRequest++;
+  resourceWarning.value = '';
   if (!open) return;
+  void checkResource(resourceRequest);
   tab.value = 'basic';
   Object.assign(form, deploymentDefaults(window.location.origin));
   network.value = networkDraft();
@@ -41,8 +66,8 @@ const rules: FormRules = {
   node_id: [
     {
       required: true,
-      pattern: /^[A-Za-z0-9_-]{1,64}$/,
-      message: '请填写 1 至 64 位字母、数字、短横线或下划线',
+      pattern: nodeIdPattern,
+      message: '请填写 1 至 64 位字母、数字、短横线或下划线，legacy 为保留名称',
       trigger: 'blur',
     },
   ],
@@ -51,8 +76,8 @@ const rules: FormRules = {
   interface: [
     {
       required: true,
-      pattern: /^(?!\.{1,2}$)[A-Za-z0-9_.-]{1,15}$/,
-      message: '接口名限 1 至 15 位字母、数字、点、下划线和短横线',
+      pattern: interfacePattern,
+      message: '接口名限 1 至 15 位，使用字母、数字、下划线开头，不能用 lo',
       trigger: 'blur',
     },
   ],
@@ -158,6 +183,13 @@ function download(script: boolean) {
     :show-close="!saving"
     destroy-on-close
   >
+    <el-alert
+      v-if="resourceWarning"
+      :title="resourceWarning"
+      type="warning"
+      :closable="false"
+      show-icon
+    />
     <template v-if="!result">
       <el-alert v-if="failure" :title="failure" type="error" :closable="false" role="alert" />
       <el-form
@@ -185,8 +217,11 @@ function download(script: boolean) {
               /></el-form-item>
             </div>
             <el-form-item label="主控地址" prop="master_url"
-              ><el-input v-model.trim="form.master_url"
-            /></el-form-item>
+              ><el-input v-model.trim="form.master_url" />
+              <div v-if="localMaster" class="form-help">
+                回环地址仅供同机节点使用。部署到其他主机时，请改填节点可访问的主控 HTTPS 地址。
+              </div>
+            </el-form-item>
             <div class="form-grid">
               <el-form-item label="WireGuard 公网接入地址" prop="wireguard_endpoint"
                 ><el-input
@@ -197,8 +232,11 @@ function download(script: boolean) {
                 ><el-input v-model.trim="form.probe_endpoint" placeholder="node.example.com:51840"
               /></el-form-item>
               <el-form-item label="WireGuard 接口名称" prop="interface"
-                ><el-input v-model.trim="form.interface"
-              /></el-form-item>
+                ><el-input v-model.trim="form.interface" />
+                <div class="form-help">
+                  请使用未占用的新接口名，脚本会检查接口和两个本机 UDP 端口。
+                </div></el-form-item
+              >
               <el-form-item label="UDP 探测监听" prop="probe_listen"
                 ><el-input v-model.trim="form.probe_listen"
               /></el-form-item>
@@ -247,7 +285,7 @@ function download(script: boolean) {
         />
         <el-step
           title="在目标 Linux 节点执行"
-          description="核对接口名和端口后，以 root 运行脚本。"
+          description="以 root 在安装了 WireGuard、iproute2、nftables 和 systemd 的主机运行。共用主机时，先为各节点分配独立的接口、端口、路由标记和表段。"
         />
         <el-step title="刷新节点列表" description="等待注册和首次心跳。" />
       </el-steps>

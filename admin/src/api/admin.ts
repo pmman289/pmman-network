@@ -1,4 +1,4 @@
-import { endSession, get, getBlob, post, remove } from './client';
+import { endSession, get, getBlob, post, remove, userRequest, type UserTarget } from './client';
 import type {
   Session,
   User,
@@ -23,7 +23,6 @@ import type {
   PortForwardPolicy,
   DiagnosticReport,
 } from '../types';
-const userPath = (username: string) => `/admin/users/${encodeURIComponent(username)}`;
 export const api = {
   diagnosticReports: () => get<DiagnosticReport[]>('/admin/diagnostics'),
   downloadDiagnostic: (userId: string, reportId: string) =>
@@ -42,15 +41,15 @@ export const api = {
   devices: () => get<Device[]>('/admin/devices'),
   pool: () => get<Pool>('/admin/settings/address-pool'),
   createUser: (data: CreateUser) => post<User>('/admin/users', data),
-  deleteUser: (username: string): Promise<void> => remove<void>(userPath(username)),
-  userStatus: (username: string, enabled: boolean) =>
-    post(`${userPath(username)}/status`, { enabled }),
-  password: (username: string, password: string) =>
-    post(`${userPath(username)}/password`, { password }),
-  capabilities: (username: string, data: Capabilities) =>
-    post(`${userPath(username)}/capabilities`, data),
-  addressLease: (username: string, data: AddressLease) =>
-    post<User>(`${userPath(username)}/address-lease`, data),
+  deleteUser: (user: UserTarget) => userRequest(user, 'delete', ''),
+  userStatus: (user: UserTarget, enabled: boolean) =>
+    userRequest(user, 'post', '/status', { enabled }),
+  password: (user: UserTarget, password: string) =>
+    userRequest(user, 'post', '/password', { password }),
+  capabilities: (user: UserTarget, data: Capabilities) =>
+    userRequest(user, 'post', '/capabilities', data),
+  addressLease: (user: UserTarget, data: AddressLease) =>
+    userRequest<User>(user, 'post', '/address-lease', data),
   node: (id: string, data: NodeSettings) =>
     post<Node>(`/admin/nodes/${encodeURIComponent(id)}`, data),
   nodeUpdate: (id: string, version: string | null = null) =>
@@ -73,25 +72,33 @@ export const api = {
     get<ClientRelease[]>(`/admin/client-releases/${channel}`),
   createClientRelease: (channel: ClientRelease['channel'], data: FormData) =>
     post<ClientRelease>(`/admin/client-releases/${channel}`, data),
-  editClientRelease: (channel: ClientRelease['channel'], version: string, data: FormData) =>
-    post<ClientRelease>(`/admin/client-releases/${channel}/${encodeURIComponent(version)}`, data),
-  deleteClientRelease: (channel: ClientRelease['channel'], version: string) =>
-    remove(`/admin/client-releases/${channel}/${encodeURIComponent(version)}`),
+  editClientRelease: (release: ClientRelease, data: FormData) =>
+    post<ClientRelease>(
+      `/admin/client-releases/${release.channel}/${encodeURIComponent(release.version)}`,
+      data,
+      { ifMatch: '"' + release.signature + '"' },
+    ),
+  deleteClientRelease: (release: ClientRelease) =>
+    remove(`/admin/client-releases/${release.channel}/${encodeURIComponent(release.version)}`, {
+      ifMatch: '"' + release.signature + '"',
+    }),
   revoke: (id: string) => post(`/admin/devices/${encodeURIComponent(id)}/revoke`),
   savePool: (ipv4_pool: string, ipv6_pool: string, internal_cidrs: string[]) =>
     post<Pool>('/admin/settings/address-pool', { ipv4_pool, ipv6_pool, internal_cidrs }),
   portForwardEntries: () => get<PortForwardEntry[]>('/admin/port-forward/entries'),
   savePortForwardEntry: (data: PortForwardEntryDraft) =>
-    post<PortForwardEntry>('/admin/port-forward/entries', data),
+    post<PortForwardEntry>('/admin/port-forward/entries', data, { ifNoneMatch: '*' }),
   editPortForwardEntry: (id: string, data: PortForwardEntryDraft) =>
-    post<PortForwardEntry>(`/admin/port-forward/entries/${encodeURIComponent(id)}`, data),
+    post<PortForwardEntry>(`/admin/port-forward/entries/${encodeURIComponent(id)}`, data, {
+      ifMatch: '*',
+    }),
   deletePortForwardEntry: (id: string) =>
     remove(`/admin/port-forward/entries/${encodeURIComponent(id)}`),
   portForwardAllocations: () => get<PortForward[]>('/admin/port-forward/allocations'),
   revokePortForward: (id: string) =>
     post(`/admin/port-forward/allocations/${encodeURIComponent(id)}/revoke`),
-  portForwardPolicy: (username: string) =>
-    get<PortForwardPolicy>(`${userPath(username)}/port-forward-policy`),
-  savePortForwardPolicy: (username: string, data: PortForwardPolicy) =>
-    post<PortForwardPolicy>(`${userPath(username)}/port-forward-policy`, data),
+  portForwardPolicy: (user: UserTarget) =>
+    userRequest<PortForwardPolicy>(user, 'get', '/port-forward-policy'),
+  savePortForwardPolicy: (user: UserTarget, data: PortForwardPolicy) =>
+    userRequest<PortForwardPolicy>(user, 'post', '/port-forward-policy', data),
 };

@@ -1,7 +1,7 @@
 import { api } from './admin';
 import { addressPoolsApi } from './addressPools';
 import { get, RequestError } from './client';
-import type { User, PortForwardPolicy } from '../types';
+import type { User, PortForwardPolicy, PortForward } from '../types';
 export interface Metrics {
   uptime_seconds: number;
   requests_total: number;
@@ -66,7 +66,7 @@ export async function collectPolicies(users: User[], read = api.portForwardPolic
     while (!failed && next < missing.length) {
       const user = missing[next++];
       try {
-        policies.set(user.user_id, await read(user.username));
+        policies.set(user.user_id, await read(user));
       } catch (error) {
         failed = true;
         throw error;
@@ -77,6 +77,16 @@ export async function collectPolicies(users: User[], read = api.portForwardPolic
   return policies;
 }
 
+// Mirrors PortForwardStore::active_count, including failed or releasing rules
+// until the gateway has confirmed their removal.
+export function quotaUsage(allocations: Pick<PortForward, 'user_id' | 'state'>[]) {
+  const usage = new Map<string, number>();
+  for (const lease of allocations) {
+    if (lease.state !== 'released' && lease.state !== 'expired')
+      usage.set(lease.user_id, (usage.get(lease.user_id) ?? 0) + 1);
+  }
+  return usage;
+}
 export async function policySnapshot() {
   const [users, entries, allocations, devices] = await Promise.all([
     api.users(),
@@ -86,16 +96,11 @@ export async function policySnapshot() {
   ]);
   const members = users.filter((user) => user.role === 'user');
   const policies = await collectPolicies(members);
-  const active = new Map<string, number>();
-  for (const lease of allocations) {
-    if (['pending', 'applying', 'active'].includes(lease.state))
-      active.set(lease.user_id, (active.get(lease.user_id) ?? 0) + 1);
-  }
   return {
     members,
     policies,
     entries,
-    active,
+    active: quotaUsage(allocations),
     online: devices.filter((device) => device.status === 'active').length,
   };
 }

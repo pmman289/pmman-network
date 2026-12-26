@@ -24,13 +24,14 @@ const statusLabels = {
 const members = computed(() => {
   const snapshot = data.value;
   if (!snapshot) return [];
+  const byId = new Map(snapshot.entries.map((e) => [e.entry_id, e]));
   return snapshot.members.map((user) => {
     const policy = snapshot.policies.get(user.user_id);
     return {
       user,
       policy,
       active: snapshot.active.get(user.user_id) ?? 0,
-      status: policyStatus(policy, snapshot.entries),
+      status: policyStatus(policy, byId),
     };
   });
 });
@@ -83,6 +84,7 @@ const { page, size, rows } = usePagination(filtered, filters);
     </div>
     <el-table
       v-loading="store.loading && !store.updatedAt"
+      :scrollbar-tabindex="0"
       :data="rows"
       row-key="user.user_id"
       empty-text="暂无符合条件的普通用户"
@@ -125,10 +127,11 @@ const { page, size, rows } = usePagination(filtered, filters);
       <PolicyColumn label="授权范围" min-width="220">
         <template #default="{ row }"
           ><template v-if="row.policy">
-            <div>
+            <div v-if="row.policy.allowed_protocols.length && row.policy.allowed_families.length">
               {{ row.policy.allowed_protocols.join(' / ').toUpperCase() }} ·
               {{ row.policy.allowed_families.join(' / ').toUpperCase() }}
             </div>
+            <div v-else class="muted">尚未配置</div>
             <div class="cell-secondary">
               {{ row.policy.allowed_entry_ids.length }} 个入口 ·
               {{

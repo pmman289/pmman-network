@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { ElTableColumn } from 'element-plus';
 import type { Node, Device } from '../types';
-const DeviceColumn = ElTableColumn<Device>;
 import { computed } from 'vue';
 import { Right } from '@element-plus/icons-vue';
 import PageHeading from '../components/PageHeading.vue';
@@ -64,6 +63,7 @@ const families = computed(() => {
 });
 
 const NodeColumn = ElTableColumn<Node>;
+const DeviceColumn = ElTableColumn<Device>;
 </script>
 <template>
   <PageHeading title="运行概览" description="查看连接状态、节点心跳与双栈地址余量。" />
@@ -88,7 +88,13 @@ const NodeColumn = ElTableColumn<Node>;
             <router-link to="/nodes">管理节点</router-link>
           </div></template
         >
-        <el-table :data="data.nodes" row-key="nodeId" max-height="365" empty-text="尚未接入节点">
+        <el-table
+          :scrollbar-tabindex="0"
+          :data="data.nodes"
+          row-key="nodeId"
+          max-height="365"
+          empty-text="尚未接入节点"
+        >
           <NodeColumn label="物理节点" min-width="164">
             <template #default="{ row }"
               ><div class="cell-primary">{{ row.name }}</div>
@@ -137,32 +143,6 @@ const NodeColumn = ElTableColumn<Node>;
         </div>
       </el-card>
     </div>
-    <el-card shadow="never" class="section-card">
-      <template #header
-        ><div class="card-heading">
-          <h2>最近活动设备</h2>
-          <router-link to="/devices">查看全部设备</router-link>
-        </div></template
-      >
-      <el-table :data="recent" row-key="device_id" empty-text="暂无设备租约">
-        <DeviceColumn prop="username" label="用户" min-width="116" show-overflow-tooltip />
-        <DeviceColumn prop="node_id" label="连接节点" min-width="124" show-overflow-tooltip />
-        <DeviceColumn label="状态" width="100"
-          ><template #default="{ row }"
-            ><el-tag size="small" :type="row.status === 'active' ? 'success' : 'info'">{{
-              deviceLabel(row.status)
-            }}</el-tag></template
-          ></DeviceColumn
-        >
-        <DeviceColumn prop="ipv4" label="IPv4" min-width="140" />
-        <DeviceColumn prop="ipv6" label="IPv6" min-width="185" show-overflow-tooltip />
-        <DeviceColumn label="最后活动" min-width="170"
-          ><template #default="{ row }">{{
-            formatLastActivity(row.last_seen_at)
-          }}</template></DeviceColumn
-        >
-      </el-table>
-    </el-card>
     <el-alert
       v-if="data.metricsError"
       type="warning"
@@ -211,6 +191,37 @@ const NodeColumn = ElTableColumn<Node>;
           <dd>{{ metrics.rate_limited_total }}</dd>
         </div>
       </dl>
+    </el-card>
+    <el-card shadow="never" class="section-card">
+      <template #header
+        ><div class="card-heading">
+          <h2>最近活动设备</h2>
+          <router-link to="/devices">查看全部设备</router-link>
+        </div></template
+      >
+      <el-table
+        :scrollbar-tabindex="0"
+        :data="recent"
+        row-key="device_id"
+        empty-text="暂无设备租约"
+      >
+        <DeviceColumn prop="username" label="用户" min-width="116" show-overflow-tooltip />
+        <DeviceColumn prop="node_id" label="连接节点" min-width="124" show-overflow-tooltip />
+        <DeviceColumn label="状态" width="100"
+          ><template #default="{ row }"
+            ><el-tag size="small" :type="row.status === 'active' ? 'success' : 'info'">{{
+              deviceLabel(row.status)
+            }}</el-tag></template
+          ></DeviceColumn
+        >
+        <DeviceColumn prop="ipv4" label="IPv4" min-width="140" />
+        <DeviceColumn prop="ipv6" label="IPv6" min-width="185" show-overflow-tooltip />
+        <DeviceColumn label="最后活动" min-width="170"
+          ><template #default="{ row }">{{
+            formatLastActivity(row.last_seen_at)
+          }}</template></DeviceColumn
+        >
+      </el-table>
     </el-card>
   </template>
 </template>

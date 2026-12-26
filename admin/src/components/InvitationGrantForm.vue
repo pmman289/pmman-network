@@ -72,7 +72,9 @@ defineExpose({
           :key="entry.entry_id"
           :label="entry.name"
           :value="entry.entry_id"
-          :disabled="!entry.enabled" /></el-select
+          :disabled="
+            !entry.enabled && !model.port_forward.allowed_entry_ids.includes(entry.entry_id)
+          " /></el-select
     ></el-form-item>
     <el-form-item label="允许协议"
       ><el-checkbox-group v-model="model.port_forward.allowed_protocols"

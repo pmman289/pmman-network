@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ElTableColumn } from 'element-plus';
-import { computed, reactive, ref } from 'vue';
+import { computed, onUnmounted, reactive, ref } from 'vue';
 import { Plus, Search } from '@element-plus/icons-vue';
 import { type FormInstance, type FormRules } from 'element-plus';
 import { api } from '../api/admin';
@@ -25,11 +25,11 @@ import PageHeading from '../components/PageHeading.vue';
 import CapabilityForm from '../components/CapabilityForm.vue';
 import InvitationPolicyDialog from '../components/InvitationPolicyDialog.vue';
 import UserAddressDialog from '../components/UserAddressDialog.vue';
+import PolicyEditor from '../components/forwarding/PolicyEditor.vue';
+import ListPagination from '../components/ListPagination.vue';
 const addressUser = ref<User | null>(null);
 const invitationUser = ref<User | null>(null);
-import PolicyEditor from '../components/forwarding/PolicyEditor.vue';
 const forwardUser = ref<User | null>(null);
-import ListPagination from '../components/ListPagination.vue';
 const { data: users, store } = usePage<User[]>([], api.users);
 const router = useRouter();
 const auth = useAuthStore();
@@ -37,7 +37,15 @@ const filters = reactive({ query: '', role: '', status: '' });
 const filtered = computed(() =>
   users.value.filter(
     (u) =>
-      `${u.username} ${u.user_id} ${u.leased_ipv4 ?? ''} ${u.leased_ipv6 ?? ''}`
+      [
+        u.username,
+        u.user_id,
+        u.leased_ipv4,
+        u.leased_ipv6,
+        u.address_policy?.ipv4.address,
+        u.address_policy?.ipv6.address,
+      ]
+        .join(' ')
         .toLowerCase()
         .includes(filters.query.trim().toLowerCase()) &&
       (!filters.role || u.role === filters.role) &&
@@ -50,6 +58,26 @@ const dialog = ref<'create' | 'capabilities' | 'password' | 'delete' | ''>('');
 const target = ref<User | null>(null);
 const deleteConfirmation = ref('');
 const deleteError = ref('');
+function addressSummaries(user: User) {
+  return (['ipv4', 'ipv6'] as const).map((family) => {
+    const policy = user.address_policy?.[family];
+    const active = family === 'ipv4' ? user.leased_ipv4 : user.leased_ipv6;
+    const reserved = family === 'ipv4' ? user.reserved_ipv4 : user.reserved_ipv6;
+    const mode = policy
+      ? { automatic: '自动', pool_fixed: '池内固定', manual: '手动' }[policy.mode]
+      : user.address_mode === 'fixed'
+        ? '固定'
+        : '自动';
+    const desired = policy?.address ?? reserved;
+    const address = active || desired || '尚未分配';
+    return {
+      family: family === 'ipv4' ? 'IPv4' : 'IPv6',
+      mode,
+      address,
+      change: desired && active && desired !== active ? desired : null,
+    };
+  });
+}
 function isCurrentUser(user: User) {
   return user.user_id === auth.session?.user_id || user.username === auth.session?.username;
 }
@@ -118,18 +146,18 @@ function openDelete(user: User) {
 }
 async function submitDelete() {
   if (saving.value || !canDelete.value || !target.value) return;
-  const username = target.value.username;
+  const user = target.value;
   deleteError.value = '';
   await run(
     async () => {
       try {
-        await api.deleteUser(username);
+        await api.deleteUser(user);
       } catch (cause) {
         deleteError.value = cause instanceof Error ? cause.message : '删除账号失败，请重试';
         throw cause;
       }
     },
-    `账号 ${username} 已删除`,
+    `账号 ${user.username} 已删除`,
     closeDialog,
   );
 }
@@ -138,29 +166,24 @@ async function submitCreate() {
   await run(() => api.createUser({ ...create.value }), '用户创建成功', closeDialog);
 }
 async function submitCapabilities() {
+  const user = target.value;
   if (
-    !target.value ||
-    !(await confirmAction(
-      `保存 ${target.value.username} 的能力授权？移除正在使用的能力会撤销对应连接。`,
-    ))
+    !user ||
+    !(await confirmAction(`保存 ${user.username} 的能力授权？移除正在使用的能力会撤销对应连接。`))
   )
     return;
-  await run(
-    () => api.capabilities(target.value!.username, { ...capabilities.value }),
-    '能力授权已更新',
-    closeDialog,
-  );
+  await run(() => api.capabilities(user, { ...capabilities.value }), '能力授权已更新', closeDialog);
 }
 async function submitPassword() {
   if (!target.value || !(await passwordRef.value?.validate().catch(() => false))) return;
-  const username = target.value.username;
+  const user = target.value;
   if (
     !(await confirmAction(
-      `重置 ${username} 的密码会注销此账号的所有会话，下次登录需要更改密码。确认重置？`,
+      `重置 ${user.username} 的密码会注销此账号的所有会话，${user.role === 'admin' ? '下次进入控制台时需要更改密码' : '下次登录请使用新密码，建议尽快修改'}。确认重置？`,
     ))
   )
     return;
-  await run(() => api.password(username, passwordForm.password), '密码已重置', closeDialog);
+  await run(() => api.password(user, passwordForm.password), '密码已重置', closeDialog);
 }
 function handleAction(command: string, user: User) {
   if (command === 'address') openAddressLease(user);
@@ -183,9 +206,16 @@ async function toggleStatus(user: User) {
     ))
   )
     return;
-  await run(() => api.userStatus(user.username, !user.enabled), '用户状态已更新');
+  await run(() => api.userStatus(user, !user.enabled), '用户状态已更新');
 }
 
+const narrow = window.matchMedia('(max-width: 680px)');
+const compact = ref(narrow.matches);
+const resize = () => {
+  compact.value = narrow.matches;
+};
+narrow.addEventListener('change', resize);
+onUnmounted(() => narrow.removeEventListener('change', resize));
 const UserColumn = ElTableColumn<User>;
 </script>
 <template>
@@ -220,27 +250,67 @@ const UserColumn = ElTableColumn<User>;
     </div>
     <el-table
       v-loading="store.loading && !store.updatedAt"
+      :scrollbar-tabindex="0"
       :data="rows"
       row-key="user_id"
       empty-text="暂无符合条件的用户"
     >
-      <UserColumn prop="username" label="用户名" min-width="134" show-overflow-tooltip /><UserColumn
-        label="角色"
-        width="104"
+      <UserColumn v-if="compact" type="expand" width="32">
+        <template #default="{ row }">
+          <el-descriptions :column="1" class="user-summary">
+            <el-descriptions-item label="账号">{{ row.username }}</el-descriptions-item>
+            <el-descriptions-item label="能力授权">{{
+              capabilityOptions
+                .filter((o) => row[o.key])
+                .map((o) => o.label)
+                .join('、') || '仅内部网络'
+            }}</el-descriptions-item>
+            <el-descriptions-item
+              v-for="summary in addressSummaries(row)"
+              :key="summary.family"
+              :label="summary.family"
+            >
+              {{ summary.mode }} {{ summary.address }}
+              <span v-if="summary.change">下次连接 {{ summary.change }}</span>
+            </el-descriptions-item>
+            <el-descriptions-item label="创建时间">{{
+              formatDate(row.created_at)
+            }}</el-descriptions-item>
+          </el-descriptions>
+        </template>
+      </UserColumn>
+      <UserColumn v-if="compact" label="用户名" min-width="94">
+        <template #default="{ row }">
+          <div class="user-identity">
+            <strong>{{ row.username }}</strong>
+            <span class="cell-secondary"
+              >{{ row.role === 'admin' ? '管理员' : '普通用户' }} ·
+              {{ row.enabled ? '已启用' : '已禁用' }}</span
+            >
+          </div>
+        </template>
+      </UserColumn>
+      <UserColumn
+        v-else
+        prop="username"
+        label="用户名"
+        min-width="134"
+        show-overflow-tooltip
+      /><UserColumn v-if="!compact" label="角色" width="104"
         ><template #default="{ row }"
           ><el-tag :type="row.role === 'admin' ? 'primary' : 'info'" effect="plain">{{
             row.role === 'admin' ? '管理员' : '普通用户'
           }}</el-tag></template
         ></UserColumn
       >
-      <UserColumn label="状态" width="90"
+      <UserColumn v-if="!compact" label="状态" width="90"
         ><template #default="{ row }"
           ><el-tag :type="row.enabled ? 'success' : 'info'">{{
             row.enabled ? '已启用' : '已禁用'
           }}</el-tag></template
         ></UserColumn
       >
-      <UserColumn label="能力授权" min-width="174"
+      <UserColumn v-if="!compact" label="能力授权" min-width="174"
         ><template #default="{ row }"
           ><div class="tag-group">
             <el-tag
@@ -254,34 +324,18 @@ const UserColumn = ElTableColumn<User>;
           </div></template
         ></UserColumn
       >
-      <UserColumn label="地址分配" min-width="220"
-        ><template #default="{ row }"
-          ><template v-if="row.address_policy">
-            <div v-for="f in ['ipv4', 'ipv6'] as const" :key="f">
-              {{ f.toUpperCase() }} ·
-              {{
-                { automatic: '自动', pool_fixed: '池内固定', manual: '手动' }[
-                  row.address_policy[f].mode as 'automatic' | 'pool_fixed' | 'manual'
-                ]
-              }}
-              <div class="muted">
-                {{ row[f === 'ipv4' ? 'leased_ipv4' : 'leased_ipv6'] ?? '尚未分配' }}
-              </div>
-            </div> </template
-          ><template v-else-if="row.address_mode === 'fixed'"
-            ><div>{{ row.reserved_ipv4 }}</div>
-            <div class="muted">{{ row.reserved_ipv6 }}</div></template
-          ><template v-else
-            ><div class="muted">自动分配</div>
-            <div>{{ row.leased_ipv4 ?? '尚未分配' }}</div>
-            <div class="muted">{{ row.leased_ipv6 }}</div></template
-          ></template
-        ></UserColumn
-      >
-      <UserColumn label="创建时间" min-width="166"
+      <UserColumn v-if="!compact" label="地址分配" min-width="240">
+        <template #default="{ row }">
+          <div v-for="summary in addressSummaries(row)" :key="summary.family">
+            <span class="muted">{{ summary.family }} · {{ summary.mode }}</span>
+            <span> {{ summary.address }}</span>
+            <div v-if="summary.change" class="cell-secondary">下次连接 {{ summary.change }}</div>
+          </div>
+        </template> </UserColumn
+      ><UserColumn v-if="!compact" label="创建时间" min-width="166"
         ><template #default="{ row }">{{ formatDate(row.created_at) }}</template></UserColumn
       >
-      <UserColumn label="操作" fixed="right" width="138">
+      <UserColumn label="操作" :fixed="compact ? false : 'right'" :width="compact ? 106 : 138">
         <template #default="{ row }">
           <div class="row-actions">
             <el-button link type="primary" :disabled="saving" @click="openCapabilities(row)"
@@ -452,3 +506,16 @@ const UserColumn = ElTableColumn<User>;
   <InvitationPolicyDialog :user="invitationUser" @close="invitationUser = null" />
   <UserAddressDialog :user="addressUser" @close="addressUser = null" />
 </template>
+
+<style scoped>
+.user-identity {
+  display: grid;
+  gap: 2px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.user-summary {
+  padding: 4px 12px;
+  overflow-wrap: anywhere;
+}
+</style>

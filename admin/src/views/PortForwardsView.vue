@@ -156,6 +156,7 @@ async function revoke(row: PortForward) {
     <template v-if="isEntries">
       <el-table
         v-loading="store.loading && !store.updatedAt"
+        :scrollbar-tabindex="0"
         :data="entryRows"
         row-key="entry_id"
         empty-text="暂无符合条件的公网入口"
@@ -225,6 +226,7 @@ async function revoke(row: PortForward) {
     <template v-else>
       <el-table
         v-loading="store.loading && !store.updatedAt"
+        :scrollbar-tabindex="0"
         :data="leaseRows"
         row-key="forward_id"
         empty-text="暂无符合条件的转发租约"
@@ -291,6 +293,7 @@ async function revoke(row: PortForward) {
   <ForwardEntryEditor
     v-if="editing !== undefined"
     :entry="editing"
+    :entries="data.entries"
     :nodes="nodes"
     @close="editing = undefined"
   />

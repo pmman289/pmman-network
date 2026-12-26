@@ -11,6 +11,13 @@ export const states: Record<string, string> = {
   released: '已释放',
   expired: '已过期',
 };
+export function entryIdError(value: string, entries: PortForwardEntry[], editing: boolean) {
+  if (!/^(?!\.{1,2}$)[A-Za-z0-9_.-]{1,128}$/.test(value))
+    return '入口 ID 限 1 至 128 位字母、数字、点、下划线或短横线';
+  if (!editing && entries.some((entry) => entry.entry_id === value))
+    return '该入口 ID 已存在，请使用其他 ID 或编辑原入口';
+  return '';
+}
 export function socketAddress(value: string, port: number) {
   return (value.includes(':') && !value.startsWith('[') ? '[' + value + ']' : value) + ':' + port;
 }
@@ -43,7 +50,7 @@ export const formatRange = (range: PortForwardRange) =>
 
 export function validateForwardPolicy(
   policy: InvitationForwardGrant,
-  entries: PortForwardEntry[],
+  entries: PortForwardEntry[] | ReadonlyMap<string, PortForwardEntry>,
   invited = false,
 ) {
   if (
@@ -53,11 +60,13 @@ export function validateForwardPolicy(
   )
     return '并发额度应为 0 至 1024 之间的整数';
   if (policy.enabled && invited && !policy.max_active_forwards) return '受邀用户的转发额度应大于 0';
-  if (!policy.allowed_families.length || !policy.allowed_protocols.length)
+  if (policy.enabled && (!policy.allowed_families.length || !policy.allowed_protocols.length))
     return '请至少选择一个地址族和一种协议';
   if (policy.enabled && policy.max_active_forwards && !policy.allowed_entry_ids.length)
     return '启用转发前请至少选择一个可用入口';
-  const byId = new Map(entries.map((entry) => [entry.entry_id, entry]));
+  const byId = Array.isArray(entries)
+    ? new Map(entries.map((entry) => [entry.entry_id, entry]))
+    : entries;
   for (const id of policy.allowed_entry_ids) {
     const entry = byId.get(id);
     if (!entry) return '策略引用了已删除的入口，请移除失效的选择';
@@ -75,9 +84,19 @@ export function validateForwardPolicy(
 
 export function policyStatus(
   policy: PortForwardPolicy | undefined,
-  entries: PortForwardEntry[],
+  entries: PortForwardEntry[] | ReadonlyMap<string, PortForwardEntry>,
 ): 'enabled' | 'disabled' | 'incomplete' | 'unknown' {
   if (!policy) return 'unknown';
   if (!policy.enabled || !policy.max_active_forwards) return 'disabled';
   return validateForwardPolicy(policy, entries) ? 'incomplete' : 'enabled';
+}
+/** Unconfigured masters return empty arrays. Supply a valid editable draft
+ * while keeping the forwarding switch off, zero quota and zero entries. */
+export function policyDraft(policy: PortForwardPolicy): PortForwardPolicy {
+  const draft = structuredClone(policy);
+  if (!draft.enabled && draft.max_active_forwards === 0 && !draft.allowed_entry_ids.length) {
+    if (!draft.allowed_protocols.length) draft.allowed_protocols = ['tcp'];
+    if (!draft.allowed_families.length) draft.allowed_families = ['ipv4', 'ipv6'];
+  }
+  return draft;
 }

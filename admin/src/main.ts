@@ -15,10 +15,10 @@ app.use(router);
 window.addEventListener('pmman:unauthorized', () => {
   const auth = useAuthStore();
   if (!auth.session) return;
-  ElMessageBox.close();
-  ElMessage.closeAll();
   auth.logout('登录已失效，请重新登录');
   useAdminStore().clear();
+  ElMessageBox.close();
+  ElMessage.closeAll();
   void router.replace('/login');
 });
 app.mount('#app');

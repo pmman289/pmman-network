@@ -214,7 +214,13 @@ async function copy(value: string) {
       <el-button native-type="submit" type="primary" :loading="store.loading">查询</el-button
       ><el-button @click="search(true)">重置</el-button>
     </el-form>
-    <el-table v-loading="store.loading" :data="data.items" row-key="id" empty-text="暂无记录">
+    <el-table
+      v-loading="store.loading"
+      :scrollbar-tabindex="0"
+      :data="data.items"
+      row-key="id"
+      empty-text="暂无记录"
+    >
       <CommonColumn type="expand" width="44">
         <template #default="{ row }"
           ><InvitationGrantDetails :grant="row.grant" :revision="row.policy_revision"
