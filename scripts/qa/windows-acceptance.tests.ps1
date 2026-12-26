@@ -3,6 +3,13 @@
 # guest entry point or load deployment data, native IPC, or process wrappers.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+$sources = @(Get-ChildItem -LiteralPath $root -Recurse -File | Where-Object { $_.Extension -in @('.ps1','.psm1') })
+foreach ($file in $sources) {
+    $tokens = $errors = $null
+    $null = [Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
+    if ($errors.Count) { throw "Invalid PowerShell syntax: $($file.Name) at $($errors[0].Extent.StartLineNumber)" }
+}
+Write-Output "powershell_parse=passed files=$($sources.Count)"
 $pure = @(
     'Assert-PmmanPublicHost', 'Get-PmmanPublicBase', 'Get-PmmanRequestKind', 'Get-PmmanReleaseIdentity', 'Wait-PmmanUpdate',
     'Assert-PmmanInstallerPath', 'Assert-PmmanUpdateHealth', 'Assert-PmmanTestProfile', 'Get-PmmanRatePayload',
@@ -61,6 +68,8 @@ foreach ($bad in @('http://master.example','https://localhost','https://127.0.0.
 }
 $manifestApi = '/v1/client/releases/beta/latest?platform=windows&arch=x64'
 $qa = @{ profile='acceptance'; master='https://gateway.example.test/' }
+Assert-Rejected { Assert-PmmanTestProfile $qa @{profile=@('acceptance');master=$qa.master} } 'profile must be a string'
+Assert-Rejected { Assert-PmmanTestProfile @{profile=@('test');master=$qa.master} $qa } 'deployment profile must be a string'
 Assert-Contract ((Assert-PmmanTestProfile $qa $qa) -ceq 'https://gateway.example.test') 'explicit test profile'
 foreach ($other in @(@{profile='production';master=$qa.master},@{master=$qa.master},@{profile='acceptance'},
     @{profile='test';master=$qa.master},@{profile='acceptance';master='https://other.example.test'})) {
@@ -68,6 +77,8 @@ foreach ($other in @(@{profile='production';master=$qa.master},@{master=$qa.mast
 }
 $live = @{ profile='test'; master='https://NETWORK.PMMAN.TECH.:443' }
 Assert-Rejected { Assert-PmmanTestProfile $live $live } 'never send acceptance credentials to production'
+$live.master = 'https://1.14.226.49'
+Assert-Rejected { Assert-PmmanTestProfile $live $live } 'reject the production address too'
 Assert-Contract ((Get-PmmanRequestKind '/v1/admin/nodes' $true $false $false) -ceq 'nodes') 'node list'
 Assert-Contract ((Get-PmmanRequestKind '/v1/admin/nodes/test-1' $true $false $false $true) -ceq 'rate') 'rate update'
 foreach ($endpoint in @('/v1/admin/nodes','/v1/admin/nodes/legacy','/v1/admin/nodes/../cancel','/v1/admin/nodes/test-1/update')) {

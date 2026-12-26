@@ -68,7 +68,7 @@ try {
     if (!$ServicePath) { $ServicePath = Join-Path $root 'artifacts\standalone\pmman-network-service.exe' }
     if (!$Master) { throw 'Choose an explicit HTTPS test master.' }
     $Master = Get-PmmanPublicBase $Master
-    if (([uri]$Master).DnsSafeHost.TrimEnd('.') -ieq 'network.pmman.tech') { throw 'Use an isolated test master.' }
+    if (([uri]$Master).DnsSafeHost.TrimEnd('.') -in @('network.pmman.tech','1.14.226.49')) { throw 'Use an isolated test master.' }
     $phase = 'public_manifest'
     $latest = Invoke-PmmanMaster -Base $Master -Path "/v1/client/releases/$Channel/latest?platform=windows&arch=x64"
     $release = Get-PmmanReleaseIdentity $latest.manifest $Version $Channel

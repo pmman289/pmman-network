@@ -3,5 +3,11 @@ name = "pmman-p2p-acceptance"
 version = "0.0.1-alpha"
 edition = "2021"
 
+[[bin]]
+name = "pmman-p2p-acceptance"
+path = "src/main.rs"
+test = false
+bench = false
+
 [profile.release]
 strip = true

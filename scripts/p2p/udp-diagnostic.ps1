@@ -2,8 +2,9 @@
 param(
     [Parameter(Mandatory = $true)]
     [string] $OutDir,
-    [string[]] $NodeEndpoint = @('1.14.226.49:51840', '1.14.226.49:51841'),
-    [string[]] $DnsEndpoint = @('1.1.1.1:53', '1.0.0.1:53'),
+    [Parameter(Mandatory)][string] $AcceptanceModule,
+    [Parameter(Mandatory)][string[]] $NodeEndpoint,
+    [Parameter(Mandatory)][string[]] $DnsEndpoint,
     [switch] $Matrix,
     [ValidateRange(0, 60)]
     [int] $SendDelaySeconds = 0,
@@ -16,6 +17,15 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Import-Module -Name $AcceptanceModule -Scope Local -Force
+Assert-PmmanAcceptanceGuest
+Import-Module (Join-Path $PSScriptRoot 'acceptance.psm1') -Scope Local -Force -ArgumentList $AcceptanceModule
+$NodeEndpoint = @($NodeEndpoint -split ',')
+$DnsEndpoint = @($DnsEndpoint -split ',')
+if (!$NodeEndpoint.Count -or !$DnsEndpoint.Count -or $NodeEndpoint.Count -gt 8 -or $DnsEndpoint.Count -gt 8) {
+    throw 'Expected explicit approved UDP endpoints.'
+}
+foreach ($endpoint in @($NodeEndpoint) + @($DnsEndpoint)) { Assert-P2pEndpoint $endpoint }
 $result = [ordered]@{
     passed = $false
     profile = 'PrivateNat'
@@ -31,7 +41,7 @@ try {
             Select-Object InterfaceIndex, InterfaceAlias, IPAddress, PrefixLength, AddressState)
 }
 catch {
-    $result.errors += "IPv4 address inventory failed: $($_.Exception.Message)"
+    $result.errors += 'IPv4 address inventory failed'
 }
 try {
     $result.routes = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' |
@@ -39,7 +49,7 @@ try {
             Select-Object InterfaceIndex, InterfaceAlias, NextHop, RouteMetric, Publish, State)
 }
 catch {
-    $result.errors += "IPv4 default-route inventory failed: $($_.Exception.Message)"
+    $result.errors += 'IPv4 default-route inventory failed'
 }
 
 function Resolve-UdpTarget([string] $Endpoint) {
@@ -50,9 +60,10 @@ function Resolve-UdpTarget([string] $Endpoint) {
     $port = [int] $Matches.port
     if ($port -lt 1 -or $port -gt 65535) { throw "UDP endpoint port is invalid: $Endpoint" }
     $address = [Net.Dns]::GetHostAddresses($hostName) |
-        Where-Object AddressFamily -eq ([Net.Sockets.AddressFamily]::InterNetwork) |
+        Sort-Object { if ($_.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork) { 0 } else { 1 } } |
         Select-Object -First 1
-    if (!$address) { throw "UDP endpoint has no IPv4 address: $Endpoint" }
+    if (!$address) { throw 'The UDP endpoint has no address.' }
+    Assert-PmmanPublicHost $address.ToString()
     [pscustomobject]@{ Host = $hostName; Port = $port; Address = $address }
 }
 
@@ -63,8 +74,10 @@ function New-Payload([string] $Kind) {
         [Guid]::NewGuid().ToByteArray().CopyTo($bytes, 8)
         return $bytes
     }
-    return [byte[]] (0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0,
-        5, 112, 109, 109, 97, 110, 4, 116, 101, 99, 104, 0, 0, 1, 0, 1)
+    $id = [Guid]::NewGuid().ToByteArray()
+    # An ordinary DNS query for the reserved example.org domain.
+    return [byte[]] ($id[0], $id[1], 1, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+        7, 101, 120, 97, 109, 112, 108, 101, 3, 111, 114, 103, 0, 0, 1, 0, 1)
 }
 
 $targets = @()
@@ -72,8 +85,8 @@ $targets += @($NodeEndpoint | ForEach-Object { [pscustomobject] @{ Endpoint = $_
 $targets += @($DnsEndpoint | ForEach-Object { [pscustomobject] @{ Endpoint = $_; Kind = 'dns' } })
 if ($Matrix) {
     # Non-service port/payload combinations are trace controls, never positive
-    # response assertions. Compare their NAT/NIC paths using the host capture.
-    $endpoints = @($NodeEndpoint) + @($DnsEndpoint) + @('1.14.226.49:53','1.1.1.1:51840')
+    # response assertions. Send only to explicitly approved addresses and ports.
+    $endpoints = @($NodeEndpoint) + @($DnsEndpoint)
     $targets = @()
     foreach ($endpoint in ($endpoints | Select-Object -Unique)) {
         foreach ($kind in @('node','dns')) {
@@ -98,21 +111,21 @@ foreach ($target in $targets) {
     try {
         $resolved = Resolve-UdpTarget $target.Endpoint
         $entry.destination = "$($resolved.Address):$($resolved.Port)"
-        $socket = [Net.Sockets.UdpClient]::new([Net.Sockets.AddressFamily]::InterNetwork)
+        $socket = [Net.Sockets.UdpClient]::new($resolved.Address.AddressFamily)
         $socket.Client.ReceiveTimeout = $ReceiveTimeoutMs
-        $bytes = New-Payload $target.Kind
+        [byte[]]$bytes = New-Payload $target.Kind
         $remote = [Net.IPEndPoint]::new($resolved.Address, $resolved.Port)
         $sentAt = [DateTimeOffset]::UtcNow
         $null = $socket.Send($bytes, $bytes.Length, $remote)
         $entry.sentUtc = $sentAt.ToString('o')
         $entry.local = $socket.Client.LocalEndPoint.ToString()
-        $sender = [Net.IPEndPoint]::new([Net.IPAddress]::Any, 0)
+        $sender = [Net.IPEndPoint]::new($resolved.Address, 0)
         $reply = $socket.Receive([ref] $sender)
         if (!$sender.Address.Equals($resolved.Address) -or $sender.Port -ne $resolved.Port) {
             throw 'UDP response source did not match the requested endpoint'
         }
         if ($target.Kind -eq 'node') {
-            if ([Convert]::ToBase64String($reply) -ne [Convert]::ToBase64String($bytes)) {
+            if ([Convert]::ToBase64String($reply) -cne [Convert]::ToBase64String($bytes)) {
                 throw 'UDP challenge echo did not match this request'
             }
         } elseif ($reply.Length -lt 12 -or $reply[0] -ne $bytes[0] -or $reply[1] -ne $bytes[1] -or ($reply[2] -band 128) -eq 0) {
@@ -125,7 +138,7 @@ foreach ($target in $targets) {
         $entry.source = $sender.ToString()
     }
     catch {
-        $entry.error = $_.Exception.Message
+        $entry.error = $_.Exception.GetType().Name
     }
     finally {
         if ($socket) { $socket.Dispose() }
@@ -142,9 +155,9 @@ try {
     $result.passed = $result.nodePassed -and $result.dnsPassed
 }
 catch {
-    $result.errors += "UDP result aggregation failed: $($_.Exception.Message)"
+    $result.errors += 'UDP result aggregation failed'
 }
 finally {
-    $result | ConvertTo-Json -Depth 8 |
-        Set-Content -LiteralPath (Join-Path $OutDir 'application-result.json') -Encoding utf8
+    Write-P2pResult $OutDir $result
 }
+if (!$result.passed) { exit 1 }

@@ -4,6 +4,8 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 foreach ($runner in 'pwsh', 'powershell') {
     & $runner -NoProfile -NonInteractive -File ./scripts/qa/windows-acceptance.tests.ps1
+    & $runner -NoProfile -NonInteractive -File ./scripts/qa/rate-acceptance.tests.ps1
+    & $runner -NoProfile -NonInteractive -File ./scripts/qa/p2p-acceptance.tests.ps1
     & $runner -NoProfile -NonInteractive -File ./scripts/txgz/test-release-version.ps1
 }
 $target = 'x86_64-pc-windows-msvc'
@@ -20,7 +22,7 @@ if ($env:VSCMD_ARG_TGT_ARCH -notin 'x64', 'amd64' -or !(Get-Command cl.exe -Erro
 }
 rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component 'clippy,rustfmt' --target $target
 
-foreach ($crate in 'client-core', 'protocol', 'service', 'src-tauri') {
+foreach ($crate in 'client-core', 'protocol', 'service', 'src-tauri', 'acceptance') {
     cargo fmt --manifest-path "$crate/Cargo.toml" --check
 }
 foreach ($crate in 'client-core', 'protocol', 'service') {
@@ -28,6 +30,8 @@ foreach ($crate in 'client-core', 'protocol', 'service') {
     cargo test --locked --manifest-path "$crate/Cargo.toml" --target $target
 }
 
+cargo clippy --locked --manifest-path acceptance/Cargo.toml --target $target --all-targets -- -D warnings
+cargo test --locked --manifest-path acceptance/Cargo.toml --target $target --lib
 cargo build --locked --manifest-path service/Cargo.toml --target $target --bin pmman-network-service
 New-Item -ItemType Directory -Path src-tauri/binaries -Force | Out-Null
 Copy-Item -LiteralPath "service/target/$target/debug/pmman-network-service.exe" -Destination $sidecar

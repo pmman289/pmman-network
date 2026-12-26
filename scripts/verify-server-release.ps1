@@ -1,12 +1,13 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidatePattern('^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$')]
     [string]$Version,
     [string]$Master = 'https://network.pmman.tech',
     [string]$ArtifactDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'txgz\release-version.ps1')
+Assert-ServerReleaseVersion -Version $Version
 $root = Split-Path -Parent $PSScriptRoot
 $remoteRoot = '/opt/pmman-network-dev'
 if (!$ArtifactDir) { $ArtifactDir = Join-Path $root "artifacts\server-releases\$Version" }

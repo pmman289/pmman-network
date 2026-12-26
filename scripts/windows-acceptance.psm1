@@ -57,13 +57,14 @@ function Get-PmmanPublicBase {
 
 function Assert-PmmanTestProfile {
     param($Deployment, $Credentials)
-    if ($Deployment.profile -cnotin @('test','acceptance') -or
+    if ($Deployment.profile -isnot [string] -or $Credentials.profile -isnot [string] -or
+        $Deployment.profile -cnotin @('test','acceptance') -or
         $Credentials.profile -cne $Deployment.profile -or
         $Deployment.master -isnot [string] -or $Credentials.master -isnot [string]) {
         throw 'Use dedicated, explicitly matched test deployment and credential files.'
     }
     $master = Get-PmmanPublicBase $Deployment.master
-    if (([Uri]$master).DnsSafeHost.TrimEnd('.') -ieq 'network.pmman.tech' -or
+    if (([Uri]$master).DnsSafeHost.TrimEnd('.') -in @('network.pmman.tech','1.14.226.49') -or
         (Get-PmmanPublicBase $Credentials.master) -cne $master) {
         throw 'Public tests must not use a production master or mismatched credentials.'
     }
@@ -109,7 +110,7 @@ function Invoke-PmmanMaster {
     $base = Get-PmmanPublicBase $Base
     $kind = Get-PmmanRequestKind $Path ([bool]$Token) ($null -ne $Login) ([bool]$Installer) ($null -ne $NodeRate)
     if ($Token -or $Login) {
-        if (([Uri]$base).DnsSafeHost.TrimEnd('.') -ieq 'network.pmman.tech') {
+        if (([Uri]$base).DnsSafeHost.TrimEnd('.') -in @('network.pmman.tech','1.14.226.49')) {
             throw 'Production credentials are forbidden in acceptance.'
         }
     }
@@ -148,7 +149,11 @@ function Invoke-PmmanMaster {
                 }
             } finally { $sha.Dispose() }
         }
-        return ([Text.UTF8Encoding]::new($false, $true).GetString($bytes) | ConvertFrom-Json)
+        $json = [Text.UTF8Encoding]::new($false, $true).GetString($bytes)
+        if ($kind -in @('devices','nodes') -and !$json.TrimStart().StartsWith('[')) {
+            throw 'Missing master list. Refusing to treat this response as an empty test environment.'
+        }
+        return ($json | ConvertFrom-Json)
     } finally {
         if ($response) { $response.Dispose() }
         if ($content) { $content.Dispose() }
