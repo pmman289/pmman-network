@@ -32,7 +32,7 @@ $env:RUSTUP_TOOLCHAIN = '1.99.0'
 - `node scripts/qa/desktop-motion.mjs` 检查连接阶段切换、减少动效与连续键盘操作。`node scripts/qa/console-visual.mjs` 在独立临时目录构建管理端，拦截 API 请求，验证明暗主题、异常、空态、表格宽度及大容量地址池。两个脚本只使用浏览器测试夹具，真实接口验收另行运行。
 - 先验证 Go 模块、运行 vet、竞态测试和禁用 CGO 的测试，再静态生成 `vendor/pmmandns/pmmandns-linux-amd64`。节点在编译期嵌入该文件。标准主控和节点按默认 feature 编译，仅迁移器构建及相关检查启用 `legacy-migration`。
 - 构建本地镜像 `pmman-network/master:compose-test` 并准备 `postgres:16-alpine` 后，在仓库根目录运行 `python3 scripts/ci/postgres.py`。脚本自行生成一次性口令，为主控、地址池、邀请和用户删除测试分别建库，迁移器沿用主控测试库。第五个库专供管理端浏览器测试与亮暗页面的 axe 扫描。仅将随机端口发布到 `127.0.0.1`，由脚本完成初始管理员改密以及测试容器和卷的清理。
-- Python 测试使用 `PMMAN_RELEASE_DOCKER_TEST=1` 与 `PMMAN_RUN_OPS_DOCKER=1` 开启隔离回滚和恢复演练。Compose 验收另建项目、网络和卷。工作流为该步骤创建私有临时目录，让新建挂载目录继承容器 UID 1000 的写权限。
+- Python 测试使用 `PMMAN_RELEASE_DOCKER_TEST=1` 与 `PMMAN_RUN_OPS_DOCKER=1` 开启隔离回滚和恢复演练。Compose 验收另建项目、网络和卷。工作流为该步骤创建私有临时目录，让新建挂载目录继承容器 UID 1000 的写权限。BusyBox 的 `test -w` 可能误判命名 ACL，验收使用主控的非 root 用户，在四个临时资源挂载中分别创建随机文件、写入、读回并删除。
 
 ## 验收边界
 

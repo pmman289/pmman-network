@@ -23,6 +23,19 @@ import urllib.error
 import urllib.request
 
 
+RESOURCE_MOUNTS = ("node-resources", "client-releases", "geosite", "diagnostics")
+
+# BusyBox test -w can reject access granted via a named POSIX ACL when the
+# runner owns the bind mount. Exercise the actual filesystem as the master.
+WRITE_PROBE = """
+set -eu
+file=$(mktemp "$1/.pmman-write-XXXXXX")
+printf '%s' pmman > "$file"
+test "$(cat "$file")" = pmman
+rm "$file"
+"""
+
+
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -78,7 +91,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix=project + "-") as temporary:
         env["PMMAN_DATA_ROOT"] = temporary
         # Non-root master UID 1000 must be able to publish resource files.
-        for directory in ("node-resources", "client-releases", "geosite", "diagnostics"):
+        for directory in RESOURCE_MOUNTS:
             path = Path(temporary) / directory
             path.mkdir()
             if os.geteuid() == 0:
@@ -182,10 +195,10 @@ def main():
                 check(bool(api(asset, auth=False)), "embedded admin asset")
             uid = dc("exec", "-T", "master", "id", "-u").stdout.strip()
             check(uid == "1000", "master runs as non-root")
-            dc("exec", "-T", "master", "sh", "-c",
-               "test -w /var/lib/pmman/client-releases && test -w /var/lib/pmman/geosite && "
-               "test -w /var/lib/pmman/node-resources")
-            check(True, "resource mounts writable by master")
+            for directory in RESOURCE_MOUNTS:
+                result = dc("exec", "-T", "master", "sh", "-c", WRITE_PROBE,
+                            "pmman-write-check", f"/var/lib/pmman/{directory}", required=False)
+                check(result.returncode == 0, f"master can write, read and remove a file in {directory}")
             token = login(admin_password)
             api("/v1/admin/nodes", expected=403)
             check(True, "bootstrap administrator must change password")
