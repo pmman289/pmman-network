@@ -37,7 +37,16 @@ export function checkPair(publicText, seedText, expected) {
     throw new Error("Release trust anchor differs from this checkout.");
   const jwk = { kty: "OKP", crv: "Ed25519", x };
   const pub = createPublicKey({ key: jwk, format: "jwk" });
-  const key = createPrivateKey({ key: { ...jwk, d }, format: "jwk" });
+  let key;
+  try {
+    key = createPrivateKey({ key: { ...jwk, d }, format: "jwk" });
+  } catch (error) {
+    // Some Node releases reject inconsistent halves at import, before the
+    // challenge below can detect the mismatch. Keep the same public error.
+    if (error.code === "ERR_CRYPTO_INVALID_JWK")
+      throw new Error("Release key mismatch.");
+    throw error;
+  }
   const challenge = randomBytes(32);
   if (!verify(null, challenge, pub, sign(null, challenge, key)))
     throw new Error("Release key mismatch.");
