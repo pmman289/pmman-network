@@ -1,0 +1,142 @@
+.client:not(.workspace) {
+  background: var(--paper);
+}
+.auth-shell {
+  display: flex;
+  flex-direction: column;
+  padding: 18px var(--gutter);
+}
+.auth-view,
+.loading {
+  margin: auto;
+  max-width: 354px;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 29px;
+}
+.auth-view .section-heading,
+.auth-form {
+  animation: pn-arrive 0.35s var(--pn-out);
+}
+.auth-view .section-heading {
+  gap: 9px;
+}
+.auth-view h1 {
+  font-size: 30px;
+  letter-spacing: -0.025em;
+}
+.auth-view .section-heading p {
+  font-size: 14px;
+}
+.auth-form {
+  gap: 19px;
+}
+.auth-form .field {
+  gap: 8px;
+}
+.auth-form input:not([type="checkbox"]) {
+  min-height: 46px;
+}
+.auth-form .button.large {
+  margin-top: 5px;
+  min-height: 46px;
+}
+.auth-form .button.primary:disabled:not(:has(.spin)) {
+  background: var(--accent-tint);
+  color: var(--accent);
+  opacity: 1;
+  box-shadow: none;
+}
+.auth-links .link,
+.auth-links small {
+  font-size: 13px;
+}
+.secret-input,
+.search-box,
+.login-field {
+  position: relative;
+}
+.secret-input input:not([type="checkbox"]),
+.search-box input[type="search"] {
+  padding-right: 42px;
+}
+.secret-input .icon-button,
+.search-box .icon-button {
+  position: absolute;
+  right: 5px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+.login-field input:not([type="checkbox"]) {
+  padding-left: 41px;
+}
+.login-field > svg {
+  position: absolute;
+  color: var(--quiet);
+  top: 50%;
+  left: 13px;
+  transform: translateY(-50%);
+}
+.login-field:focus-within > svg {
+  color: var(--accent);
+}
+.loading {
+  text-align: center;
+  align-items: center;
+  color: var(--muted);
+}
+.loading svg {
+  color: var(--accent);
+}
+.loading h1 {
+  font-size: 17px;
+}
+.version-line {
+  min-height: 72px;
+  font-size: 13px;
+  color: var(--quiet);
+}
+.version-line .link {
+  font-size: 13px;
+}
+@media (max-height: 680px) {
+  .auth-shell {
+    padding-block: 12px;
+  }
+  .version-line {
+    min-height: 48px;
+  }
+  .auth-view {
+    gap: 16px;
+  }
+  .auth-form {
+    gap: 12px;
+  }
+  .auth-form .field {
+    gap: 4px;
+  }
+  .auth-form input:not([type="checkbox"]) {
+    min-height: 40px;
+  }
+}
+@media (max-width: 700px) {
+  .client .mobile-brand {
+    display: inline-flex;
+  }
+  .client:not(.workspace) .page-bar {
+    min-height: 80px;
+  }
+  .client:not(.workspace) .surface {
+    padding-inline: 8px;
+  }
+}
+@media (max-width: 365px) {
+  .client:not(.workspace) .surface {
+    padding-inline: 0;
+  }
+  .version-line,
+  .version-line .link {
+    font-size: 12px;
+  }
+}

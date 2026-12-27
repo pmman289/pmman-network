@@ -1,5 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="512" height="512" fill="none">
-  <rect width="128" height="128" rx="26" fill="#006e69"/>
-  <path transform="translate(14 12) scale(3.25)" stroke="#ecfffb" stroke-width="3.3" stroke-linecap="round" stroke-linejoin="round"
+  <defs>
+    <linearGradient id="blue" x2=".82" y2="1">
+      <stop stop-color="#5385ff"/>
+      <stop offset="1" stop-color="#304ee2"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="32" fill="url(#blue)"/>
+  <path transform="translate(15 13) scale(3.2)" stroke="white" stroke-width="3.25" stroke-linecap="round" stroke-linejoin="round"
         d="M5 27V10l10-6 11 6v11l-10 6-6-3.5V13l5-3 6 3v5l-5 3"/>
 </svg>

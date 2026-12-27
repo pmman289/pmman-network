@@ -9,7 +9,7 @@ export default [
   ...ts.configs.recommended,
   ...vue.configs["flat/recommended"],
   {
-    files: ["src/**/*.{vue,ts}"],
+    files: ["src/**/*.{vue,ts}", "shared/ui/**/*.{vue,ts}"],
     languageOptions: { globals: globals.browser },
   },
   {

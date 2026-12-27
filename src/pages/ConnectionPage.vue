@@ -1,19 +1,24 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import {
+  ArrowDownToLine,
+  Check,
   ChevronRight,
-  Copy,
-  Laptop,
-  LoaderCircle,
-  LockKeyhole,
-  Power,
-  Server,
-  ShieldAlert,
-  Unlink2,
   Clock3,
+  Copy,
+  LoaderCircle,
+  Power,
+  RefreshCw,
+  Server,
   Settings2,
-  Wifi,
+  ShieldCheck,
+  Signal,
+  X,
+  Zap,
 } from "@lucide/vue";
+import SignalWave from "../../shared/ui/SignalWave.vue";
+import AddressText from "../components/AddressText.vue";
+import StatusNotice from "../components/StatusNotice.vue";
 import { useClient } from "../composables/useClient";
 import { useCopy } from "../composables/useCopy";
 import { displayAddress, latency } from "../utils/network";
@@ -39,6 +44,7 @@ const {
   settingsSection,
   availableNodes,
   unavailable,
+  notice,
 } = useClient();
 const { copy, feedback } = useCopy();
 const working = computed(() => connecting.value || disconnecting.value);
@@ -48,19 +54,48 @@ const heading = computed(() =>
     ? "内部网络已就绪"
     : connectionLabel.value,
 );
-const action = computed(() =>
-  disconnecting.value
-    ? "断开中…"
-    : connecting.value
-      ? "连接中…"
-      : status.value.cleanupPending
-        ? "重试清理"
-        : connected.value
-          ? "断开连接"
-          : failed.value
-            ? "重新连接"
-            : "连接内网",
+const requiresUpdate = computed(
+  () =>
+    status.value.clientUpdate.mandatory &&
+    !status.value.cleanupPending &&
+    !connected.value &&
+    !working.value,
 );
+const phase = computed(() => {
+  if (unavailable.value) return "offline";
+  if (working.value) return disconnecting.value ? "leaving" : "joining";
+  if (failed.value || status.value.cleanupPending) return "failed";
+  return connected.value ? "online" : "idle";
+});
+const action = computed(() => {
+  if (canCancel.value)
+    return cancellationPending.value ? "正在取消…" : "取消连接";
+  if (requiresUpdate.value) return "查看更新";
+  if (disconnecting.value) return "断开中…";
+  if (connecting.value) return "连接中…";
+  if (status.value.cleanupPending) return "重试清理";
+  if (connected.value) return "断开连接";
+  return failed.value ? "重新连接" : "连接内网";
+});
+const blocked = computed(() =>
+  canCancel.value
+    ? cancellationPending.value
+    : !requiresUpdate.value && !canConnect.value,
+);
+function ignoreRepeat(event: KeyboardEvent) {
+  if (event.repeat) event.preventDefault();
+}
+function activate() {
+  // Keep the focused button mounted while its command is pending, including
+  // the moment the service announces an available cancellation.
+  if (blocked.value) return;
+  if (canCancel.value) return cancelConnection();
+  if (requiresUpdate.value) {
+    panel.value = "update";
+    return;
+  }
+  return toggleConnection();
+}
 const hint = computed(() => {
   if (unavailable.value) return "等待后台服务恢复";
   if (cancellationPending.value) return "正在取消连接…";
@@ -78,8 +113,12 @@ const hint = computed(() => {
     return "暂无可用入口，请刷新节点或联系管理员。";
   if (!automatic.value && !selectedNode.value?.healthy)
     return "所选入口不可用，请切换节点。";
-  if (failed.value) return "检查网络或更换节点后重试。";
+  if (failed.value) return "可稍后重试，或在「连接详情」中查看诊断信息。";
   return "连接后可访问已授权的内部资源。";
+});
+const mode = computed(() => {
+  const { ipv4Mode: v4, ipv6Mode: v6 } = status.value;
+  return v4 === v6 ? modeLabels[v4] : "双栈独立配置";
 });
 const addresses = computed(() => [
   {
@@ -101,113 +140,119 @@ function goSettings() {
 
 <template>
   <section
-    class="connection"
-    :class="{
-      online: connected && !unavailable,
-      working,
-      failed: failed && !working,
-    }"
+    class="connection sheet"
+    :class="[phase, { working }]"
     aria-labelledby="connection-title"
   >
-    <div class="route" aria-hidden="true">
-      <Laptop :size="25" />
-      <span class="route-line"></span>
-      <span class="route-step">
-        <LoaderCircle v-if="working" :size="24" class="spin" />
-        <ShieldAlert v-else-if="unavailable || failed" :size="24" />
-        <LockKeyhole v-else-if="connected" :size="23" />
-        <Unlink2 v-else :size="23" />
-      </span>
-      <span class="route-line"></span>
-      <Server :size="25" />
+    <div class="signal-stage">
+      <div class="signal-field"><SignalWave /></div>
+      <div class="dial">
+        <span class="halo" aria-hidden="true"></span>
+        <button
+          class="power-control"
+          :aria-disabled="blocked"
+          :disabled="blocked && !working"
+          aria-describedby="state-hint"
+          @keydown.enter="ignoreRepeat"
+          @click="activate"
+        >
+          <span :key="action" class="power-face">
+            <X v-if="canCancel && !cancellationPending" :size="38" />
+            <LoaderCircle v-else-if="working" class="spin" :size="38" />
+            <ArrowDownToLine v-else-if="requiresUpdate" :size="38" />
+            <RefreshCw v-else-if="status.cleanupPending || failed" :size="34" />
+            <Power v-else :size="39" />
+            {{ action }}
+          </span>
+        </button>
+      </div>
     </div>
-    <div role="status">
-      <h2 id="connection-title">{{ heading }}</h2>
+    <div role="status" class="connection-state">
+      <h2 id="connection-title" :key="phase">
+        <ShieldCheck v-if="phase === 'online'" :size="24" aria-hidden="true" />
+        {{ heading }}
+      </h2>
       <div class="status-description">
-        <span>{{ hint }}</span>
+        <span id="state-hint">{{ hint }}</span>
         <span
-          v-if="connected && !working && !unavailable"
+          v-if="phase === 'online'"
           class="timer"
           title="从本窗口检测到本次连接时起计时"
           aria-live="off"
         >
-          <Clock3 :size="14" />{{ elapsed }}
+          <Clock3 :size="15" />{{ elapsed }}
         </span>
       </div>
-    </div>
-    <div class="actions connect-actions">
-      <button
-        v-if="canCancel"
-        class="button large"
-        :disabled="cancellationPending"
-        @click="cancelConnection"
-      >
-        <LoaderCircle v-if="cancellationPending" :size="17" class="spin" />
-        {{ cancellationPending ? "正在取消…" : "取消连接" }}
-      </button>
-      <button
-        v-else-if="
-          status.clientUpdate.mandatory &&
-          !status.cleanupPending &&
-          !connected &&
-          !working
-        "
-        class="button primary large"
-        @click="panel = 'update'"
-      >
-        查看更新
-      </button>
-      <button
-        v-else
-        class="button large"
-        :class="connected && !working ? 'disconnect' : 'primary'"
-        :disabled="!canConnect"
-        @click="toggleConnection"
-      >
-        <LoaderCircle v-if="working" :size="17" class="spin" /><Power
-          v-else
-          :size="17"
-        />{{ action }}
-      </button>
     </div>
   </section>
-  <button class="node-choice" @click="page = 'nodes'">
-    <span class="field-icon"><Server :size="19" /></span>
-    <span class="grow">
-      <span class="muted">连接节点</span>
-      <strong>{{ nodeLabel }}</strong>
-    </span>
-    <span v-if="selectedNode && (connected || !automatic)" class="line metric">
-      <Wifi :size="15" />{{ latency(selectedNode) }}
-    </span>
-    <span v-else class="muted">低延迟优先</span>
-    <ChevronRight :size="17" />
-  </button>
-  <section aria-labelledby="addresses">
-    <div class="spread">
-      <h2 id="addresses">内网地址</h2>
-      <button class="link" @click="goSettings">
-        <Settings2 :size="16" />流量模式
-      </button>
-    </div>
-    <div class="rows">
-      <div v-for="item in addresses" :key="item.family" class="address-row">
-        <strong>{{ item.family }}</strong>
-        <span v-if="connected && item.ip" class="mono line">
-          {{ item.ip
-          }}<button
-            class="icon-button"
-            :aria-label="`复制 ${item.family} 地址`"
-            @click="copy(item.ip, `${item.family} 地址`)"
-          >
-            <Copy :size="15" />
-          </button>
-        </span>
-        <span v-else class="muted">{{
-          connected ? "未分配" : "连接后分配"
-        }}</span>
-        <span>{{ modeLabels[item.mode] }}</span>
-      </div>
+
+  <StatusNotice
+    v-if="notice"
+    :kind="notice.kind"
+    :text="notice.text"
+    closable
+    @close="notice = null"
+  />
+  <div class="routing sheet">
+    <button class="node-choice" @click="page = 'nodes'">
+      <span class="field-icon"
+        ><Zap v-if="automatic && !connected" :size="20" /><Server
+          v-else
+          :size="20"
+      /></span>
+      <span class="grow">
+        <small>连接节点</small>
+        <strong>{{ nodeLabel }}</strong>
+      </span>
+      <span
+        v-if="selectedNode && (connected || !automatic)"
+        class="line metric"
+        :class="{
+          good: selectedNode.healthy && selectedNode.latencyMs != null,
+          unreachable: !selectedNode.healthy,
+        }"
+      >
+        <Signal
+          v-if="selectedNode.healthy && selectedNode.latencyMs != null"
+          :size="16"
+        />{{ latency(selectedNode) }}
+      </span>
+      <span v-else-if="automatic && !connected" class="muted strategy"
+        >低延迟优先</span
+      >
+      <ChevronRight class="arrow" :size="17" />
+    </button>
+    <button class="mode-choice" @click="goSettings">
+      <span class="field-icon"><Settings2 :size="20" /></span>
+      <span class="grow"
+        ><small>流量模式</small><strong>{{ mode }}</strong></span
+      >
+      <ChevronRight class="arrow" :size="17" />
+    </button>
+  </div>
+  <section class="addresses sheet" aria-labelledby="addresses">
+    <h2 id="addresses">内网地址</h2>
+    <div v-for="item in addresses" :key="item.family" class="address-row">
+      <strong class="family-tag">{{ item.family }}</strong>
+      <span v-if="connected && item.ip" class="line">
+        <AddressText :address="item.ip" />
+        <button
+          class="icon-button"
+          :aria-label="`复制 ${item.family} 地址`"
+          @click="copy(item.ip, `${item.family} 地址`)"
+        >
+          <Check
+            v-if="feedback === `${item.family} 地址已复制。`"
+            :size="16"
+            class="good checkmark"
+          />
+          <Copy v-else :size="15" />
+        </button>
+      </span>
+      <span v-else class="muted">{{
+        connected ? "未分配" : "连接后分配"
+      }}</span>
+      <span class="muted">{{ modeLabels[item.mode] }}</span>
     </div>
     <p v-if="feedback" role="status" class="feedback">{{ feedback }}</p>
   </section>

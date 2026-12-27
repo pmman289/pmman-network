@@ -8,6 +8,7 @@ import { p2pSummary, redact } from "../utils/presentation";
 import { modeLabels } from "../types/client";
 import { APP_VERSION } from "../version";
 import ClientDialog from "./ClientDialog.vue";
+import AddressText from "./AddressText.vue";
 import StatusNotice from "./StatusNotice.vue";
 
 const {
@@ -151,14 +152,14 @@ async function report() {
       <div>
         <dt>IPv4 地址</dt>
         <dd>
-          <span class="mono">{{ displayAddress(status.ipv4) || "—" }}</span> ·
+          <AddressText :address="displayAddress(status.ipv4) || '—'" /> ·
           {{ modeLabels[status.ipv4Mode] }}
         </dd>
       </div>
       <div>
         <dt>IPv6 地址</dt>
         <dd>
-          <span class="mono">{{ displayAddress(status.ipv6) || "—" }}</span> ·
+          <AddressText :address="displayAddress(status.ipv6) || '—'" /> ·
           {{ modeLabels[status.ipv6Mode] }}
         </dd>
       </div>

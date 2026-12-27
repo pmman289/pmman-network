@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { CircleHelp, TriangleAlert, X } from "@lucide/vue";
+import { CircleCheck, CircleAlert, TriangleAlert, X } from "@lucide/vue";
 import { messageSummary, redact } from "../utils/presentation";
 const props = withDefaults(
   defineProps<{
@@ -33,7 +33,8 @@ const summary = computed(
     :role="kind === 'error' ? 'alert' : 'status'"
   >
     <TriangleAlert v-if="kind === 'warning'" :size="18" />
-    <CircleHelp v-else :size="18" />
+    <CircleAlert v-else-if="kind === 'error'" :size="18" />
+    <CircleCheck v-else :size="18" />
     <div class="notice-content">
       <p>{{ summary }}</p>
       <details v-if="summary !== detail" class="diagnostic-disclosure">

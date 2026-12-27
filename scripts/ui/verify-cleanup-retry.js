@@ -18,6 +18,8 @@ async (page) => {
   if (await page.getByRole('button', { name: '切换浅色主题' }).isVisible()) await page.getByRole('button', { name: '切换浅色主题' }).click();
   await page.screenshot({ path: 'output/playwright/rebuild/desktop/cleanup-wait-light.png' });
   await page.getByRole('button', { name: '切换深色主题' }).click();
+  await page.locator('html[data-theme="dark"]').waitFor();
+  await page.waitForFunction(() => !document.documentElement.matches(':active-view-transition'));
   await page.screenshot({ path: 'output/playwright/rebuild/desktop/cleanup-wait-dark.png' });
   await page.getByRole('button', { name: '取消连接', exact: true }).focus();
   await page.keyboard.press('Enter');
@@ -43,6 +45,7 @@ async (page) => {
   await page.getByRole('heading', { name: '连接失败', exact: true }).waitFor();
   await page.getByText('旧连接清理尚未完成，请稍后重试或联系管理员', { exact: true }).first().waitFor();
   if (!(await page.getByRole('button', { name: '重新连接', exact: true }).last().isEnabled())) throw Error('timeout left connect disabled');
+  await page.waitForFunction(() => document.getAnimations().every(a => a.playState !== 'running' || !Number.isFinite(a.effect?.getComputedTiming().endTime)));
   await page.screenshot({ path: 'output/playwright/rebuild/desktop/cleanup-timeout.png' });
   return 'PASS: waiting, light/dark, keyboard cancellation, success, stable completion, timeout, retry button';
 }

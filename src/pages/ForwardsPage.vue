@@ -166,7 +166,36 @@ watch(connected, (value) => {
 });
 </script>
 <template>
-  <div class="spread">
+  <div class="spread sheet quota">
+    <div
+      v-if="quota.enabled && quota.limit > 0"
+      class="quota-chart"
+      aria-hidden="true"
+    >
+      <svg
+        viewBox="0 0 48 48"
+        width="48"
+        height="48"
+        fill="none"
+        stroke-width="4"
+      >
+        <circle cx="24" cy="24" r="20" stroke="var(--border)" />
+        <circle
+          cx="24"
+          cy="24"
+          r="20"
+          stroke="var(--accent)"
+          pathLength="100"
+          stroke-dasharray="100"
+          :stroke-dashoffset="
+            100 - Math.min(100, (100 * quota.used) / quota.limit)
+          "
+          transform="rotate(-90 24 24)"
+        />
+      </svg>
+      <Layers3 :size="19" />
+    </div>
+    <span v-else class="field-icon"><Layers3 :size="19" /></span>
     <div class="grow">
       <h2>端口转发配额</h2>
       <small v-if="quota.enabled"
@@ -210,7 +239,7 @@ watch(connected, (value) => {
   <p v-if="!allowed && !refreshing" class="hint">{{ problem }}</p>
   <form
     v-if="creating"
-    class="forward-form setting-box"
+    class="forward-form setting-box sheet"
     aria-label="创建端口转发"
     novalidate
     @submit.prevent="submit"
@@ -304,15 +333,17 @@ watch(connected, (value) => {
   <p v-if="feedback || completed" class="feedback" role="status">
     {{ feedback || completed }}
   </p>
-  <section aria-labelledby="leases-title">
-    <h2 id="leases-title">我的转发</h2>
-    <div class="tabs" role="group" aria-label="转发记录">
-      <button :aria-pressed="!showHistory" @click="showHistory = false">
-        当前 · {{ currentLeases.length }}
-      </button>
-      <button :aria-pressed="showHistory" @click="showHistory = true">
-        历史 · {{ history.length }}
-      </button>
+  <section aria-labelledby="leases-title" class="sheet list-panel leases">
+    <div class="spread">
+      <h2 id="leases-title">我的转发</h2>
+      <div class="tabs" role="group" aria-label="转发记录">
+        <button :aria-pressed="!showHistory" @click="showHistory = false">
+          当前 · {{ currentLeases.length }}
+        </button>
+        <button :aria-pressed="showHistory" @click="showHistory = true">
+          历史 · {{ history.length }}
+        </button>
+      </div>
     </div>
     <p v-if="showHistory" class="muted">
       已释放或过期的地址可能已重新分配，请勿继续使用。
@@ -346,9 +377,11 @@ watch(connected, (value) => {
             forward.error_message
           }}</small>
         </div>
-        <span :class="{ good: forward.state === 'active' }">{{
-          forwardStateLabel(forward.state)
-        }}</span>
+        <span
+          class="status-label"
+          :class="{ direct: forward.state === 'active' }"
+          >{{ forwardStateLabel(forward.state) }}</span
+        >
         <button
           v-if="!['released', 'expired'].includes(forward.state)"
           class="button destructive"
@@ -365,7 +398,7 @@ watch(connected, (value) => {
       </article>
     </div>
     <div v-else class="empty">
-      <Layers3 :size="26" />
+      <span class="field-icon"><Layers3 :size="26" /></span>
       <p>
         {{
           refreshing

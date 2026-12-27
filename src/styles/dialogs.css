@@ -3,7 +3,8 @@
   align-items: flex-start;
   gap: 10px;
   padding: 12px 14px;
-  border-radius: 6px;
+  border-radius: var(--pn-control);
+  animation: pn-arrive 0.24s var(--pn-out);
   background: var(--accent-tint);
   color: var(--accent);
 }
@@ -55,15 +56,25 @@ dialog {
   max-height: none;
   border: 1px solid var(--border);
   padding: 0;
-  border-radius: 11px;
-  box-shadow: 0 16px 60px #07122938;
+  border-radius: var(--radius);
+  box-shadow: var(--pn-popup-shadow);
   overflow-wrap: anywhere;
 }
 dialog.wide {
   width: min(665px, calc(100vw - 32px));
 }
-dialog::backdrop {
-  background: #07112575;
+dialog[open] {
+  animation: modal-in 0.26s var(--pn-out);
+}
+dialog[open]::backdrop {
+  background: #09143466;
+  backdrop-filter: blur(4px);
+  animation: pn-fade 0.18s ease-out;
+}
+@keyframes modal-in {
+  from {
+    transform: translateY(11px) scale(0.975);
+  }
 }
 .modal-layout {
   display: flex;
@@ -93,6 +104,7 @@ dialog::backdrop {
   justify-content: flex-end;
   flex-wrap: wrap;
   border-top: 1px solid var(--border);
+  background: var(--panel);
 }
 .modal-body {
   display: flex;
@@ -101,6 +113,8 @@ dialog::backdrop {
   padding: 20px var(--space);
   overflow: auto;
   overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--input) transparent;
 }
 .modal-body > * {
   flex-shrink: 0;
@@ -120,6 +134,9 @@ dialog::backdrop {
 }
 .account-actions {
   margin: 0;
+}
+.account-actions button {
+  border-radius: var(--pn-control);
 }
 .account-actions button {
   display: flex;
@@ -142,6 +159,7 @@ dialog::backdrop {
   background: var(--panel);
   border-radius: var(--radius);
   padding: 16px;
+  animation: pn-arrive 0.26s var(--pn-out);
 }
 .info-list {
   display: grid;
@@ -158,6 +176,15 @@ dialog::backdrop {
 }
 .info-list dd {
   text-align: right;
+}
+.modal-body > .info-list {
+  background: var(--panel);
+  border-radius: 12px;
+  padding: 15px 16px;
+  gap: 12px;
+}
+.modal-body > .info-list .mono {
+  user-select: text;
 }
 .usage {
   border-collapse: collapse;
@@ -212,6 +239,21 @@ dialog::backdrop {
 .notes {
   padding-left: 20px;
   line-height: 1.8;
+}
+.modal-body progress {
+  height: 8px;
+  border: 0;
+  border-radius: 4px;
+  overflow: hidden;
+  appearance: none;
+}
+.modal-body progress::-webkit-progress-bar {
+  background: var(--panel);
+}
+.modal-body progress::-webkit-progress-value {
+  background: var(--primary);
+  border-radius: 4px;
+  transition: width 0.2s var(--pn-out);
 }
 @media (max-width: 560px) {
   .modal-layout {

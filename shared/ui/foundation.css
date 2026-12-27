@@ -1,0 +1,152 @@
+/* Palette and motion shared by the Windows WebView and the web console. */
+:root {
+  --pn-font:
+    "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI",
+    "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  --pn-canvas: #f4f6fb;
+  --pn-surface: #fff;
+  --pn-inset: #f6f8fc;
+  --pn-hover: #edf1f8;
+  --pn-line: #e2e7f1;
+  --pn-field: #cbd4e4;
+  --pn-ink: #18223a;
+  --pn-muted: #53617b;
+  --pn-quiet: #64718a;
+  --pn-accent: #2e52d2;
+  --pn-hover-ink: #1c40b5;
+  --pn-tint: #eaf0ff;
+  --pn-button: #365ce5;
+  --pn-button-hover: #254bd7;
+  --pn-on-button: #fff;
+  --pn-success: #04765e;
+  --pn-success-bg: #e2f8f0;
+  --pn-warn: #89500d;
+  --pn-warn-bg: #fff4dc;
+  --pn-danger: #ba3442;
+  --pn-danger-bg: #fff0f1;
+  --pn-focus: #305ae0;
+  --pn-shadow: 0 2px 4px #1f3f7605, 0 5px 16px #1f3f7604;
+  --pn-popup-shadow: 0 22px 72px #12295424, 0 4px 16px #1229540e;
+  --pn-radius: 16px;
+  --pn-control: 9px;
+  --pn-out: cubic-bezier(0.2, 0.8, 0.25, 1);
+  --pn-spring: cubic-bezier(0.22, 1.35, 0.44, 1);
+  --pn-quick: 150ms;
+  --pn-enter: 320ms;
+}
+:root[data-theme="dark"],
+html.dark {
+  --pn-canvas: #0e1422;
+  --pn-surface: #171f30;
+  --pn-inset: #1e283c;
+  --pn-hover: #243049;
+  --pn-line: #2b374e;
+  --pn-field: #455570;
+  --pn-ink: #edf2ff;
+  --pn-muted: #b6c3db;
+  --pn-quiet: #9caeca;
+  --pn-accent: #a0baff;
+  --pn-hover-ink: #c6d5ff;
+  --pn-tint: #233762;
+  --pn-button: #98b3ff;
+  --pn-button-hover: #b4caff;
+  --pn-on-button: #111d3d;
+  --pn-success: #62dfba;
+  --pn-success-bg: #143935;
+  --pn-warn: #ffd28e;
+  --pn-warn-bg: #3d311e;
+  --pn-danger: #ffa1ac;
+  --pn-danger-bg: #442433;
+  --pn-focus: #a5bdff;
+  --pn-shadow: 0 2px 8px #03061014;
+  --pn-popup-shadow: 0 24px 80px #03081785;
+}
+
+@keyframes pn-arrive {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes pn-reveal {
+  from {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@keyframes pn-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes pn-pop {
+  from {
+    opacity: 0.25;
+    transform: scale(0.68);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+:root.pn-theme-live {
+  view-transition-name: none;
+}
+::view-transition,
+::view-transition-group(root),
+::view-transition-image-pair(root) {
+  animation: none;
+  pointer-events: none;
+}
+@property --pn-reveal {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+::view-transition-old(root) {
+  animation: pn-palette 0.34s ease-out;
+  mix-blend-mode: normal;
+  mask-image: radial-gradient(
+    circle at var(--pn-origin),
+    transparent var(--pn-reveal),
+    black calc(var(--pn-reveal) + 2px)
+  );
+  pointer-events: none;
+}
+@keyframes pn-palette {
+  from {
+    --pn-reveal: 0px;
+  }
+  to {
+    --pn-reveal: 145vmax;
+  }
+}
+:root:active-view-transition * {
+  transition: none !important;
+}
+
+/* The OS preference takes precedence even inside a teleported overlay. */
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-old(root) {
+    animation: none;
+  }
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}

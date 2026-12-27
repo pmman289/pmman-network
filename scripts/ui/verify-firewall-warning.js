@@ -59,6 +59,8 @@ async (page) => {
   if (await page.getByRole('button', { name: '切换浅色主题' }).isVisible()) await page.getByRole('button', { name: '切换浅色主题' }).click();
   await page.screenshot({ path: 'output/playwright/rebuild/desktop/firewall-warning-light.png' });
   await page.getByRole('button', { name: '切换深色主题' }).click();
+  await page.locator('html[data-theme="dark"]').waitFor();
+  await page.waitForFunction(() => !document.documentElement.matches(':active-view-transition'));
   await page.screenshot({ path: 'output/playwright/rebuild/desktop/firewall-warning-dark.png' });
   await page.waitForTimeout(5500);
   if (!(await connected.isVisible()) || !(await warning.isVisible())) throw Error('poll lost connection or warning');

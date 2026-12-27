@@ -2,11 +2,11 @@
 import { computed, nextTick, ref, watch } from "vue";
 import {
   ArrowDownToLine,
-  ChevronRight,
-  CircleHelp,
-  Layers3,
+  Activity,
+  ChevronsUpDown,
+  ArrowRightLeft,
   LoaderCircle,
-  Monitor,
+  Shield,
   Moon,
   Network,
   RefreshCw,
@@ -15,6 +15,8 @@ import {
   Sun,
   UserRound,
 } from "@lucide/vue";
+import BrandMark from "../shared/ui/BrandMark.vue";
+import NetworkScene from "../shared/ui/NetworkScene.vue";
 import { provideClient } from "./composables/useClient";
 import LoginPage from "./pages/LoginPage.vue";
 import ConnectionPage from "./pages/ConnectionPage.vue";
@@ -41,24 +43,33 @@ const {
   connecting,
   disconnecting,
   connectionLabel,
+  availableNodes,
   lastUpdated,
   notice,
-  preference,
+  chooseTheme,
   dark,
 } = provideClient();
 
 const navigation = {
-  connection: { title: "网络连接", icon: Monitor, component: ConnectionPage },
+  connection: { title: "网络连接", icon: Shield, component: ConnectionPage },
   nodes: { title: "连接节点", icon: Server, component: NodesPage },
   peers: { title: "设备互联", icon: Network, component: PeersPage },
-  forwards: { title: "端口转发", icon: Layers3, component: ForwardsPage },
+  forwards: {
+    title: "端口转发",
+    icon: ArrowRightLeft,
+    component: ForwardsPage,
+  },
   settings: { title: "偏好设置", icon: Settings2, component: SettingsPage },
 } satisfies Record<
   ClientPage,
-  { title: string; icon: typeof Monitor; component: unknown }
+  { title: string; icon: typeof Shield; component: unknown }
 >;
 const ready = computed(() => !starting.value && status.value.authenticated);
 const current = computed(() => navigation[page.value]);
+const index = computed(() => Object.keys(navigation).indexOf(page.value));
+const initial = computed(() =>
+  Array.from(status.value.username ?? "")[0]?.toUpperCase(),
+);
 const title = ref<HTMLElement>();
 const main = ref<HTMLElement>();
 const updated = computed(() =>
@@ -80,17 +91,26 @@ watch([page, ready], async () => {
   <div class="client" :class="{ workspace: ready }">
     <a class="skip-link" href="#main-content">跳到主要内容</a>
     <aside v-if="ready" aria-label="客户端导航">
-      <div class="brand">
-        <img src="/pmman.svg" alt="" width="30" height="30" />Pmman Network
-      </div>
-      <nav aria-label="主要导航">
+      <BrandMark />
+      <nav aria-label="主要导航" :style="{ '--active': index }">
         <button
           v-for="(item, id) in navigation"
           :key="id"
+          :aria-label="item.title"
           :aria-current="page === id ? 'page' : undefined"
           @click="page = id"
         >
-          <component :is="item.icon" :size="19" /><span>{{ item.title }}</span>
+          <component :is="item.icon" :size="19" aria-hidden="true" /><span>{{
+            item.title
+          }}</span>
+          <span
+            v-if="id === 'nodes' && availableNodes.length"
+            class="nav-count"
+            :title="`${availableNodes.length} 个可用入口`"
+            >{{
+              availableNodes.length > 99 ? "99+" : availableNodes.length
+            }}</span
+          >
         </button>
       </nav>
       <div class="rail-status">
@@ -98,30 +118,39 @@ watch([page, ready], async () => {
           <span
             class="dot"
             :class="{
-              positive: connected && !unavailable,
+              positive: connected && !unavailable && !disconnecting,
               pending: connecting || disconnecting,
+              negative: unavailable || status.state === 'error',
             }"
-          ></span
-          >{{ connectionLabel }}
+          ></span>
+          {{ connectionLabel }}
         </div>
         <span v-if="updated">上次同步 {{ updated }}</span>
       </div>
       <button
         class="account-switch"
         aria-label="查看网络账户"
+        :title="status.username || '网络账户'"
         @click="panel = 'account'"
       >
-        <span class="avatar"><UserRound :size="17" /></span>
-        <span>{{ status.username || "网络账户" }}</span
-        ><ChevronRight :size="16" />
+        <span class="avatar"
+          ><template v-if="initial">{{ initial }}</template
+          ><UserRound v-else :size="17"
+        /></span>
+        <span class="account-name"
+          ><strong>{{ status.username || "网络账户" }}</strong
+          ><small>{{
+            status.role === "admin" ? "管理员账户" : "网络账户"
+          }}</small></span
+        >
+        <ChevronsUpDown :size="15" />
       </button>
     </aside>
+    <NetworkScene v-else class="login-scene" />
     <div class="surface">
       <header class="page-bar">
         <h1 v-if="ready" ref="title" tabindex="-1">{{ current.title }}</h1>
-        <div v-else class="brand">
-          <img src="/pmman.svg" alt="" width="30" height="30" />Pmman Network
-        </div>
+        <BrandMark v-else class="mobile-brand" />
         <div class="actions">
           <button
             v-if="updateAvailable"
@@ -142,15 +171,19 @@ watch([page, ready], async () => {
             class="link details-link"
             @click="panel = 'details'"
           >
-            <CircleHelp :size="17" />连接详情
+            <Activity :size="16" />连接详情
           </button>
           <button
-            class="icon-button"
+            class="icon-button theme-toggle"
             :aria-label="dark ? '切换浅色主题' : '切换深色主题'"
             :title="dark ? '切换浅色主题' : '切换深色主题'"
-            @click="preference = dark ? 'light' : 'dark'"
+            @click="chooseTheme(dark ? 'light' : 'dark', $event)"
           >
-            <Sun v-if="dark" :size="19" /><Moon v-else :size="19" />
+            <Sun v-if="dark" :size="19" class="theme-glyph" /><Moon
+              v-else
+              :size="19"
+              class="theme-glyph"
+            />
           </button>
           <button
             v-if="ready"
@@ -195,7 +228,7 @@ watch([page, ready], async () => {
             </button>
           </div>
           <StatusNotice
-            v-if="notice"
+            v-if="notice && page !== 'connection'"
             :kind="notice.kind"
             :text="notice.text"
             closable
@@ -207,7 +240,9 @@ watch([page, ready], async () => {
             :text="status.portForwardFirewallWarning"
             summary-text="Windows 防火墙规则未同步，请检查端口映射的目标端口放行设置。"
           />
-          <component :is="current.component" />
+          <div :key="page" class="page-view" :class="`view-${page}`">
+            <component :is="current.component" />
+          </div>
         </div>
       </main>
       <footer v-if="!ready" class="version-line">

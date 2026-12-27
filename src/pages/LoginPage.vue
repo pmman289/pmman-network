@@ -1,7 +1,15 @@
 <script setup lang="ts">
 import { nextTick, ref } from "vue";
-import { Eye, EyeOff, LoaderCircle, ArrowRight } from "@lucide/vue";
+import {
+  Eye,
+  EyeOff,
+  LoaderCircle,
+  ArrowRight,
+  UserRound,
+  LockKeyhole,
+} from "@lucide/vue";
 import { useClient } from "../composables/useClient";
+import { restoreFormFocus } from "../../shared/ui/formFocus";
 import RegistrationForm from "../components/RegistrationForm.vue";
 import StatusNotice from "../components/StatusNotice.vue";
 
@@ -49,13 +57,15 @@ async function submit() {
     };
     return;
   }
+  const previous = document.activeElement;
   if (await login(username.value, password.value)) password.value = "";
+  else await restoreFormFocus(previous);
 }
 </script>
 
 <template>
   <section class="auth-view" aria-labelledby="auth-title">
-    <div class="section-heading">
+    <div :key="registration ? 'register' : 'login'" class="section-heading">
       <h1 id="auth-title">{{ registration ? "使用邀请码注册" : "登录" }}</h1>
       <p>
         {{
@@ -95,19 +105,23 @@ async function submit() {
     <form v-else class="stack auth-form" @submit.prevent="submit">
       <div class="field">
         <label for="username">用户名</label>
-        <input
-          id="username"
-          v-model="username"
-          name="username"
-          autocomplete="username"
-          required
-          :disabled="operation === 'login'"
-          placeholder="输入用户名"
-        />
+        <div class="login-field">
+          <UserRound :size="18" />
+          <input
+            id="username"
+            v-model="username"
+            name="username"
+            autocomplete="username"
+            required
+            :disabled="operation === 'login'"
+            placeholder="输入用户名"
+          />
+        </div>
       </div>
       <div class="field">
         <label for="password">密码</label>
-        <div class="secret-input">
+        <div class="secret-input login-field">
+          <LockKeyhole :size="18" />
           <input
             id="password"
             ref="field"

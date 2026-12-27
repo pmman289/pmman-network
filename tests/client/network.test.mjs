@@ -150,6 +150,17 @@ test("node groups honor probe results, configured tie breaks and entry identity"
     ["preferred", "fast", "slow", "unmeasured", "retired"],
   );
   assert.equal(nodeGroups(nodes, "PREFERRED")[0].entries[0].probeMode, "icmp");
+  const order = new Map([
+    ["slow", 0],
+    ["fast", 1],
+  ]);
+  const updated = nodes.map((node) =>
+    node.entryId === "slow" ? { ...node, latencyMs: 188 } : node,
+  );
+  const held = nodeGroups(updated, "", order)[0].entries;
+  assert.equal(held[0].entryId, "slow");
+  assert.equal(held[0].latencyMs, 188);
+  assert.equal(nodeGroups(updated, "")[0].entries[0].entryId, "preferred");
   assert.equal(nodeGroups(nodes, "无匹配").length, 0);
   assert.equal(nodes[0].entryId, "slow");
 });

@@ -58,7 +58,11 @@ export function latency(node: NodeInfo) {
   return node.latencyMs == null ? "待探测" : `${node.latencyMs} ms`;
 }
 
-export function nodeGroups(nodes: NodeInfo[], filter: string) {
+export function nodeGroups(
+  nodes: NodeInfo[],
+  filter: string,
+  order?: ReadonlyMap<string, number>,
+) {
   const match = filter.trim().toLocaleLowerCase();
   const sorted = nodes
     .filter((n) =>
@@ -68,6 +72,8 @@ export function nodeGroups(nodes: NodeInfo[], filter: string) {
     )
     .sort(
       (a, b) =>
+        (order?.get(a.entryId) ?? Infinity) -
+          (order?.get(b.entryId) ?? Infinity) ||
         Number(b.healthy) - Number(a.healthy) ||
         (a.latencyMs ?? Infinity) - (b.latencyMs ?? Infinity) ||
         a.sortOrder - b.sortOrder ||

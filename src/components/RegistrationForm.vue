@@ -2,6 +2,7 @@
 import { ref } from "vue";
 import { ArrowLeft, LoaderCircle } from "@lucide/vue";
 import { useClient } from "../composables/useClient";
+import { restoreFormFocus } from "../../shared/ui/formFocus";
 import { errorText, registrationNameError } from "../utils/presentation";
 import { validateNewPassword } from "../utils/network";
 import StatusNotice from "./StatusNotice.vue";
@@ -24,6 +25,7 @@ async function submit() {
       registrationNameError(username) ||
       validateNewPassword(password.value, confirm.value);
   if (error.value) return;
+  const previous = document.activeElement;
   try {
     const result = await invitationRequest({
       operation: "register",
@@ -37,6 +39,7 @@ async function submit() {
     emit("registered", result.data.username);
   } catch (e) {
     error.value = errorText(e);
+    await restoreFormFocus(previous);
   }
 }
 </script>

@@ -46,6 +46,11 @@ async (page) => {
     return tab;
   };
   const capture = async (tab, name) => {
+    // Even the high-DPI run with motion enabled should audit the settled UI.
+    await tab.waitForFunction(() => document.getAnimations().every(
+      (animation) => animation.playState !== "running" ||
+        !Number.isFinite(animation.effect?.getComputedTiming().endTime)
+    ));
     const issues = await tab.evaluate(async () => {
       const areas = [
         document.documentElement,
