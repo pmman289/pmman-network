@@ -10,9 +10,15 @@ Windows API、Tauri、系统命令或平台路径。Linux/Android 目前只保�
 - Vue 3 / strict TypeScript / Tauri 2，使用 `@lucide/vue` 的统一矢量图标；资源本地打包，不依赖公网字体或 CDN。
 - `src/App.vue` 组织登录、连接、节点、设置与详情弹窗；`src/types/client.ts` 定义真实 IPC 状态契约，`src/composables/useClient.ts` 管理 Vue 生命周期，`clientState.ts` 处理命令、状态和异步顺序，`src/ipc/snapshot.ts` 校验服务数据。`useTheme.ts` 管理外观，主题变量在 `src/styles/base.css`，`client.css` 引入各部分样式。
 - 以单一明确连接操作为中心：待连接、连接中、已连接、断开中、失败均有文字反馈，不只用颜色。节点信息和高级详情分层呈现，不在首页堆叠技术参数。
-- 默认窗口 1040 × 760，最小 760 × 620。小窗口可纵向滚动，不能横向溢出；浏览器 390px 额外验证响应式布局。保留系统标题栏、窗口操作与系统缩放行为。
+- 默认窗口 1040 × 760，最小 760 × 620。小窗口可纵向滚动，不能横向溢出。浏览器在 390px 和 320px 下额外验证响应式布局，窄屏改用底部导航。保留系统标题栏、窗口操作与系统缩放行为。
 - 支持浅色/深色/跟随系统，主题使用共享 token；字体优先 Windows 系统字体，标题、正文、说明分层，统一圆角、边框、间距和交互状态。
 - 图标按钮提供可读名称，输入框有 label，使用原生表单支持 Enter；导航提供当前页标识和焦点迁移。弹窗使用原生 modal dialog，限制焦点并支持 Escape，提交期间禁止重复操作。支持可见键盘焦点和 reduced-motion。
+
+### 视觉与动效
+
+- 两端共用 `shared/ui/foundation.css`、`BrandMark.vue`、`NetworkScene.vue`、`SignalWave.vue`。客户端的主操作、路由入口与地址排版位于 `src/styles/connection.css`，登录与注册位于 `auth.css`。图形使用本地 SVG，轨迹在组件挂载时采样，由 CSS 变换驱动。光带与光点只表示界面状态，不作为吞吐量或连接进度。
+- 连接中保持按钮焦点。收到可取消的清理等待快照后，同一按钮切换为取消。失败提示放在主操作下方，重试不改变按钮位置。浏览节点时，指针或键盘焦点在列表内会暂时保持条目顺序，延迟与可用性继续更新。
+- 在“偏好设置 → 外观”切换主题和“减少动态效果”。系统要求减少动效时始终禁用动画。设备偏好仍只用 `pmman.appearance`，兼容原主题字符串，只有手动选择减少动效时才保存包含 `theme` 和 `reduceMotion` 的对象。不支持 View Transitions 的环境直接切换主题。
 
 ## 真实状态与交互
 
@@ -69,5 +75,6 @@ pnpm check
 - 本机 MSVC 工具链构建生产模式的 `tauri/custom-protocol`。缺少内嵌资源时编译断言、库测试或打包前检查会拒绝制品。构建摘要在 `artifacts/build/windows.json`，`-SkipBuild` 要求主程序、服务、sidecar 和前端入口匹配。更新清单及恢复策略见[客户端更新](CLIENT-UPDATES.md)。
 - 完整安装器将微软 WebView2 Evergreen x64 和 WireGuard MSI 一起带入，先核对官方发布者和固定摘要。`-WithoutWebView2` 仍带 WireGuard，要求已有可加载的 WebView2。已安装的 WireGuard 保持不变，新装的依赖由 MSI 属性阻止自动启动并隐藏独立入口，只移除本次新建的开始菜单快捷方式。保留系统维护和卸载信息。`artifacts/standalone` 默认只含客户端、服务和配置，适用于已有运行时的测试环境。
 - `pnpm check` 覆盖格式、ESLint、单元测试、Vue/TS 类型与前端构建。完成两套前端冻结安装后，用 `$env:PMMAN_BROWSER_CHANNEL='chrome'` 和 `node scripts/ci/desktop-browser.mjs` 验证连接、授权、导航、主题、错误、清理超时、防火墙警告和键盘焦点。`scripts/ui/` 的夹具由测试工具注入，截图在 `output/playwright/rebuild/desktop/`。不能把浏览器模拟状态当作网络证据。
+- 在同一构建后运行 `node scripts/qa/desktop-motion.mjs`。按正常与减少动效分别验证默认窗口和最小窗口，检查连接等待、轮询、取消、错误重试、关闭弹窗后的焦点和主题过渡中点击。另用 120 个合成入口验证排序和长列表提示。
 - Windows 应用运行、安装与升级仅通过 Hyper-V SYSTEM broker 提交规范制品，默认断网。授权联网验收须在来宾运行 `scripts/verify-txgz.ps1 -PublicAcceptance`，使用专用测试账号、单独的验收配置和测试网关，验证双端本轮握手、业务、DNS、断开与撤销。见[验收条件](DEMO.md)。禁止在宿主直接运行这些验收脚本或已有安装目录中的程序。
 - 保留 Common Controls v6 和 requireAdministrator 清单。日志、截图和测试报告不能包含密码、会话或完整邀请码。实测范围与环境限制写入[进度记录](PROGRESS.md)。

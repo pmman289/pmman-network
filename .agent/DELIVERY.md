@@ -1,5 +1,20 @@
 # Pmman Network 重建交付
 
+## 2026-12-27 · 客户端和管理端界面更新
+
+最新候选由本地分支 `codex/network-interface-motion` 构建。两端的视觉与动效复用 `shared/ui/`。沿用原有系统接口、数据库及桌面 IPC，无额外服务或数据迁移。构建参数传入下表版本，源码默认版本未变。本轮未推送到远端、部署生产或签名发布。Windows 安装器暂无 Authenticode，Hyper-V 原生验收尚未完成。
+
+| 产物 | 版本 | SHA-256 |
+| --- | --- | --- |
+| Windows 完整安装器 | 0.2.1-alpha | `4efe2f7b18f6aae04978b5c9f3d507f2a3ef1221c62f36a7d288894710276307` |
+| Windows 使用系统 WebView2 的安装器 | 0.2.1-alpha | `4bb652ea23e6424ca988f0750cd08b304afb5a666889ecba67d60a943f6cfe28` |
+| Windows 轻量更新包 | 0.2.1-alpha | `373920bb5143a47c941f1e28bb73f389a7bea820245c3531a3fb881d72148607` |
+| 包含管理端的 Linux 服务端归档 | 0.4.1-rc.1 | `186f5a2fa367d73a3411f4dfa1891c90e84e7405ff5cf58551aa1df7560b6833` |
+
+本地离线预览路径为 `artifacts/Pmman-Network-UI.html`。回归范围、性能采样和限制见[验证报告](TEST_REPORT.md)。安装包用途与构建方式见[项目说明](../README.md#从源码构建)。
+
+## 2026-12-26 · 首轮重建记录
+
 2026-12-26 · 本地候选版 · Windows `0.2.0-alpha` · Linux `0.4.0-rc.6`
 
 **结论**　本地构建及隔离验收通过。Windows 原生运行和公网验收受环境限制，不能据此批准正式上线。没有发布到远端，也没有读取或迁移生产业务数据。

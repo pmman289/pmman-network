@@ -35,6 +35,8 @@ pnpm --dir admin preview --host 127.0.0.1 --port 18339 --strictPort
 | `PMMAN_ADMIN_TEST_USERNAME` | 默认使用 `admin` |
 | `PMMAN_ADMIN_TEST_URL` | 浏览器打开的回环站点根地址，默认 `http://127.0.0.1:18339` |
 | `PMMAN_BROWSER_CHANNEL` | 默认 `chrome`，也可使用本地的 `msedge` |
+| `PMMAN_VERIFY_WINDOWS_PACKAGES` | 设为 `1` 时额外检查同版本首装包和轻量包。测试只读取文件并取消签名确认，不执行安装器或上传发布 |
+| `PMMAN_CLIENT_VERSION` | 核对使用 `-Version` 构建的本地文件时传入相同版本，否则使用根目录 `package.json` 版本 |
 
 测试覆盖身份、权限、地址、节点、邀请注册、布局和过期会话。仅重试场景会显式注入一次 HTTP 503，随后恢复真实请求。此套件不执行下载的部署脚本，也不验证公网隧道。
 

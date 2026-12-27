@@ -54,6 +54,10 @@
 图标按钮必须有可读标签，状态同时显示文字，不只依靠颜色。
 概览不展示无来源的模拟 CPU、流量或延迟指标。
 
+界面与桌面端共用仓库 `shared/ui/` 下的色板、图标、登录图形和动效。启动管理端仍仅需安装 `admin/` 的依赖。独立检出时保留仓库的相对目录结构，Vite 和 TypeScript 都从管理端解析 Vue。
+
+概览按地址族汇总所有池的精确数量。环图展示合计可用比例，多池时另列主池余量，主池耗尽或低于 10% 时给出文字提示。无容量显示“—”。侧栏可用 Tab、方向键、Home、End 导航，按回车或空格进入。表格通过 `useTableWidth` 监听容器实际宽度，在紧凑布局中保留身份、状态和操作，展开行可查看其余字段。
+
 “最后活动”来自设备的历史 `last_seen_at`。主控重启撤销旧连接时必须保留该字段，
 不能用清零时间代替离线状态；历史零值、缺失或无效日期统一显示“未记录”，
 不伪造当前时间。`pnpm --dir admin test` 覆盖日期格式化回归。
@@ -93,6 +97,8 @@ Bearer 会话仅存 sessionStorage，密码不持久化。登出或 401 时清�
 节点接入及路由规则见[节点接入](NODE-ONBOARDING.md)。所有地址池网段与附加内网 CIDR 去重下发，自动项不得写回手工配置。节点 DNS、Geosite 与本机解析策略见[域名分流](PMMANDNS-GEOSITE.md)。节点凭据只在一次接入弹窗中提供。下载的部署脚本和配置须按敏感材料保管。
 
 ## 构建、部署与验证
+
+在仓库根目录运行 `node scripts/qa/console-visual.mjs` 可对 10 组场景执行明暗、桌面及窄屏的只读检查。可追加 `overview overview-empty overview-error overview-scarce users devices nodes client-releases login register` 中的单个或多个场景名。脚本只使用回环临时构建和合成数据，输出位于 `output/playwright/redesign/console/run-*/`。不连接任何实际主控。
 
 在 Windows 根目录使用 Node.js 24 和 pnpm 11.25.0。Linux 构建必须单独安装依赖，不能复用 Windows 的 `node_modules`。
 
