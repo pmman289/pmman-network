@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { ref, watch, nextTick } from 'vue';
+import { ref, watch, nextTick, onScopeDispose } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { Fold, Expand, Refresh, ArrowDown, Lock, SwitchButton } from '@element-plus/icons-vue';
-import BrandMark from '../components/BrandMark.vue';
+import BrandMark from '../../../shared/ui/BrandMark.vue';
 import AdminMenu from '../components/AdminMenu.vue';
 import AppearanceSwitch from '../components/AppearanceSwitch.vue';
 import { useAuthStore } from '../stores/auth';
@@ -15,8 +15,16 @@ const store = useAdminStore();
 const collapsed = ref(false);
 const mobileMenu = ref(false);
 const workspace = ref<HTMLElement>();
+const phone = window.matchMedia('(max-width: 840px)');
+const mobile = ref(phone.matches);
+function adaptMenu() {
+  mobile.value = phone.matches;
+  mobileMenu.value = false;
+}
+phone.addEventListener('change', adaptMenu);
+onScopeDispose(() => phone.removeEventListener('change', adaptMenu));
 function toggleMenu() {
-  if (window.matchMedia('(max-width: 840px)').matches) mobileMenu.value = true;
+  if (mobile.value) mobileMenu.value = true;
   else collapsed.value = !collapsed.value;
 }
 function handleAccount(command: string) {
@@ -48,6 +56,8 @@ watch(
             text
             :icon="collapsed ? Expand : Fold"
             aria-label="展开或收起导航"
+            :aria-expanded="mobile ? mobileMenu : !collapsed"
+            class="menu-toggle"
             title="展开或收起导航"
             @click="toggleMenu"
           />
@@ -58,7 +68,11 @@ watch(
         </div>
         <div class="header-right">
           <template v-if="store.connected">
-            <span class="last-update" :title="formatDate(store.updatedAt)">
+            <span
+              class="last-update"
+              :class="{ stale: store.error }"
+              :title="formatDate(store.updatedAt)"
+            >
               <template v-if="store.updatedAt"
                 ><span class="time-prefix">更新于 </span
                 >{{
@@ -73,6 +87,7 @@ watch(
               :loading="store.loading"
               aria-label="刷新当前页面"
               :title="'刷新当前页面 · ' + formatDate(store.updatedAt)"
+              class="refresh-button"
               @click="store.refresh()"
               ><span class="refresh-label">刷新</span></el-button
             >
@@ -104,17 +119,28 @@ watch(
           <el-alert
             v-if="store.error"
             :title="store.error"
-            :description="
-              store.updatedAt
-                ? '显示上次成功读取的数据，内容可能已过期。请刷新重试。'
-                : '无法载入本页数据，请刷新重试。'
-            "
             type="error"
             show-icon
             :closable="false"
             role="alert"
-          />
-          <router-view :key="route.path" />
+          >
+            <span>{{
+              store.updatedAt
+                ? '显示上次成功读取的数据，内容可能已过期。'
+                : '无法载入本页数据，请刷新重试。'
+            }}</span>
+            <el-button
+              class="retry-page"
+              link
+              type="danger"
+              :loading="store.loading"
+              @click="store.refresh()"
+              >重新加载</el-button
+            >
+          </el-alert>
+          <div :key="route.path" class="route-content">
+            <router-view />
+          </div>
         </div>
       </el-main>
     </el-container>
@@ -126,6 +152,7 @@ watch(
       class="navigation-drawer"
       destroy-on-close
     >
+      <template #header><BrandMark /></template>
       <AdminMenu @navigate="mobileMenu = false" />
     </el-drawer>
   </el-container>

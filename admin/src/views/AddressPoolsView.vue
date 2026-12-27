@@ -12,6 +12,7 @@ import {
   messageOf,
 } from '../composables/useAdmin';
 import { cidrList } from '../utils/validation';
+import { useTableWidth } from '../composables/useTableWidth';
 import PageHeading from '../components/PageHeading.vue';
 import ListPagination from '../components/ListPagination.vue';
 
@@ -136,6 +137,8 @@ async function remove(pool: AddressPool) {
 }
 
 const PoolColumn = ElTableColumn<AddressPool>;
+const { compact, narrow } = useTableWidth(950, 610);
+const families = ['ipv4', 'ipv6'] as const;
 </script>
 <template>
   <PageHeading title="地址池" description="按地址族选择主池，分段维护分配范围和保留地址。">
@@ -194,42 +197,77 @@ const PoolColumn = ElTableColumn<AddressPool>;
       />
     </div>
     <el-table
+      ref="table"
       :scrollbar-tabindex="0"
       :data="rows"
       row-key="pool_id"
       empty-text="暂无符合条件的地址池"
     >
-      <PoolColumn label="名称" min-width="148" show-overflow-tooltip
-        ><template #default="{ row }"
-          ><div class="cell-primary">{{ row.name }}</div>
-          <div v-if="row.description" class="cell-secondary">{{ row.description }}</div></template
-        ></PoolColumn
-      >
-      <PoolColumn label="地址段" min-width="240"
+      <PoolColumn v-if="compact" type="expand" width="36">
+        <template #default="{ row }">
+          <el-descriptions :column="1" :label-width="52" size="small">
+            <el-descriptions-item label="名称">{{ row.name }}</el-descriptions-item>
+            <el-descriptions-item v-if="row.description" label="说明">{{
+              row.description
+            }}</el-descriptions-item>
+            <el-descriptions-item v-if="narrow || row.segments.length > 4" label="地址段">
+              {{ row.segments.join('、') }}
+            </el-descriptions-item>
+            <el-descriptions-item
+              v-for="family in families"
+              :key="family"
+              :label="family === 'ipv4' ? 'IPv4' : 'IPv6'"
+            >
+              容量 {{ row[family].capacity }}，占用 {{ row[family].allocated }}，待释放
+              {{ row[family].releasing }}，剩余 {{ row[family].available }}
+            </el-descriptions-item>
+            <el-descriptions-item v-if="row.warnings.length" label="路由">
+              {{ row.warnings.join('；') }}
+            </el-descriptions-item>
+          </el-descriptions>
+        </template>
+      </PoolColumn>
+      <PoolColumn label="名称" :min-width="narrow ? 110 : 144">
+        <template #default="{ row }">
+          <div class="cell-primary">
+            <el-text truncated>{{ row.name }}</el-text>
+          </div>
+          <el-tag v-if="narrow" size="small" :type="row.warnings.length ? 'warning' : 'success'">
+            {{ row.warnings.length ? '检查内网 CIDR' : '自动下发' }}
+          </el-tag>
+          <div v-else-if="row.description">
+            <el-text truncated size="small" type="info">{{ row.description }}</el-text>
+          </div>
+        </template>
+      </PoolColumn>
+      <PoolColumn v-if="!narrow" label="地址段" min-width="180"
         ><template #default="{ row }"
           ><div v-for="s in row.segments.slice(0, 4)" :key="s">{{ s }}</div>
           <span v-if="row.segments.length > 4">共 {{ row.segments.length }} 段</span></template
         ></PoolColumn
       >
-      <PoolColumn
-        v-for="family in ['ipv4', 'ipv6'] as const"
-        :key="family"
-        :label="family === 'ipv4' ? 'IPv4' : 'IPv6'"
-        min-width="230"
-        ><template #default="{ row }"
-          ><div>容量 {{ row[family].capacity }}</div>
-          <div>占用 {{ row[family].allocated }} · 待释放 {{ row[family].releasing }}</div>
-          <div>剩余 {{ row[family].available }}</div></template
-        ></PoolColumn
-      >
-      <PoolColumn label="路由" min-width="120"
+      <template v-if="!compact">
+        <PoolColumn
+          v-for="family in families"
+          :key="family"
+          :label="family === 'ipv4' ? 'IPv4' : 'IPv6'"
+          min-width="190"
+        >
+          <template #default="{ row }">
+            <div>容量 {{ row[family].capacity }}</div>
+            <div>占用 {{ row[family].allocated }} · 待释放 {{ row[family].releasing }}</div>
+            <div>剩余 {{ row[family].available }}</div>
+          </template>
+        </PoolColumn>
+      </template>
+      <PoolColumn v-if="!narrow" label="路由" min-width="136"
         ><template #default="{ row }"
           ><el-tooltip v-if="row.warnings.length" :content="row.warnings.join('；')"
             ><el-tag type="warning">检查内网 CIDR</el-tag></el-tooltip
           ><el-tag v-else type="success">自动下发</el-tag></template
         ></PoolColumn
       >
-      <PoolColumn label="操作" width="112" fixed="right"
+      <PoolColumn label="操作" width="104" :fixed="narrow ? false : 'right'"
         ><template #default="{ row }"
           ><el-button link type="primary" :disabled="saving" @click="open(row)">编辑</el-button
           ><el-button

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ElTableColumn } from 'element-plus';
-import { computed, onUnmounted, reactive, ref } from 'vue';
-import { Plus, Search } from '@element-plus/icons-vue';
+import { computed, reactive, ref } from 'vue';
+import { ArrowDown, Plus, Search } from '@element-plus/icons-vue';
 import { type FormInstance, type FormRules } from 'element-plus';
 import { api } from '../api/admin';
 import { useRouter } from 'vue-router';
@@ -27,6 +27,8 @@ import InvitationPolicyDialog from '../components/InvitationPolicyDialog.vue';
 import UserAddressDialog from '../components/UserAddressDialog.vue';
 import PolicyEditor from '../components/forwarding/PolicyEditor.vue';
 import ListPagination from '../components/ListPagination.vue';
+import RowIdentity from '../components/RowIdentity.vue';
+import { useTableWidth } from '../composables/useTableWidth';
 const addressUser = ref<User | null>(null);
 const invitationUser = ref<User | null>(null);
 const forwardUser = ref<User | null>(null);
@@ -209,13 +211,9 @@ async function toggleStatus(user: User) {
   await run(() => api.userStatus(user, !user.enabled), '用户状态已更新');
 }
 
-const narrow = window.matchMedia('(max-width: 680px)');
-const compact = ref(narrow.matches);
-const resize = () => {
-  compact.value = narrow.matches;
-};
-narrow.addEventListener('change', resize);
-onUnmounted(() => narrow.removeEventListener('change', resize));
+const { width, compact, narrow } = useTableWidth(942, 650);
+const inlineStatus = computed(() => width.value < 420);
+const showCapabilities = computed(() => width.value >= 828);
 const UserColumn = ElTableColumn<User>;
 </script>
 <template>
@@ -249,70 +247,64 @@ const UserColumn = ElTableColumn<User>;
       >
     </div>
     <el-table
+      ref="table"
       v-loading="store.loading && !store.updatedAt"
       :scrollbar-tabindex="0"
       :data="rows"
       row-key="user_id"
       empty-text="暂无符合条件的用户"
     >
-      <UserColumn v-if="compact" type="expand" width="32">
+      <UserColumn v-if="compact" type="expand" width="36">
         <template #default="{ row }">
-          <el-descriptions :column="1" class="user-summary">
+          <el-descriptions :column="1" :label-width="60" size="small" class="user-summary">
             <el-descriptions-item label="账号">{{ row.username }}</el-descriptions-item>
-            <el-descriptions-item label="能力授权">{{
+            <el-descriptions-item label="用户 ID">{{ row.user_id }}</el-descriptions-item>
+            <el-descriptions-item v-if="!showCapabilities" label="能力授权">{{
               capabilityOptions
                 .filter((o) => row[o.key])
                 .map((o) => o.label)
                 .join('、') || '仅内部网络'
             }}</el-descriptions-item>
-            <el-descriptions-item
-              v-for="summary in addressSummaries(row)"
-              :key="summary.family"
-              :label="summary.family"
-            >
-              {{ summary.mode }} {{ summary.address }}
-              <span v-if="summary.change">下次连接 {{ summary.change }}</span>
-            </el-descriptions-item>
+            <template v-if="narrow">
+              <el-descriptions-item
+                v-for="summary in addressSummaries(row)"
+                :key="summary.family"
+                :label="summary.family"
+              >
+                {{ summary.mode }} <code>{{ summary.address }}</code>
+                <div v-if="summary.change" class="cell-secondary">
+                  下次连接 {{ summary.change }}
+                </div>
+              </el-descriptions-item>
+            </template>
             <el-descriptions-item label="创建时间">{{
               formatDate(row.created_at)
             }}</el-descriptions-item>
           </el-descriptions>
         </template>
       </UserColumn>
-      <UserColumn v-if="compact" label="用户名" min-width="94">
+      <UserColumn label="用户名" :min-width="inlineStatus ? 96 : 170">
         <template #default="{ row }">
-          <div class="user-identity">
-            <strong>{{ row.username }}</strong>
-            <span class="cell-secondary"
-              >{{ row.role === 'admin' ? '管理员' : '普通用户' }} ·
-              {{ row.enabled ? '已启用' : '已禁用' }}</span
-            >
-          </div>
+          <RowIdentity class="user-identity" :name="row.username">
+            <span :class="{ 'admin-role': row.role === 'admin' }">
+              {{ row.role === 'admin' ? '管理员' : '普通用户' }}
+            </span>
+            <el-tag v-if="inlineStatus" :type="row.enabled ? 'success' : 'info'" size="small">
+              {{ row.enabled ? '已启用' : '已禁用' }}
+            </el-tag>
+          </RowIdentity>
         </template>
       </UserColumn>
-      <UserColumn
-        v-else
-        prop="username"
-        label="用户名"
-        min-width="134"
-        show-overflow-tooltip
-      /><UserColumn v-if="!compact" label="角色" width="104"
-        ><template #default="{ row }"
-          ><el-tag :type="row.role === 'admin' ? 'primary' : 'info'" effect="plain">{{
-            row.role === 'admin' ? '管理员' : '普通用户'
-          }}</el-tag></template
-        ></UserColumn
-      >
-      <UserColumn v-if="!compact" label="状态" width="90"
-        ><template #default="{ row }"
-          ><el-tag :type="row.enabled ? 'success' : 'info'">{{
-            row.enabled ? '已启用' : '已禁用'
-          }}</el-tag></template
-        ></UserColumn
-      >
-      <UserColumn v-if="!compact" label="能力授权" min-width="174"
-        ><template #default="{ row }"
-          ><div class="tag-group">
+      <UserColumn v-if="!inlineStatus" label="状态" width="90">
+        <template #default="{ row }">
+          <el-tag :type="row.enabled ? 'success' : 'info'">
+            {{ row.enabled ? '已启用' : '已禁用' }}
+          </el-tag>
+        </template>
+      </UserColumn>
+      <UserColumn v-if="showCapabilities" label="能力授权" min-width="174">
+        <template #default="{ row }">
+          <div class="tag-group">
             <el-tag
               v-for="option in capabilityOptions.filter((o) => row[o.key])"
               :key="option.key"
@@ -321,21 +313,29 @@ const UserColumn = ElTableColumn<User>;
               effect="plain"
               >{{ option.label }}</el-tag
             ><span v-if="!capabilityOptions.some((o) => row[o.key])" class="muted">仅内部网络</span>
-          </div></template
-        ></UserColumn
-      >
-      <UserColumn v-if="!compact" label="地址分配" min-width="240">
-        <template #default="{ row }">
-          <div v-for="summary in addressSummaries(row)" :key="summary.family">
-            <span class="muted">{{ summary.family }} · {{ summary.mode }}</span>
-            <span> {{ summary.address }}</span>
-            <div v-if="summary.change" class="cell-secondary">下次连接 {{ summary.change }}</div>
           </div>
-        </template> </UserColumn
-      ><UserColumn v-if="!compact" label="创建时间" min-width="166"
-        ><template #default="{ row }">{{ formatDate(row.created_at) }}</template></UserColumn
+        </template>
+      </UserColumn>
+      <UserColumn v-if="!narrow" label="地址分配" min-width="234">
+        <template #default="{ row }">
+          <div class="address-list">
+            <template v-for="summary in addressSummaries(row)" :key="summary.family">
+              <span>{{ summary.family }}</span>
+              <span>{{ summary.mode }}</span>
+              <code>{{ summary.address }}</code>
+              <div v-if="summary.change">下次连接 {{ summary.change }}</div>
+            </template>
+          </div>
+        </template>
+      </UserColumn>
+      <UserColumn v-if="!compact" label="创建时间" min-width="148">
+        <template #default="{ row }">{{ formatDate(row.created_at) }}</template>
+      </UserColumn>
+      <UserColumn
+        label="操作"
+        :fixed="inlineStatus ? false : 'right'"
+        :width="inlineStatus ? 110 : 120"
       >
-      <UserColumn label="操作" :fixed="compact ? false : 'right'" :width="compact ? 106 : 138">
         <template #default="{ row }">
           <div class="row-actions">
             <el-button link type="primary" :disabled="saving" @click="openCapabilities(row)"
@@ -346,9 +346,9 @@ const UserColumn = ElTableColumn<User>;
               :disabled="saving"
               @command="(command: string) => handleAction(command, row)"
             >
-              <el-button link type="primary" :aria-label="`更多操作 · ${row.username}`"
-                >更多 ▾</el-button
-              >
+              <el-button link type="primary" :aria-label="`更多操作 · ${row.username}`">
+                更多<el-icon aria-hidden="true"><ArrowDown /></el-icon>
+              </el-button>
               <template #dropdown
                 ><el-dropdown-menu>
                   <el-dropdown-item command="address">地址租约</el-dropdown-item>
@@ -508,14 +508,22 @@ const UserColumn = ElTableColumn<User>;
 </template>
 
 <style scoped>
-.user-identity {
-  display: grid;
-  gap: 2px;
-  overflow-wrap: anywhere;
-  white-space: normal;
+.admin-role {
+  color: var(--el-color-primary);
+  font-weight: 600;
 }
-.user-summary {
-  padding: 4px 12px;
-  overflow-wrap: anywhere;
+.address-list {
+  display: grid;
+  grid-template-columns: auto auto 1fr;
+  align-items: baseline;
+  gap: 2px 9px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.address-list code {
+  color: var(--ink);
+}
+.address-list > div {
+  grid-column: 2 / -1;
 }
 </style>

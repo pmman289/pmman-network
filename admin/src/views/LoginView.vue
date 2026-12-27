@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { reactive, ref } from 'vue';
 import { useRouter } from 'vue-router';
-import { User, Lock } from '@element-plus/icons-vue';
+import { User, Lock, Right } from '@element-plus/icons-vue';
 import type { FormInstance, FormRules } from 'element-plus';
 import { useAuthStore } from '../stores/auth';
 import AuthLayout from '../layouts/AuthLayout.vue';
+import { restoreFormFocus } from '../../../shared/ui/formFocus';
 const auth = useAuthStore();
 const router = useRouter();
 const form = reactive({ username: '', password: '' });
@@ -17,6 +18,7 @@ const rules: FormRules = {
 };
 async function submit() {
   if (loading.value) return;
+  const previous = document.activeElement;
   loading.value = true;
   error.value = '';
   try {
@@ -28,6 +30,7 @@ async function submit() {
     error.value = cause instanceof Error ? cause.message : '登录失败';
   } finally {
     loading.value = false;
+    await restoreFormFocus(previous);
   }
 }
 </script>
@@ -67,9 +70,10 @@ async function submit() {
           placeholder="请输入密码"
           autocomplete="current-password"
       /></el-form-item>
-      <el-button type="primary" native-type="submit" :loading="loading">{{
-        loading ? '正在登录…' : '登录控制台'
-      }}</el-button>
+      <el-button type="primary" native-type="submit" :loading="loading">
+        {{ loading ? '正在登录…' : '登录控制台' }}
+        <el-icon v-if="!loading" class="el-icon--right" aria-hidden="true"><Right /></el-icon>
+      </el-button>
     </el-form>
   </AuthLayout>
 </template>

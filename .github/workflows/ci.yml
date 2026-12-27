@@ -88,6 +88,8 @@ jobs:
           node --test scripts/qa/client-release.test.mjs scripts/qa/release-keys.test.mjs
           pnpm build
           node scripts/ci/desktop-browser.mjs
+          node scripts/qa/desktop-motion.mjs
+          node scripts/qa/console-visual.mjs
       - name: Verify, test and compile the embedded DNS resolver
         working-directory: vendor/pmmandns
         run: |

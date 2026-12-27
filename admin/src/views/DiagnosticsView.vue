@@ -10,8 +10,10 @@ import { formatDate, usePage, usePagination } from '../composables/useAdmin';
 import { useAuthStore } from '../stores/auth';
 import PageHeading from '../components/PageHeading.vue';
 import ListPagination from '../components/ListPagination.vue';
+import { useTableWidth } from '../composables/useTableWidth';
 
 const auth = useAuthStore();
+const { compact, narrow } = useTableWidth(806, 510);
 const { data: reports, store } = usePage<DiagnosticReport[]>([], api.diagnosticReports);
 const query = ref('');
 const downloading = ref('');
@@ -61,21 +63,34 @@ const ReportColumn = ElTableColumn<DiagnosticReport>;
       />
     </div>
     <el-table
+      ref="table"
       v-loading="store.loading && !store.updatedAt"
       :scrollbar-tabindex="0"
       :data="rows"
       row-key="report_id"
-      empty-text="暂无诊断报告"
+      :empty-text="query.trim() ? '没有匹配的报告' : '暂无诊断报告'"
     >
-      <ReportColumn prop="username" label="用户" min-width="150" show-overflow-tooltip />
-      <ReportColumn prop="report_id" label="报告编号" min-width="360" show-overflow-tooltip />
-      <ReportColumn label="上报时间" width="190">
+      <ReportColumn :label="compact ? '用户 / 报告编号' : '用户'" min-width="148">
+        <template #default="{ row }">
+          <div class="cell-primary">{{ row.username }}</div>
+          <div v-if="compact" class="mono cell-secondary">{{ row.report_id }}</div>
+          <div v-if="narrow" class="cell-secondary">
+            {{ formatDate(row.uploaded_at) }} · {{ formatBytes(row.size) }}
+          </div>
+        </template>
+      </ReportColumn>
+      <ReportColumn v-if="!compact" label="报告编号" min-width="268">
+        <template #default="{ row }"
+          ><code>{{ row.report_id }}</code></template
+        >
+      </ReportColumn>
+      <ReportColumn v-if="!narrow" label="上报时间" width="174">
         <template #default="{ row }">{{ formatDate(row.uploaded_at) }}</template>
       </ReportColumn>
-      <ReportColumn label="大小" width="100">
+      <ReportColumn v-if="!narrow" label="大小" width="96">
         <template #default="{ row }">{{ formatBytes(row.size) }}</template>
       </ReportColumn>
-      <ReportColumn label="操作" width="110" fixed="right">
+      <ReportColumn label="操作" width="84" fixed="right">
         <template #default="{ row }">
           <el-button
             link

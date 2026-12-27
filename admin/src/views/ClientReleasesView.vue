@@ -11,6 +11,7 @@ import {
   packageHeaderBytes,
   readPackageMetadata,
 } from '../utils/releasePackage.mjs';
+import { useTableWidth } from '../composables/useTableWidth';
 import ListPagination from '../components/ListPagination.vue';
 import { ElMessage } from 'element-plus';
 import { Plus, UploadFilled } from '@element-plus/icons-vue';
@@ -25,6 +26,7 @@ import {
 } from '../composables/useAdmin';
 import PageHeading from '../components/PageHeading.vue';
 
+const { compact, narrow } = useTableWidth(860, 500);
 const channel = ref<'stable' | 'beta'>('stable');
 const { data, store } = usePage<{ channel: ClientRelease['channel']; releases: ClientRelease[] }>(
   { channel: 'stable', releases: [] },
@@ -75,9 +77,6 @@ const versionRules = [
   },
 ];
 const rules: FormRules = { version: versionRules, minSupportedVersion: versionRules };
-function notes(release: ClientRelease) {
-  return release.releaseNotes.length ? release.releaseNotes.join('；') : '—';
-}
 function openCreate() {
   failure.value = '';
   editing.value = null;
@@ -210,7 +209,7 @@ const ReleaseColumn = ElTableColumn<ClientRelease>;
 </script>
 
 <template>
-  <PageHeading title="客户端版本" description="管理版本、更新日志和更新包">
+  <PageHeading title="客户端版本" description="管理 Windows x64 客户端的轻量更新包与升级策略。">
     <el-select v-model="channel" aria-label="发布渠道" :disabled="saving" style="width: 120px">
       <el-option label="稳定版" value="stable" />
       <el-option label="测试版" value="beta" />
@@ -226,46 +225,73 @@ const ReleaseColumn = ElTableColumn<ClientRelease>;
   </PageHeading>
 
   <el-card shadow="never" class="release-card">
-    <el-alert
-      title="上传用于客户端自更新的轻量安装包。"
-      type="info"
-      show-icon
-      :closable="false"
-      class="release-tip"
-    />
     <el-table
+      :key="channel"
+      ref="table"
       v-loading="store.loading"
       :scrollbar-tabindex="0"
       :data="rows"
       row-key="version"
       empty-text="暂无已发布版本"
     >
-      <ReleaseColumn prop="version" label="版本" min-width="148">
+      <ReleaseColumn type="expand" width="36">
         <template #default="{ row }">
-          <span class="release-version">v{{ row.version }}</span>
+          <el-descriptions :column="1" :label-width="84" size="small">
+            <el-descriptions-item label="更新日志">
+              <ul v-if="row.releaseNotes.length" class="release-notes">
+                <li v-for="(note, i) in row.releaseNotes" :key="i">{{ note }}</li>
+              </ul>
+              <span v-else>未填写</span>
+            </el-descriptions-item>
+            <el-descriptions-item v-if="compact" label="最低支持">{{
+              row.minSupportedVersion
+            }}</el-descriptions-item>
+            <el-descriptions-item v-if="compact" label="强制更新">{{
+              row.mandatoryAfter ? formatDate(row.mandatoryAfter) : '未设置'
+            }}</el-descriptions-item>
+            <el-descriptions-item v-if="compact" label="发布时间">{{
+              formatDate(row.publishedAt)
+            }}</el-descriptions-item>
+            <el-descriptions-item label="安装包"
+              >{{ formatBytes(row.size) }} · {{ row.platform }} /
+              {{ row.arch }}</el-descriptions-item
+            >
+            <el-descriptions-item label="SHA-256"
+              ><code>{{ row.sha256 }}</code></el-descriptions-item
+            >
+          </el-descriptions>
+        </template>
+      </ReleaseColumn>
+      <ReleaseColumn prop="version" label="版本" :min-width="narrow ? 100 : 140">
+        <template #default="{ row }">
+          <div class="release-version">v{{ row.version }}</div>
           <el-tag v-if="row.active" type="success" size="small">当前发布</el-tag>
+          <div v-if="narrow" class="cell-secondary">{{ formatBytes(row.size) }}</div>
         </template>
       </ReleaseColumn>
-      <ReleaseColumn label="更新日志" min-width="300" show-overflow-tooltip>
-        <template #default="{ row }">{{ notes(row) }}</template>
-      </ReleaseColumn>
-      <ReleaseColumn label="最低支持" prop="minSupportedVersion" width="110" />
-      <ReleaseColumn label="强制更新" min-width="170"
-        ><template #default="{ row }">{{
-          row.mandatoryAfter ? formatDate(row.mandatoryAfter) : '未设置'
-        }}</template></ReleaseColumn
-      >
-      <ReleaseColumn label="安装包" width="180">
-        <template #default="{ row }"
-          >{{ formatBytes(row.size) }} · {{ row.platform }}/{{ row.arch }}</template
-        >
-      </ReleaseColumn>
-      <ReleaseColumn label="SHA-256" min-width="190" show-overflow-tooltip>
+      <ReleaseColumn v-if="!narrow" label="更新日志" min-width="200">
         <template #default="{ row }">
-          <span class="release-hash" :title="row.sha256">{{ row.sha256 }}</span>
+          <div class="log-line">{{ row.releaseNotes[0] || '未填写' }}</div>
+          <span v-if="row.releaseNotes.length > 1" class="cell-secondary"
+            >共 {{ row.releaseNotes.length }} 条</span
+          >
         </template>
       </ReleaseColumn>
-      <ReleaseColumn label="发布时间" width="180">
+      <ReleaseColumn v-if="!compact" label="升级策略" min-width="165">
+        <template #default="{ row }">
+          <span>最低 {{ row.minSupportedVersion }}</span>
+          <div class="cell-secondary">
+            {{ row.mandatoryAfter ? '强制更新 · ' + formatDate(row.mandatoryAfter) : '可选更新' }}
+          </div>
+        </template>
+      </ReleaseColumn>
+      <ReleaseColumn v-if="!compact" label="安装包" min-width="144">
+        <template #default="{ row }">
+          <span>{{ formatBytes(row.size) }}</span>
+          <div class="cell-secondary">{{ row.platform }} / {{ row.arch }}</div>
+        </template>
+      </ReleaseColumn>
+      <ReleaseColumn v-if="!compact" label="发布时间" min-width="130">
         <template #default="{ row }">{{ formatDate(row.publishedAt) }}</template>
       </ReleaseColumn>
       <ReleaseColumn label="操作" width="114" fixed="right">
@@ -280,8 +306,9 @@ const ReleaseColumn = ElTableColumn<ClientRelease>;
             >删除</el-button
           >
         </template>
-      </ReleaseColumn> </el-table
-    ><ListPagination v-model:page="page" v-model:size="size" :total="releases.length" />
+      </ReleaseColumn>
+    </el-table>
+    <ListPagination v-model:page="page" v-model:size="size" :total="releases.length" />
   </el-card>
 
   <el-dialog
@@ -356,6 +383,13 @@ const ReleaseColumn = ElTableColumn<ClientRelease>;
           <template #tip
             ><div class="el-upload__tip">
               <span v-if="inspecting" role="status">正在检查安装包类型和版本…</span>
+              <span
+                v-else-if="packageVersion && selectedFile && !fileError"
+                role="status"
+                class="package-identified"
+                >已识别 v{{ packageVersion }} · 轻量更新包 ·
+                {{ formatBytes(selectedFile.size) }}</span
+              >
               <span v-else>请选择 x64-update.exe 轻量更新包，最大 64 MiB。</span>
             </div></template
           >
@@ -377,21 +411,44 @@ const ReleaseColumn = ElTableColumn<ClientRelease>;
 </template>
 
 <style scoped>
-.release-tip {
-  margin-bottom: 16px;
-}
 .release-version {
-  margin-right: 8px;
   font-weight: 650;
+  font-size: 14px;
+  margin-bottom: 3px;
 }
-.release-hash {
-  display: block;
+.release-notes {
+  padding-left: 16px;
+  margin: 0;
+}
+.log-line {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  font-family: var(--el-font-family-monospace, monospace);
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
-.el-upload {
+.package-identified {
+  color: var(--pn-success);
+}
+.package-identified::before {
+  content: '✓';
+  margin-right: 6px;
+}
+:deep(.el-upload) {
   width: 100%;
+}
+:deep(.el-upload-dragger) {
+  padding: 24px 12px;
+  background: var(--soft);
+  border-radius: 12px;
+}
+:deep(.el-upload-dragger .el-icon--upload) {
+  color: var(--pn-accent);
+  font-size: 36px;
+  line-height: 1;
+  margin-bottom: 12px;
+  transition: transform 0.25s var(--pn-out);
+}
+:deep(.el-upload-dragger:hover .el-icon--upload) {
+  transform: translateY(-4px);
 }
 </style>

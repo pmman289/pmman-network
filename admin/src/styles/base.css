@@ -1,3 +1,4 @@
+@import '../../../shared/ui/foundation.css';
 @import 'element-plus/theme-chalk/base.css';
 @import 'element-plus/theme-chalk/el-message.css';
 @import 'element-plus/theme-chalk/el-message-box.css';
@@ -6,52 +7,41 @@
 
 :root {
   color-scheme: light;
-  font-family: 'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', system-ui, sans-serif;
+  font-family: var(--pn-font);
   font-synthesis: none;
-  --canvas: #f4f6f8;
-  --surface: #fff;
-  --soft: #f6f8fa;
-  --ink: #152738;
-  --muted: #596c7c;
-  --line: #dce3e8;
-  --el-color-primary: #006e69;
-  --el-color-primary-dark-2: #005b56;
-  --el-color-success: #14734c;
-  --el-color-warning: #935900;
-  --el-color-danger: #bc3c3a;
-  --el-color-error: var(--el-color-danger);
-  --el-color-info: #586c7b;
+  font-variant-numeric: tabular-nums;
 }
 html.dark {
-  --canvas: #10181f;
-  --surface: #17232d;
-  --soft: #1e2c38;
-  --ink: #e5f0f6;
-  --muted: #abc0ce;
-  --line: #314451;
-  --el-color-primary: #58d3c3;
-  --el-color-primary-dark-2: #89e3da;
-  --el-color-success: #77dcae;
-  --el-color-warning: #f4bd66;
-  --el-color-danger: #ff928c;
-  --el-color-error: var(--el-color-danger);
-  --el-color-info: #abc0ce;
+  color-scheme: dark;
 }
 :root,
 html.dark {
-  --el-font-family: inherit;
-  --el-border-radius-base: 5px;
+  --canvas: var(--pn-canvas);
+  --surface: var(--pn-surface);
+  --soft: var(--pn-inset);
+  --ink: var(--pn-ink);
+  --muted: var(--pn-muted);
+  --line: var(--pn-line);
+  --el-color-primary: var(--pn-accent);
+  --el-color-primary-dark-2: var(--pn-hover-ink);
+  --el-color-success: var(--pn-success);
+  --el-color-warning: var(--pn-warn);
+  --el-color-danger: var(--pn-danger);
+  --el-color-error: var(--el-color-danger);
+  --el-color-info: var(--pn-muted);
+  --el-font-family: var(--pn-font);
+  --el-border-radius-base: var(--pn-control);
   --el-text-color-primary: var(--ink);
   --el-text-color-regular: var(--ink);
   --el-text-color-secondary: var(--muted);
-  --el-text-color-placeholder: color-mix(in srgb, var(--muted) 85%, var(--surface));
+  --el-text-color-placeholder: var(--pn-quiet);
   --el-bg-color: var(--surface);
   --el-bg-color-overlay: var(--surface);
   --el-bg-color-page: var(--canvas);
   --el-fill-color-blank: var(--surface);
   --el-fill-color-light: var(--soft);
   --el-fill-color-lighter: var(--soft);
-  --el-border-color: color-mix(in srgb, var(--line), var(--muted) 24%);
+  --el-border-color: var(--pn-field);
   --el-border-color-light: var(--line);
   --el-border-color-lighter: var(--line);
   --el-color-primary-light-3: color-mix(
@@ -62,7 +52,16 @@ html.dark {
   --el-color-primary-light-5: color-mix(in srgb, var(--el-color-primary) 52%, var(--surface));
   --el-color-primary-light-7: color-mix(in srgb, var(--el-color-primary) 32%, var(--surface));
   --el-color-primary-light-8: color-mix(in srgb, var(--el-color-primary) 20%, var(--surface));
-  --el-color-primary-light-9: color-mix(in srgb, var(--el-color-primary) 9%, var(--surface));
+  --el-color-primary-light-9: var(--pn-tint);
+  --el-color-success-light-9: var(--pn-success-bg);
+  --el-color-warning-light-9: var(--pn-warn-bg);
+  --el-color-danger-light-9: var(--pn-danger-bg);
+  --el-color-error-light-9: var(--pn-danger-bg);
+  --el-color-info-light-9: var(--pn-inset);
+  --el-box-shadow-light: var(--pn-popup-shadow);
+  --el-component-size: 36px;
+  --el-mask-color: #0e1a3366;
+  --el-transition-duration: 0.24s;
   background: var(--canvas);
   color: var(--ink);
 }
@@ -87,7 +86,7 @@ textarea {
   font-family: inherit;
 }
 h1 {
-  font-size: 24px;
+  font-size: 25px;
   line-height: 1.4;
   font-weight: 650;
   letter-spacing: -0.018em;
@@ -114,24 +113,46 @@ code,
     monospace;
   overflow-wrap: anywhere;
 }
-.brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 9px;
-  font-size: 18px;
-  white-space: nowrap;
-  font-weight: 650;
-  letter-spacing: -0.03em;
-}
-.brand svg {
-  color: var(--el-color-primary);
-}
-.brand b {
-  font-weight: 450;
-}
-.el-card {
-  --el-card-border-radius: 8px;
+.admin-shell .el-card {
+  --el-card-border-radius: var(--pn-radius);
   --el-card-border-color: var(--line);
+  box-shadow: var(--pn-shadow);
+}
+.el-button {
+  transition:
+    transform var(--pn-quick) var(--pn-out),
+    background-color var(--pn-quick),
+    border-color var(--pn-quick),
+    box-shadow var(--pn-quick);
+}
+.el-button:active:not(.is-disabled) {
+  transform: translateY(1px);
+}
+.el-button--primary:not(.is-text, .is-link, .is-plain, .is-disabled) {
+  --el-button-bg-color: var(--pn-button);
+  --el-button-border-color: var(--pn-button);
+  --el-button-hover-bg-color: var(--pn-button-hover);
+  --el-button-hover-border-color: var(--pn-button-hover);
+  --el-button-text-color: var(--pn-on-button);
+  --el-button-hover-text-color: var(--pn-on-button);
+  --el-button-active-text-color: var(--pn-on-button);
+  box-shadow:
+    0 3px 8px #3056cd1c,
+    inset 0 1px #ffffff26;
+  font-weight: 550;
+}
+.el-input .el-input__wrapper.is-focus,
+.el-select .el-select__wrapper.is-focused,
+.el-textarea .el-textarea__inner:focus {
+  box-shadow:
+    0 0 0 1px var(--pn-focus) inset,
+    0 0 0 3px color-mix(in srgb, var(--pn-focus) 13%, transparent);
+}
+.el-alert.el-alert--info.is-light {
+  color: var(--muted);
+}
+.el-alert.is-light .el-alert__description {
+  color: inherit;
 }
 .el-form .el-form-item__label {
   font-weight: 550;
@@ -164,7 +185,6 @@ code,
 .el-button.is-text {
   --el-button-hover-text-color: var(--el-color-primary);
 }
-.dark .el-button--primary:not(.is-text, .is-link, .is-plain),
 .dark .el-button--danger:not(.is-text, .is-link, .is-plain) {
   --el-button-text-color: #102427;
   --el-button-hover-text-color: #102427;
@@ -173,14 +193,4 @@ code,
 .el-message {
   max-width: calc(100vw - 24px);
   overflow-wrap: anywhere;
-}
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    transition-duration: 0.001ms !important;
-    animation-duration: 0.001ms !important;
-    animation-iteration-count: 1 !important;
-    scroll-behavior: auto !important;
-  }
 }

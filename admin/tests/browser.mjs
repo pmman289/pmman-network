@@ -447,6 +447,21 @@ test(
         t.diagnostic('checked 14 authenticated routes plus 404, width ' + width);
       }
       step = 'mobile drawer navigation';
+      const menuToggle = button(page, '展开或收起导航');
+      await menuToggle.press('Enter');
+      const drawer = page.locator('.navigation-drawer');
+      await drawer.waitFor();
+      assert.equal(await menuToggle.getAttribute('aria-expanded'), 'true');
+      await drawer.getByRole('button').first().focus();
+      await page.keyboard.press('Tab');
+      const focused = () => drawer.locator('[role="menuitem"]:focus').getAttribute('aria-label');
+      assert.equal(await focused(), '运行概览');
+      await page.keyboard.press('ArrowDown');
+      assert.equal(await focused(), '节点管理');
+      await page.keyboard.press('Enter');
+      await page.waitForURL('**/#/nodes');
+      await hidden(drawer);
+      assert.equal(await menuToggle.getAttribute('aria-expanded'), 'false');
       await button(page, '展开或收起导航').click();
       await page.locator('.navigation-drawer').getByRole('menuitem', { name: '用户管理' }).click();
       await page.waitForURL('**/#/users');
@@ -543,9 +558,11 @@ if (process.env.PMMAN_VERIFY_WINDOWS_PACKAGES === '1') {
           password,
       );
       const { readFile } = await import('node:fs/promises');
-      const { version } = JSON.parse(
+      const { version: configured } = JSON.parse(
         await readFile(new URL('../../package.json', import.meta.url), 'utf8'),
       );
+      const version = process.env.PMMAN_CLIENT_VERSION || configured;
+      assert.match(version, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
       const setupName = 'Pmman Network_' + version + '_no-webview2_x64-setup.exe';
       const updateName = 'Pmman-Network-' + version + '-x64-update.exe';
       const setup = await readFile(

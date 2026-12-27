@@ -13,12 +13,14 @@ import {
   usePagination,
 } from '../composables/useAdmin';
 import { formatRange, socketAddress, states } from '../utils/forwarding';
+import { useTableWidth } from '../composables/useTableWidth';
 import PageHeading from '../components/PageHeading.vue';
 import ListPagination from '../components/ListPagination.vue';
 import ForwardEntryEditor from '../components/forwarding/ForwardEntryEditor.vue';
 
 const { section } = defineProps<{ section: 'entries' | 'allocations' }>();
 const isEntries = section === 'entries';
+const { compact, narrow } = useTableWidth(950, 690);
 const EntryColumn = ElTableColumn<PortForwardEntry>;
 const LeaseColumn = ElTableColumn<PortForward>;
 const { data, store } = usePage<Awaited<ReturnType<typeof forwardSnapshot>>>(
@@ -83,6 +85,9 @@ function tone(state: string) {
       : ['released', 'expired'].includes(state)
         ? 'info'
         : 'warning';
+}
+function publicEndpoint(row: PortForward) {
+  return socketAddress(row.public_host || row.public_address, row.public_port).split(/(?=:\d+$)/);
 }
 async function remove(entry: PortForwardEntry) {
   if (
@@ -155,25 +160,63 @@ async function revoke(row: PortForward) {
     </div>
     <template v-if="isEntries">
       <el-table
+        ref="table"
         v-loading="store.loading && !store.updatedAt"
         :scrollbar-tabindex="0"
         :data="entryRows"
         row-key="entry_id"
         empty-text="暂无符合条件的公网入口"
       >
-        <EntryColumn label="入口" min-width="154">
+        <EntryColumn v-if="compact" type="expand" width="36">
+          <template #default="{ row }">
+            <el-descriptions :column="1" :label-width="68" size="small">
+              <template v-if="narrow">
+                <el-descriptions-item label="入口 ID">{{ row.entry_id }}</el-descriptions-item>
+                <el-descriptions-item label="域名">{{
+                  row.hostname || '未设置域名'
+                }}</el-descriptions-item>
+                <el-descriptions-item label="所属节点"
+                  >{{ nodeById.get(row.node_id)?.name ?? row.node_id }} ·
+                  {{ row.node_healthy ? '在线' : '离线' }}</el-descriptions-item
+                >
+                <el-descriptions-item label="最后心跳">{{
+                  formatDate(nodeById.get(row.node_id)?.lastSeenAt)
+                }}</el-descriptions-item>
+              </template>
+              <el-descriptions-item label="协议">{{
+                row.protocols.join(' / ').toUpperCase()
+              }}</el-descriptions-item>
+              <el-descriptions-item label="端口范围">{{
+                row.port_ranges.map(formatRange).join(', ')
+              }}</el-descriptions-item>
+              <el-descriptions-item label="端口资源"
+                >{{ row.allocated_ports }} / {{ row.total_ports }} 已分配，剩余
+                {{ row.available_ports }}</el-descriptions-item
+              >
+            </el-descriptions>
+          </template>
+        </EntryColumn>
+        <EntryColumn label="入口" :min-width="narrow ? 110 : 138">
           <template #default="{ row }"
             ><div class="cell-primary">{{ row.name }}</div>
-            <div class="cell-secondary">{{ row.entry_id }}</div></template
+            <div v-if="narrow" class="cell-secondary">
+              <el-tag :type="row.enabled ? 'success' : 'info'" size="small">{{
+                row.enabled ? '启用' : '停用'
+              }}</el-tag>
+              {{ row.public_address }}
+            </div>
+            <div v-else>
+              <el-text truncated size="small" type="info">{{ row.entry_id }}</el-text>
+            </div></template
           >
         </EntryColumn>
-        <EntryColumn label="公网地址 / 域名" min-width="174">
+        <EntryColumn v-if="!narrow" label="公网地址 / 域名" min-width="154">
           <template #default="{ row }"
             ><div class="mono">{{ row.public_address }}</div>
             <div class="cell-secondary">{{ row.hostname || '未设置域名' }}</div></template
           >
         </EntryColumn>
-        <EntryColumn label="所属节点 / 最后心跳" min-width="192">
+        <EntryColumn v-if="!narrow" label="所属节点 / 最后心跳" min-width="154">
           <template #default="{ row }"
             >{{ nodeById.get(row.node_id)?.name ?? row.node_id }} ·
             {{ row.node_healthy ? '在线' : '离线' }}
@@ -182,15 +225,17 @@ async function revoke(row: PortForward) {
             </div></template
           >
         </EntryColumn>
-        <EntryColumn label="协议 / 端口范围" min-width="152" show-overflow-tooltip>
+        <EntryColumn v-if="!compact" label="协议 / 端口范围" min-width="138">
           <template #default="{ row }"
             >{{ row.protocols.join(' / ').toUpperCase() }}
-            <div class="cell-secondary">
-              {{ row.port_ranges.map(formatRange).join(', ') }}
+            <div>
+              <el-text :line-clamp="2" size="small" type="info">
+                {{ row.port_ranges.map(formatRange).join(', ') }}
+              </el-text>
             </div></template
           >
         </EntryColumn>
-        <EntryColumn label="端口资源" min-width="170">
+        <EntryColumn v-if="!compact" label="端口资源" min-width="160">
           <template #default="{ row }"
             >{{ row.allocated_ports }} / {{ row.total_ports }} 已分配
             <div class="cell-secondary">剩余 {{ row.available_ports }}</div>
@@ -204,14 +249,14 @@ async function revoke(row: PortForward) {
               :aria-label="row.name + ' 端口使用率'"
           /></template>
         </EntryColumn>
-        <EntryColumn label="状态" width="82"
+        <EntryColumn v-if="!narrow" label="状态" width="76"
           ><template #default="{ row }"
             ><el-tag :type="row.enabled ? 'success' : 'info'" size="small">{{
               row.enabled ? '启用' : '停用'
             }}</el-tag></template
           ></EntryColumn
         >
-        <EntryColumn label="操作" width="112" fixed="right"
+        <EntryColumn label="操作" width="104" :fixed="narrow ? false : 'right'"
           ><template #default="{ row }"
             ><el-button link type="primary" :disabled="saving" @click="editing = row"
               >编辑</el-button
@@ -225,29 +270,74 @@ async function revoke(row: PortForward) {
     </template>
     <template v-else>
       <el-table
+        ref="table"
         v-loading="store.loading && !store.updatedAt"
         :scrollbar-tabindex="0"
         :data="leaseRows"
         row-key="forward_id"
         empty-text="暂无符合条件的转发租约"
       >
-        <LeaseColumn label="公网入口" min-width="194">
+        <LeaseColumn v-if="compact" type="expand" width="36">
+          <template #default="{ row }">
+            <el-descriptions :column="1" :label-width="76" size="small">
+              <template v-if="narrow">
+                <el-descriptions-item label="入口 ID">{{ row.entry_id }}</el-descriptions-item>
+                <el-descriptions-item label="设备 ID">{{ row.device_id }}</el-descriptions-item>
+                <el-descriptions-item label="目标地址"
+                  ><code>{{
+                    socketAddress(row.target_address, row.target_port)
+                  }}</code></el-descriptions-item
+                >
+                <el-descriptions-item label="所属节点">{{
+                  nodeById.get(row.node_id)?.name ?? row.node_id
+                }}</el-descriptions-item>
+                <el-descriptions-item v-if="row.error_message" label="错误信息">{{
+                  row.error_message
+                }}</el-descriptions-item>
+              </template>
+              <el-descriptions-item label="创建时间">{{
+                formatDate(row.created_at)
+              }}</el-descriptions-item>
+              <el-descriptions-item label="更新时间">{{
+                formatDate(row.updated_at)
+              }}</el-descriptions-item>
+              <el-descriptions-item label="节点最后心跳">{{
+                formatDate(nodeById.get(row.node_id)?.lastSeenAt)
+              }}</el-descriptions-item>
+            </el-descriptions>
+          </template>
+        </LeaseColumn>
+        <LeaseColumn label="公网入口" :min-width="narrow ? 136 : 194">
           <template #default="{ row }"
             ><div class="mono">
-              {{ socketAddress(row.public_host || row.public_address, row.public_port) }}
+              <template v-for="(part, i) in publicEndpoint(row)" :key="i"
+                ><wbr v-if="i" />{{ part }}</template
+              >
             </div>
-            <div class="cell-secondary">
-              {{ row.protocols.join(' / ').toUpperCase() }} · {{ row.entry_id }}
+            <div v-if="narrow" class="cell-secondary">
+              <el-tag size="small" :type="tone(row.state)">{{
+                states[row.state] ?? row.state
+              }}</el-tag>
+              {{ row.protocols.join(' / ').toUpperCase() }} · {{ row.username }}
+            </div>
+            <div v-else>
+              <el-text size="small" type="info" truncated>
+                {{ row.protocols.join(' / ').toUpperCase() }} · {{ row.entry_id }}
+              </el-text>
             </div></template
           >
         </LeaseColumn>
-        <LeaseColumn label="用户 / 设备" min-width="174" show-overflow-tooltip>
+        <LeaseColumn v-if="!narrow" label="用户 / 设备" min-width="136">
           <template #default="{ row }"
-            ><div class="cell-primary">{{ row.username }}</div>
-            <div class="cell-secondary">{{ row.device_id }}</div></template
+            ><div class="cell-primary">
+              <el-text truncated>{{ row.username }}</el-text>
+            </div>
+            <div>
+              <el-text size="small" type="info" truncated>{{ row.device_id }}</el-text>
+            </div></template
           >
         </LeaseColumn>
-        <LeaseColumn label="目标地址" min-width="184">
+        <LeaseColumn v-if="!narrow" label="目标地址" min-width="146">
           <template #default="{ row }"
             ><div class="mono">{{ socketAddress(row.target_address, row.target_port) }}</div>
             <div class="cell-secondary">
@@ -255,7 +345,7 @@ async function revoke(row: PortForward) {
             </div></template
           >
         </LeaseColumn>
-        <LeaseColumn label="状态" min-width="124">
+        <LeaseColumn v-if="!narrow" label="状态" min-width="100">
           <template #default="{ row }"
             ><el-tag :type="tone(row.state)">{{ states[row.state] ?? row.state }}</el-tag>
             <div v-if="row.error_message" class="cell-secondary">
@@ -263,18 +353,18 @@ async function revoke(row: PortForward) {
             </div></template
           >
         </LeaseColumn>
-        <LeaseColumn label="创建 / 更新" min-width="178"
+        <LeaseColumn v-if="!compact" label="创建 / 更新" min-width="160"
           ><template #default="{ row }"
             >{{ formatDate(row.created_at) }}
             <div class="cell-secondary">{{ formatDate(row.updated_at) }}</div></template
           ></LeaseColumn
         >
-        <LeaseColumn label="节点最后心跳" min-width="168"
+        <LeaseColumn v-if="!compact" label="节点最后心跳" min-width="136"
           ><template #default="{ row }">{{
             formatDate(nodeById.get(row.node_id)?.lastSeenAt)
           }}</template></LeaseColumn
         >
-        <LeaseColumn label="操作" width="84" fixed="right">
+        <LeaseColumn label="操作" width="72" :fixed="narrow ? false : 'right'">
           <template #default="{ row }"
             ><el-button
               v-if="!['releasing', 'released', 'expired'].includes(row.state)"

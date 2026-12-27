@@ -4,8 +4,9 @@ import { ElTableColumn } from 'element-plus';
 import { Search } from '@element-plus/icons-vue';
 import { policySnapshot } from '../api/resources';
 import { policyStatus } from '../utils/forwarding';
-import type { User } from '../types';
+import type { PortForwardPolicy, User } from '../types';
 import { usePage, usePagination } from '../composables/useAdmin';
+import { useTableWidth } from '../composables/useTableWidth';
 import PageHeading from '../components/PageHeading.vue';
 import ListPagination from '../components/ListPagination.vue';
 import PolicyEditor from '../components/forwarding/PolicyEditor.vue';
@@ -21,6 +22,22 @@ const statusLabels = {
   incomplete: '配置不完整',
   unknown: '未读取',
 };
+const { compact, narrow } = useTableWidth(680, 510);
+function statusTone(status: keyof typeof statusLabels) {
+  return status === 'enabled' ? 'success' : status === 'incomplete' ? 'warning' : 'info';
+}
+function scopeLines(policy: PortForwardPolicy) {
+  const network =
+    policy.allowed_protocols.length && policy.allowed_families.length
+      ? [policy.allowed_protocols, policy.allowed_families]
+          .map((items) => items.join(' / ').toUpperCase())
+          .join(' · ')
+      : '尚未配置';
+  const targets = policy.allowed_target_ports
+    ? policy.allowed_target_ports.length + ' 个目标端口'
+    : '全部目标端口';
+  return [network, `${policy.allowed_entry_ids.length} 个入口 · ${targets}`];
+}
 const members = computed(() => {
   const snapshot = data.value;
   if (!snapshot) return [];
@@ -83,33 +100,42 @@ const { page, size, rows } = usePagination(filtered, filters);
       <el-button @click="Object.assign(filters, { query: '', state: '' })">重置</el-button>
     </div>
     <el-table
+      ref="table"
       v-loading="store.loading && !store.updatedAt"
       :scrollbar-tabindex="0"
       :data="rows"
       row-key="user.user_id"
       empty-text="暂无符合条件的普通用户"
     >
-      <PolicyColumn label="用户" min-width="144"
-        ><template #default="{ row }"
-          ><div class="cell-primary">{{ row.user.username }}</div>
-          <div class="cell-secondary">{{ row.user.enabled ? '账户正常' : '已停用' }}</div></template
-        ></PolicyColumn
-      >
-      <PolicyColumn label="授权状态" width="132"
-        ><template #default="{ row }"
-          ><el-tag
-            :type="
-              row.status === 'enabled'
-                ? 'success'
-                : row.status === 'incomplete'
-                  ? 'warning'
-                  : 'info'
-            "
-            >{{ statusLabels[row.status] }}</el-tag
-          ></template
-        ></PolicyColumn
-      >
-      <PolicyColumn label="已用 / 并发额度" min-width="144">
+      <PolicyColumn v-if="compact" type="expand" width="36">
+        <template #default="{ row }">
+          <el-descriptions :column="1" :label-width="68" size="small">
+            <el-descriptions-item v-if="narrow && row.policy" label="并发额度">
+              已用 {{ row.active }} / {{ row.policy.max_active_forwards }}
+            </el-descriptions-item>
+            <el-descriptions-item label="授权范围">
+              {{ row.policy ? scopeLines(row.policy).join('，') : '未读取' }}
+            </el-descriptions-item>
+          </el-descriptions>
+        </template>
+      </PolicyColumn>
+      <PolicyColumn label="用户" min-width="144">
+        <template #default="{ row }">
+          <div class="cell-primary">{{ row.user.username }}</div>
+          <div class="cell-secondary">
+            <el-tag v-if="narrow" :type="statusTone(row.status)" size="small">{{
+              statusLabels[row.status]
+            }}</el-tag>
+            {{ row.user.enabled ? '账户正常' : '已停用' }}
+          </div>
+        </template>
+      </PolicyColumn>
+      <PolicyColumn v-if="!narrow" label="授权状态" width="112">
+        <template #default="{ row }">
+          <el-tag :type="statusTone(row.status)">{{ statusLabels[row.status] }}</el-tag>
+        </template>
+      </PolicyColumn>
+      <PolicyColumn v-if="!narrow" label="已用 / 并发额度" min-width="132">
         <template #default="{ row }"
           ><template v-if="row.policy">
             {{ row.active }} / {{ row.policy.max_active_forwards }}
@@ -124,26 +150,20 @@ const { page, size, rows } = usePagination(filtered, filters);
             /> </template
         ></template>
       </PolicyColumn>
-      <PolicyColumn label="授权范围" min-width="220">
+      <PolicyColumn v-if="!compact" label="授权范围" min-width="210">
         <template #default="{ row }"
           ><template v-if="row.policy">
-            <div v-if="row.policy.allowed_protocols.length && row.policy.allowed_families.length">
-              {{ row.policy.allowed_protocols.join(' / ').toUpperCase() }} ·
-              {{ row.policy.allowed_families.join(' / ').toUpperCase() }}
-            </div>
-            <div v-else class="muted">尚未配置</div>
-            <div class="cell-secondary">
-              {{ row.policy.allowed_entry_ids.length }} 个入口 ·
-              {{
-                row.policy.allowed_target_ports
-                  ? row.policy.allowed_target_ports.length + ' 个目标端口'
-                  : '全部目标端口'
-              }}
+            <div
+              v-for="(line, i) in scopeLines(row.policy)"
+              :key="i"
+              :class="{ 'cell-secondary': i }"
+            >
+              {{ line }}
             </div>
           </template></template
         >
       </PolicyColumn>
-      <PolicyColumn label="操作" fixed="right" width="86"
+      <PolicyColumn label="操作" :fixed="narrow ? false : 'right'" width="80"
         ><template #default="{ row }"
           ><el-button link type="primary" @click="editing = row.user">配置</el-button></template
         ></PolicyColumn

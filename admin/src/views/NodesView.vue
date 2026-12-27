@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ElMessage, ElTableColumn } from 'element-plus';
 import { computed, reactive, shallowRef, ref } from 'vue';
-import { Search, Plus } from '@element-plus/icons-vue';
+import { Connection, Search, Plus } from '@element-plus/icons-vue';
 import { api } from '../api/admin';
 import type { Node } from '../types';
 import {
@@ -15,6 +15,8 @@ import {
 import { nodeState, nodeLabel, nodeTone } from '../utils/status';
 import PageHeading from '../components/PageHeading.vue';
 import ListPagination from '../components/ListPagination.vue';
+import RowIdentity from '../components/RowIdentity.vue';
+import { useTableWidth } from '../composables/useTableWidth';
 import NodeEnrollmentDialog from '../components/NodeEnrollmentDialog.vue';
 import NodeEditor from '../components/nodes/NodeEditor.vue';
 import GeositeDialog from '../components/GeositeDialog.vue';
@@ -70,6 +72,21 @@ async function updateNode(node: Node) {
   await run(() => api.nodeUpdate(node.nodeId, version), '节点更新指令已下发，等待下一次心跳执行');
 }
 
+function accessNote(node: Node) {
+  if (node.pendingGatewayAddresses?.length)
+    return node.gatewayUpgradeRequired ? '迁移需升级' : '网关迁移中';
+  return node.connectable ? '' : '已关闭接入';
+}
+function rateLimits({ rateLimit }: Node) {
+  if (!rateLimit?.uploadMbps && !rateLimit?.downloadMbps) return ['不限速'];
+  const rate = (mbps: number) => (mbps ? `${mbps} Mbps` : '不限');
+  return [`上行 ${rate(rateLimit.uploadMbps)}`, `下行 ${rate(rateLimit.downloadMbps)}`];
+}
+
+const { width, compact, narrow } = useTableWidth(1048, 760);
+const inlineStatus = computed(() => width.value < 450);
+const showHeartbeat = computed(() => width.value >= 574);
+const showVersion = computed(() => width.value >= 870);
 const NodeColumn = ElTableColumn<Node>;
 </script>
 <template>
@@ -95,60 +112,104 @@ const NodeColumn = ElTableColumn<Node>;
       <el-button @click="Object.assign(filters, { query: '', status: '' })">重置</el-button>
     </div>
     <el-table
+      ref="table"
       v-loading="store.loading && !store.updatedAt"
       :scrollbar-tabindex="0"
       :data="rows"
       row-key="nodeId"
       empty-text="暂无符合条件的节点"
-      ><NodeColumn label="节点 / 区域" min-width="184">
-        <template #default="{ row }"
-          ><div class="cell-primary">{{ row.name }}</div>
-          <div class="cell-secondary">
-            {{ row.nodeId }} · {{ row.region || '未设置区域' }}
-          </div></template
-        >
+    >
+      <NodeColumn v-if="compact" type="expand" width="36">
+        <template #default="{ row }">
+          <el-descriptions :column="1" :label-width="76" size="small">
+            <el-descriptions-item v-if="inlineStatus" label="节点 ID">{{
+              row.nodeId
+            }}</el-descriptions-item>
+            <el-descriptions-item v-if="narrow" label="WireGuard">
+              <code>{{ row.wireguardEndpoint || '待上报' }}</code>
+            </el-descriptions-item>
+            <el-descriptions-item v-if="narrow" label="物理探测地址">
+              <code>{{ row.probeEndpoint || '待上报' }}</code>
+            </el-descriptions-item>
+            <el-descriptions-item label="返回路由表">{{
+              row.routeTable || '未启用'
+            }}</el-descriptions-item>
+            <el-descriptions-item label="节点限速">{{
+              rateLimits(row).join('，')
+            }}</el-descriptions-item>
+            <el-descriptions-item v-if="!showVersion" label="资源版本">
+              {{ row.resourceVersion || '未上报' }}
+              <span
+                v-if="
+                  row.desiredResourceVersion && row.desiredResourceVersion !== row.resourceVersion
+                "
+              >
+                待更新 {{ row.desiredResourceVersion }}
+              </span>
+            </el-descriptions-item>
+            <el-descriptions-item v-if="!showHeartbeat" label="最后心跳">
+              {{ row.registered ? formatDate(row.lastSeenAt) : '尚未注册' }}
+            </el-descriptions-item>
+          </el-descriptions>
+        </template>
       </NodeColumn>
-      <NodeColumn label="状态" width="108"
-        ><template #default="{ row }"
-          ><el-tag size="small" :type="nodeTone(row)">{{ nodeLabel(row) }}</el-tag>
-          <div v-if="row.pendingGatewayAddresses?.length" class="cell-secondary">
-            {{ row.gatewayUpgradeRequired ? '迁移需升级' : '网关迁移中' }}
-          </div>
-          <div v-else-if="!row.connectable" class="cell-secondary">已关闭接入</div></template
-        ></NodeColumn
-      >
-      <NodeColumn label="WireGuard / 物理探测地址" min-width="212">
-        <template #default="{ row }"
-          ><div class="mono">{{ row.wireguardEndpoint || '待上报' }}</div>
-          <div class="cell-secondary">{{ row.probeEndpoint || '待上报' }}</div></template
-        > </NodeColumn
-      ><NodeColumn label="返回路由表" min-width="120"
-        ><template #default="{ row }"
-          ><code>{{ row.routeTable || '未启用' }}</code></template
-        ></NodeColumn
-      ><NodeColumn label="节点限速" min-width="180"
-        ><template #default="{ row }">{{
-          row.rateLimit?.uploadMbps || row.rateLimit?.downloadMbps
-            ? `上行 ${row.rateLimit.uploadMbps || '不限'} / 下行 ${row.rateLimit.downloadMbps || '不限'} Mbps`
-            : '不限速'
-        }}</template></NodeColumn
-      ><NodeColumn label="资源版本" min-width="140"
-        ><template #default="{ row }"
-          ><code>{{ row.resourceVersion || '未上报' }}</code>
+      <NodeColumn label="节点 / 区域" :min-width="inlineStatus ? 88 : 170">
+        <template #default="{ row }">
+          <RowIdentity :name="row.name" :icon="Connection">
+            <el-tag v-if="inlineStatus" size="small" :type="nodeTone(row)">{{
+              nodeLabel(row)
+            }}</el-tag>
+            <span v-else>{{ row.nodeId }}</span>
+            <span>{{ row.region || '未设置区域' }}</span>
+            <span v-if="inlineStatus && accessNote(row)">{{ accessNote(row) }}</span>
+          </RowIdentity>
+        </template>
+      </NodeColumn>
+      <NodeColumn v-if="!inlineStatus" label="状态" width="105">
+        <template #default="{ row }">
+          <el-tag :type="nodeTone(row)">{{ nodeLabel(row) }}</el-tag>
+          <div v-if="accessNote(row)" class="cell-secondary">{{ accessNote(row) }}</div>
+        </template>
+      </NodeColumn>
+      <NodeColumn v-if="!narrow" label="WireGuard / 物理探测地址" min-width="184">
+        <template #default="{ row }">
+          <div class="mono">{{ row.wireguardEndpoint || '待上报' }}</div>
+          <div class="cell-secondary mono">{{ row.probeEndpoint || '待上报' }}</div>
+        </template>
+      </NodeColumn>
+      <NodeColumn v-if="!compact" label="返回路由表" min-width="100">
+        <template #default="{ row }">
+          <code>{{ row.routeTable || '未启用' }}</code>
+        </template>
+      </NodeColumn>
+      <NodeColumn v-if="!compact" label="节点限速" min-width="116">
+        <template #default="{ row }">
+          <div v-for="limit in rateLimits(row)" :key="limit">{{ limit }}</div>
+        </template>
+      </NodeColumn>
+      <NodeColumn v-if="showVersion" label="资源版本" min-width="114">
+        <template #default="{ row }">
+          <code>{{ row.resourceVersion || '未上报' }}</code>
           <div
             v-if="row.desiredResourceVersion && row.desiredResourceVersion !== row.resourceVersion"
             class="cell-secondary"
           >
             待更新 {{ row.desiredResourceVersion }}
-          </div></template
-        ></NodeColumn
-      ><NodeColumn label="最后心跳" min-width="180"
-        ><template #default="{ row }">{{
-          row.registered ? formatDate(row.lastSeenAt) : '尚未注册'
-        }}</template></NodeColumn
-      ><NodeColumn label="操作" width="152" fixed="right"
-        ><template #default="{ row }"
-          ><el-button type="primary" link :disabled="saving || checking" @click="edit(row)"
+          </div>
+        </template>
+      </NodeColumn>
+      <NodeColumn v-if="showHeartbeat" label="最后心跳" min-width="120">
+        <template #default="{ row }">
+          {{ row.registered ? formatDate(row.lastSeenAt) : '尚未注册' }}
+        </template>
+      </NodeColumn>
+      <NodeColumn
+        label="操作"
+        :width="inlineStatus ? 124 : 136"
+        :fixed="inlineStatus ? false : 'right'"
+      >
+        <template #default="{ row }">
+          <el-button type="primary" link :disabled="saving || checking" @click="edit(row)"
             >配置</el-button
           ><el-button
             v-if="row.registered"
@@ -164,10 +225,11 @@ const NodeColumn = ElTableColumn<Node>;
             :disabled="saving || checking"
             @click="cancel(row)"
             >取消接入</el-button
-          ></template
-        ></NodeColumn
-      ></el-table
-    ><ListPagination v-model:page="page" v-model:size="size" :total="filtered.length" />
+          >
+        </template>
+      </NodeColumn>
+    </el-table>
+    <ListPagination v-model:page="page" v-model:size="size" :total="filtered.length" />
   </el-card>
   <NodeEditor v-if="target" :key="target.nodeId" :node="target" @close="target = undefined" />
   <NodeEnrollmentDialog v-model="enrollmentDialog" />

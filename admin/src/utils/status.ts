@@ -1,4 +1,16 @@
 import type { Device, Node } from '../types';
+
+// Only convert the bounded ratio, never the IPv6 address counts. Distinguish
+// an almost full or almost empty address pool from an actual limit.
+export function reserveRatio(available: bigint, capacity: bigint) {
+  if (capacity === 0n) return { remaining: 0, percentage: '—', low: false };
+  const remaining = Number((available * 10000n) / capacity) / 100;
+  let percentage = remaining.toFixed(1) + '%';
+  if (available === capacity) percentage = '100%';
+  else if (available * 1000n > capacity * 999n) percentage = '>99.9%';
+  else if (available > 0n && available * 1000n < capacity) percentage = '<0.1%';
+  return { remaining, percentage, low: remaining < 10 };
+}
 export function nodeState(node: Node) {
   return !node.registered
     ? 'pending'

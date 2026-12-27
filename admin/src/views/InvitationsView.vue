@@ -4,6 +4,7 @@ import { ElMessage, ElTableColumn } from 'element-plus';
 import { Plus } from '@element-plus/icons-vue';
 import { invitationApi } from '../api/invitations';
 import { api } from '../api/admin';
+import { useTableWidth } from '../composables/useTableWidth';
 import {
   confirmAction,
   formatDate,
@@ -28,6 +29,7 @@ import InvitationGrantForm from '../components/InvitationGrantForm.vue';
 import InvitationGrantDetails from '../components/InvitationGrantDetails.vue';
 import ListPagination from '../components/ListPagination.vue';
 const { records } = defineProps<{ records?: boolean }>();
+const { compact, narrow } = useTableWidth(records ? 666 : 950, records ? 470 : 510);
 const CommonColumn = ElTableColumn<Invitation | InvitationRegistration>;
 const CodeColumn = ElTableColumn<Invitation>;
 const filters = ref<InvitationQuery>({});
@@ -215,57 +217,109 @@ async function copy(value: string) {
       ><el-button @click="search(true)">重置</el-button>
     </el-form>
     <el-table
+      ref="table"
       v-loading="store.loading"
       :scrollbar-tabindex="0"
       :data="data.items"
       row-key="id"
       empty-text="暂无记录"
     >
-      <CommonColumn type="expand" width="44">
-        <template #default="{ row }"
-          ><InvitationGrantDetails :grant="row.grant" :revision="row.policy_revision"
-        /></template>
+      <CommonColumn type="expand" width="36">
+        <template #default="{ row }">
+          <el-descriptions :column="1" :label-width="68" size="small">
+            <el-descriptions-item label="邀请人">{{ row.inviter_username }}</el-descriptions-item>
+            <el-descriptions-item v-if="'username' in row" label="注册用户">{{
+              row.username
+            }}</el-descriptions-item>
+            <el-descriptions-item
+              v-if="records ? narrow : compact"
+              :label="records ? '注册时间' : '创建时间'"
+            >
+              {{ formatDate(row.created_at) }}
+            </el-descriptions-item>
+            <template v-if="'kind' in row">
+              <el-descriptions-item v-if="narrow" label="类型">
+                {{ row.source === 'admin' ? '管理员码' : '用户码' }}，已使用 {{ row.use_count }} 次
+              </el-descriptions-item>
+              <el-descriptions-item v-if="compact" label="到期时间">
+                {{ row.expires_at ? formatDate(row.expires_at) : '长期有效' }}
+              </el-descriptions-item>
+              <el-descriptions-item v-if="row.note" label="备注">{{
+                row.note
+              }}</el-descriptions-item>
+            </template>
+          </el-descriptions>
+          <InvitationGrantDetails
+            class="expanded-grant"
+            :grant="row.grant"
+            :revision="row.policy_revision"
+          />
+        </template>
       </CommonColumn>
-      <CommonColumn prop="prefix" label="邀请码前缀" width="115" />
-      <CommonColumn prop="inviter_username" label="邀请人" min-width="116" show-overflow-tooltip />
+      <CommonColumn
+        :label="narrow ? '邀请码前缀' : '邀请码前缀 / 邀请人'"
+        :min-width="narrow ? 106 : 152"
+      >
+        <template #default="{ row }">
+          <code>{{ row.prefix }}</code>
+          <div v-if="!narrow">
+            <el-text truncated size="small" type="info">{{ row.inviter_username }}</el-text>
+          </div>
+          <div v-else-if="'state' in row" class="cell-secondary">
+            <el-tag size="small" :type="row.state === 'available' ? 'success' : 'info'">{{
+              invitationStates[row.state]
+            }}</el-tag>
+            {{ row.kind === 'unlimited' ? '无限次' : '单次' }}
+          </div>
+        </template>
+      </CommonColumn>
       <CommonColumn
         v-if="records"
         prop="username"
         label="注册用户"
-        min-width="120"
+        min-width="112"
         show-overflow-tooltip
       />
-      <template v-else>
-        <CodeColumn label="类型" width="96"
+      <template v-else-if="!narrow">
+        <CodeColumn label="类型 / 使用次数" width="124"
           ><template #default="{ row }"
             >{{ row.kind === 'unlimited' ? '无限次' : '单次' }}
             <div class="cell-secondary">
-              {{ row.source === 'admin' ? '管理员码' : '用户码' }}
+              {{ row.source === 'admin' ? '管理员码' : '用户码' }} · {{ row.use_count }} 次
             </div></template
           ></CodeColumn
         >
-        <CodeColumn label="状态" width="100"
+        <CodeColumn label="状态" width="86"
           ><template #default="{ row }"
             ><el-tag :type="row.state === 'available' ? 'success' : 'info'">{{
               invitationStates[row.state]
             }}</el-tag></template
           ></CodeColumn
         >
-        <CodeColumn prop="use_count" label="使用次数" width="94" />
-        <CodeColumn label="到期时间" min-width="172"
-          ><template #default="{ row }">{{
-            row.expires_at ? formatDate(row.expires_at) : '长期有效'
-          }}</template></CodeColumn
-        >
       </template>
-      <CommonColumn label="受邀权限" min-width="214" show-overflow-tooltip
+      <CommonColumn v-if="!compact" label="受邀权限" min-width="186" show-overflow-tooltip
         ><template #default="{ row }">{{ grantSummary(row.grant) }}</template></CommonColumn
       >
-      <CommonColumn :label="records ? '注册时间' : '创建时间'" min-width="172"
-        ><template #default="{ row }">{{ formatDate(row.created_at) }}</template></CommonColumn
+      <CommonColumn
+        v-if="records ? !narrow : !compact"
+        :label="records ? '注册时间' : '创建 / 到期时间'"
+        min-width="162"
       >
-      <CodeColumn v-if="!records" prop="note" label="备注" min-width="130" show-overflow-tooltip />
-      <CodeColumn v-if="!records" label="操作" fixed="right" width="110">
+        <template #default="{ row }">
+          {{ formatDate(row.created_at) }}
+          <div v-if="'expires_at' in row" class="cell-secondary">
+            {{ row.expires_at ? formatDate(row.expires_at) : '长期有效' }}
+          </div>
+        </template>
+      </CommonColumn>
+      <CodeColumn
+        v-if="!records && !compact"
+        prop="note"
+        label="备注"
+        min-width="94"
+        show-overflow-tooltip
+      />
+      <CodeColumn v-if="!records" label="操作" :fixed="narrow ? false : 'right'" width="104">
         <template #default="{ row }">
           <el-button
             link
@@ -368,6 +422,9 @@ async function copy(value: string) {
   </el-dialog>
 </template>
 <style scoped>
+.expanded-grant.invitation-grant-details {
+  margin: 8px 0 0;
+}
 .invitations > .el-input {
   width: 174px;
 }

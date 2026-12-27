@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ElTableColumn } from 'element-plus';
 import { computed, reactive, ref } from 'vue';
-import { Search } from '@element-plus/icons-vue';
+import { Monitor, Search } from '@element-plus/icons-vue';
 import { api } from '../api/admin';
 import { deviceSnapshot } from '../api/resources';
 import { usePage } from '../composables/useAdmin';
@@ -17,6 +17,8 @@ import {
 } from '../composables/useAdmin';
 import PageHeading from '../components/PageHeading.vue';
 import ListPagination from '../components/ListPagination.vue';
+import RowIdentity from '../components/RowIdentity.vue';
+import { useTableWidth } from '../composables/useTableWidth';
 const { data, store } = usePage({ nodes: [], devices: [] }, deviceSnapshot);
 const filters = reactive({ query: '', status: '', node: '' });
 const filtered = computed(() =>
@@ -55,6 +57,16 @@ function showDetail(device: Device) {
   drawer.value = true;
 }
 
+const paths = [
+  { key: 'node', label: '节点' },
+  { key: 'direct', label: 'P2P 直连' },
+  { key: 'relay', label: 'P2P 中转' },
+] as const;
+const { width, compact, narrow } = useTableWidth(1040, 590);
+const inlineStatus = computed(() => width.value < 440);
+const showNode = computed(() => width.value >= 720);
+const showModes = computed(() => width.value >= 820);
+const showActivity = computed(() => width.value >= 930);
 const DeviceColumn = ElTableColumn<Device>;
 </script>
 <template>
@@ -82,60 +94,116 @@ const DeviceColumn = ElTableColumn<Device>;
       >
     </div>
     <el-table
+      ref="table"
       v-loading="store.loading && !store.updatedAt"
       :scrollbar-tabindex="0"
       :data="rows"
       row-key="device_id"
       empty-text="暂无符合条件的设备租约"
-      ><DeviceColumn prop="username" label="用户" min-width="140" /><DeviceColumn
-        label="节点 / 接入入口"
-        min-width="172"
-        show-overflow-tooltip
+    >
+      <DeviceColumn v-if="compact" type="expand" width="36">
+        <template #default="{ row }">
+          <el-descriptions :column="1" :label-width="76" size="small">
+            <el-descriptions-item label="设备 ID">{{ row.device_id }}</el-descriptions-item>
+            <el-descriptions-item v-if="!showNode" label="连接节点">{{
+              row.node_id
+            }}</el-descriptions-item>
+            <el-descriptions-item v-if="!showNode" label="接入入口">{{
+              row.entry_id || '默认入口'
+            }}</el-descriptions-item>
+            <el-descriptions-item v-if="!showModes" label="IPv4">
+              <code v-if="narrow">{{ row.ipv4 }}</code> {{ trafficLabel(row.ipv4_mode) }}
+            </el-descriptions-item>
+            <el-descriptions-item v-if="!showModes" label="IPv6">
+              <code v-if="narrow">{{ row.ipv6 }}</code> {{ trafficLabel(row.ipv6_mode) }}
+            </el-descriptions-item>
+            <el-descriptions-item v-if="!showActivity" label="最后活动">
+              {{ formatLastActivity(row.last_seen_at) }}
+            </el-descriptions-item>
+            <el-descriptions-item
+              v-for="path in paths"
+              :key="path.key"
+              :label="path.label + '流量'"
+            >
+              {{ pathTraffic(row, path.key) }}
+            </el-descriptions-item>
+          </el-descriptions>
+        </template>
+      </DeviceColumn>
+      <DeviceColumn
+        :label="inlineStatus ? '用户 / 地址' : '用户 / 设备'"
+        :min-width="inlineStatus ? 88 : 170"
       >
-        <template #default="{ row }"
-          ><div>{{ row.node_id }}</div>
-          <div class="cell-secondary">{{ row.entry_id || '默认入口' }}</div></template
-        ></DeviceColumn
-      ><DeviceColumn label="状态" width="110"
-        ><template #default="{ row }"
-          ><el-tag :type="row.status === 'active' ? 'success' : 'info'">{{
-            deviceLabel(row.status)
-          }}</el-tag></template
-        ></DeviceColumn
-      ><DeviceColumn label="双栈地址" min-width="190"
-        ><template #default="{ row }"
-          ><div class="mono">{{ row.ipv4 }}</div>
-          <div class="mono">{{ row.ipv6 }}</div></template
-        ></DeviceColumn
-      ><DeviceColumn label="流量模式" min-width="148"
-        ><template #default="{ row }"
-          ><div class="cell-secondary">IPv4 · {{ trafficLabel(row.ipv4_mode) }}</div>
-          <div class="cell-secondary">IPv6 · {{ trafficLabel(row.ipv6_mode) }}</div></template
-        ></DeviceColumn
-      ><DeviceColumn label="累计流量" min-width="220"
-        ><template #default="{ row }"
-          ><div class="cell-secondary">节点 {{ pathTraffic(row, 'node') }}</div>
-          <div class="cell-secondary">
-            P2P 直连 {{ pathTraffic(row, 'direct') }} · 中转 {{ pathTraffic(row, 'relay') }}
-          </div></template
-        ></DeviceColumn
-      ><DeviceColumn label="最后活动" min-width="180"
-        ><template #default="{ row }">{{
-          formatLastActivity(row.last_seen_at)
-        }}</template></DeviceColumn
-      ><DeviceColumn label="操作" width="140" fixed="right"
-        ><template #default="{ row }"
-          ><el-button type="primary" link @click="showDetail(row)">详情</el-button
+        <template #default="{ row }">
+          <RowIdentity :name="row.username" :icon="Monitor">
+            <template v-if="inlineStatus">
+              <el-tag size="small" :type="row.status === 'active' ? 'success' : 'info'">
+                {{ deviceLabel(row.status) }}
+              </el-tag>
+              <span>{{ row.ipv4 }}</span>
+            </template>
+            <span v-else class="device-id" :title="row.device_id">{{ row.device_id }}</span>
+          </RowIdentity>
+        </template>
+      </DeviceColumn>
+      <DeviceColumn v-if="!inlineStatus" label="状态" width="90">
+        <template #default="{ row }">
+          <el-tag :type="row.status === 'active' ? 'success' : 'info'">
+            {{ deviceLabel(row.status) }}
+          </el-tag>
+        </template>
+      </DeviceColumn>
+      <DeviceColumn v-if="showNode" label="节点 / 接入入口" min-width="124">
+        <template #default="{ row }">
+          <div>{{ row.node_id }}</div>
+          <div class="cell-secondary">{{ row.entry_id || '默认入口' }}</div>
+        </template>
+      </DeviceColumn>
+      <DeviceColumn
+        v-if="!narrow"
+        :label="showModes ? '双栈地址 / 流量模式' : '双栈地址'"
+        :min-width="showModes ? 250 : 156"
+      >
+        <template #default="{ row }">
+          <div :class="{ 'address-modes': showModes }">
+            <div class="mono">{{ row.ipv4 }}</div>
+            <span v-if="showModes">{{ trafficLabel(row.ipv4_mode) }}</span>
+            <div class="mono">{{ row.ipv6 }}</div>
+            <span v-if="showModes">{{ trafficLabel(row.ipv6_mode) }}</span>
+          </div>
+        </template>
+      </DeviceColumn>
+      <DeviceColumn v-if="!compact" label="累计流量" min-width="148">
+        <template #default="{ row }">
+          <div class="traffic">
+            <template v-for="path in paths" :key="path.key">
+              <span>{{ path.label }}</span>
+              <span>{{ pathTraffic(row, path.key) }}</span>
+            </template>
+          </div>
+        </template>
+      </DeviceColumn>
+      <DeviceColumn v-if="showActivity" label="最后活动" min-width="120">
+        <template #default="{ row }">{{ formatLastActivity(row.last_seen_at) }}</template>
+      </DeviceColumn>
+      <DeviceColumn
+        label="操作"
+        :width="inlineStatus ? 124 : 136"
+        :fixed="inlineStatus ? false : 'right'"
+      >
+        <template #default="{ row }">
+          <el-button type="primary" link @click="showDetail(row)">详情</el-button
           ><el-button
             type="danger"
             link
             :disabled="row.status !== 'active' || saving"
             @click="revoke(row)"
             >撤销连接</el-button
-          ></template
-        ></DeviceColumn
-      ></el-table
-    ><ListPagination v-model:page="page" v-model:size="size" :total="filtered.length" />
+          >
+        </template>
+      </DeviceColumn>
+    </el-table>
+    <ListPagination v-model:page="page" v-model:size="size" :total="filtered.length" />
   </el-card>
   <el-drawer v-model="drawer" title="设备详情" size="560px"
     ><el-descriptions v-if="detail" :column="1" border
@@ -175,3 +243,31 @@ const DeviceColumn = ElTableColumn<Device>;
     ></el-drawer
   >
 </template>
+
+<style scoped>
+.device-id {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.address-modes {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 2px 10px;
+  color: var(--muted);
+}
+.address-modes .mono {
+  color: var(--ink);
+}
+.traffic {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0 10px;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.traffic > span:nth-child(odd) {
+  color: var(--muted);
+}
+</style>

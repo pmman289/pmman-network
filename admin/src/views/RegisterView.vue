@@ -4,6 +4,7 @@ import type { FormInstance, FormRules } from 'element-plus';
 import zhCn from 'element-plus/es/locale/lang/zh-cn';
 import { registerAccount } from '../api/registration';
 import AuthLayout from '../layouts/AuthLayout.vue';
+import { restoreFormFocus } from '../../../shared/ui/formFocus';
 import { usernameRules, passwordRules, repeatPassword } from '../composables/credentials';
 
 const form = reactive({
@@ -28,6 +29,7 @@ const rules: FormRules = {
 };
 async function submit() {
   if (pending.value || done.value) return;
+  const previous = document.activeElement;
   pending.value = true;
   error.value = '';
   try {
@@ -39,6 +41,7 @@ async function submit() {
     error.value = cause instanceof Error ? cause.message : '注册结果未确认，请先在客户端尝试登录';
   } finally {
     pending.value = false;
+    await restoreFormFocus(previous);
   }
 }
 </script>

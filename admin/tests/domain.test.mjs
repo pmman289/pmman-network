@@ -22,6 +22,18 @@ const status = await source('utils/status');
 const { collectPolicies, quotaUsage } = await source('api/resources');
 const { validSession } = await source('auth/session');
 
+test('reserve gauges preserve huge IPv6 counts and distinguish true limits', () => {
+  const pool = 2n ** 64n - 2n;
+  assert.deepEqual(status.reserveRatio(0n, 0n), { remaining: 0, percentage: '—', low: false });
+  assert.equal(status.reserveRatio(pool, pool).percentage, '100%');
+  assert.equal(status.reserveRatio(pool - 1n, pool).percentage, '>99.9%');
+  assert.equal(status.reserveRatio(1n, pool).percentage, '<0.1%');
+  assert.equal(status.reserveRatio(0n, pool).percentage, '0.0%');
+  assert.equal(status.reserveRatio(1n, 10n).low, false);
+  assert.equal(status.reserveRatio(99n, 1000n).low, true);
+  assert.equal(status.reserveRatio(13n, 30n).percentage, '43.3%');
+});
+
 test('new names exclude URL dot segments, passwords follow the API byte limit', () => {
   for (const name of ['.', '..', '', 'space name', 'A'.repeat(65)])
     assert.ok(!form.validUsername(name));
