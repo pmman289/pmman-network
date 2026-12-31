@@ -18,5 +18,6 @@
 *.py text eol=lf
 
 /docker-compose.yml text eol=lf
+/config/nginx/*.conf text eol=lf
 *.nsh text eol=lf
 *.yml text eol=lf
